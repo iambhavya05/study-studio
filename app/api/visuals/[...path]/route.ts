@@ -1,0 +1,54 @@
+import fs from "node:fs";
+import path from "node:path";
+import { connection, NextRequest, NextResponse } from "next/server";
+import { VISUALS_DIR } from "@/lib/db";
+
+const MIME_MAP: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+};
+
+export async function GET(
+  _req: NextRequest,
+  context: { params: Promise<{ path: string[] }> }
+) {
+  await connection();
+  const { path: segments } = await context.params;
+  const rel = segments.join("/");
+  const root = path.resolve(VISUALS_DIR);
+  const abs = path.resolve(root, rel);
+
+  if (!abs.startsWith(root + path.sep)) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(abs);
+  } catch {
+    return NextResponse.json({ error: "Not found" }, { status: 404 });
+  }
+  if (!stat.isFile()) {
+    return NextResponse.json({ error: "Not found" }, { status: 404 });
+  }
+
+  const ext = path.extname(abs).toLowerCase();
+  const contentType = MIME_MAP[ext] || "application/octet-stream";
+  const bytes = await fs.promises.readFile(abs);
+  const headers: Record<string, string> = {
+    "Content-Type": contentType,
+    "Cache-Control": "private, max-age=86400",
+    "X-Content-Type-Options": "nosniff",
+  };
+  if (ext === ".svg") {
+    headers["Content-Security-Policy"] = "sandbox";
+  }
+
+  return new NextResponse(bytes, {
+    status: 200,
+    headers,
+  });
+}

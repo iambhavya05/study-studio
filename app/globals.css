@@ -1,0 +1,311 @@
+@import "tailwindcss";
+
+:root {
+  --background: #faf8f5;
+  --surface: #ffffff;
+  --surface-muted: #f3efe9;
+  --foreground: #1c1917;
+  --muted-foreground: #57534e;
+  --border: #e5dfd5;
+  --accent: #9a3412;
+  --accent-soft: #ffedd5;
+  --verified: #0f766e;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans), var(--font-devanagari);
+  --font-mono: var(--font-geist-mono);
+  --font-serif: var(--font-newsreader), var(--font-devanagari);
+}
+
+html {
+  background-color: var(--background);
+  color: var(--foreground);
+}
+
+body {
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-geist-sans), var(--font-devanagari), system-ui, -apple-system, sans-serif;
+  line-height: 1.5;
+  text-align: start;
+}
+
+/* Native dialog rules per modern-web-guidance */
+dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  max-height: min(90dvh, 48rem);
+  border: 1px solid var(--border);
+  border-radius: 0.875rem;
+  background: var(--surface);
+  color: var(--foreground);
+  padding: 0;
+  box-shadow: 0 24px 64px -12px rgb(28 25 23 / 0.22);
+}
+
+dialog::backdrop {
+  background: rgb(28 25 23 / 0.45);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Tabbed interface indicator using border pseudo-element (WCAG 1.4.1 & forced colors safe) */
+[role="tab"] {
+  position: relative;
+}
+
+[role="tab"][aria-selected="true"] {
+  color: var(--foreground);
+}
+
+[role="tab"][aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 2.5px solid var(--accent);
+}
+
+/* Editorial prose reading styles */
+.editorial-prose {
+  font-family: var(--font-newsreader), var(--font-devanagari), Georgia, Cambria, serif;
+  font-size: 1.125rem;
+  line-height: 1.72;
+  color: var(--foreground);
+  max-width: 65ch;
+  overflow-wrap: break-word;
+}
+
+.editorial-prose h1,
+.editorial-prose h2,
+.editorial-prose h3,
+.editorial-prose h4 {
+  font-family: var(--font-geist-sans), var(--font-devanagari), system-ui, sans-serif;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: #1c1917;
+  text-wrap: balance;
+  margin-top: 1.4em;
+  margin-bottom: 0.55em;
+}
+
+.editorial-prose h1 {
+  font-size: 1.5rem;
+}
+
+.editorial-prose h2 {
+  font-size: 1.25rem;
+}
+
+.editorial-prose h3 {
+  font-size: 1.075rem;
+}
+
+.editorial-prose p {
+  margin-bottom: 1.05em;
+  text-wrap: pretty;
+}
+
+.editorial-prose ul,
+.editorial-prose ol {
+  margin-bottom: 1.05em;
+  padding-inline-start: 1.5em;
+}
+
+.editorial-prose ul {
+  list-style-type: disc;
+}
+
+.editorial-prose ol {
+  list-style-type: decimal;
+}
+
+.editorial-prose li {
+  margin-bottom: 0.35em;
+}
+
+.editorial-prose blockquote {
+  border-inline-start: 3px solid #d6cbbd;
+  padding-inline-start: 1rem;
+  color: #44403c;
+  font-style: italic;
+  margin-block: 1em;
+}
+
+.editorial-prose code {
+  font-family: var(--font-geist-mono), ui-monospace, monospace;
+  font-size: 0.86em;
+  background: #f3efe9;
+  padding: 0.12em 0.35em;
+  border-radius: 0.25rem;
+}
+
+.editorial-prose pre {
+  font-family: var(--font-geist-mono), ui-monospace, monospace;
+  font-size: 0.85rem;
+  background: #1c1917;
+  color: #faf8f5;
+  padding: 0.9rem 1rem;
+  border-radius: 0.5rem;
+  overflow-x: auto;
+  margin-block: 1em;
+}
+
+.editorial-prose pre code {
+  background: transparent;
+  padding: 0;
+  color: inherit;
+}
+
+.editorial-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-block: 1em;
+  font-size: 0.95rem;
+  font-family: var(--font-geist-sans), var(--font-devanagari), system-ui, sans-serif;
+}
+
+.editorial-prose th,
+.editorial-prose td {
+  border: 1px solid var(--border);
+  padding: 0.45rem 0.65rem;
+  text-align: start;
+}
+
+.editorial-prose th {
+  background: var(--surface-muted);
+  font-weight: 600;
+  text-wrap: balance;
+}
+
+.editorial-prose a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.editorial-prose .tts-active-para {
+  background-color: #fff7ed;
+  border-inline-start: 3px solid #9a3412;
+  padding-inline-start: 0.75rem;
+  border-radius: 0.25rem;
+  transition: background-color 0.2s ease;
+}
+
+.companion-prose {
+  font-family: var(--font-geist-sans), var(--font-devanagari), system-ui, -apple-system, sans-serif;
+  font-size: 0.9rem;
+  line-height: 1.6;
+  color: var(--foreground);
+  overflow-wrap: break-word;
+}
+
+.companion-prose p {
+  margin-bottom: 0.65em;
+  text-wrap: pretty;
+}
+
+.companion-prose h1,
+.companion-prose h2,
+.companion-prose h3 {
+  font-weight: 600;
+  margin-top: 0.9em;
+  margin-bottom: 0.4em;
+  text-wrap: balance;
+}
+
+.companion-prose ul,
+.companion-prose ol {
+  padding-inline-start: 1.25em;
+  margin-bottom: 0.65em;
+  list-style: revert;
+}
+
+.companion-prose code {
+  font-family: var(--font-geist-mono), ui-monospace, monospace;
+  font-size: 0.85em;
+  background: #f3efe9;
+  padding: 0.1em 0.3em;
+  border-radius: 0.25rem;
+}
+
+.companion-prose blockquote {
+  border-inline-start: 2px solid #d6cbbd;
+  padding-inline-start: 0.75rem;
+  color: #57534e;
+  margin-block: 0.6em;
+}
+
+/* Responsive Evaluation History table per modern-web-guidance */
+.eval-table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(460px, 75vh);
+  container-type: inline-size;
+}
+
+.eval-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.eval-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: #faf8f5;
+}
+
+.eval-table tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  background: #ffffff;
+  text-align: start;
+}
+
+@container (width < 600px) {
+  .eval-table,
+  .eval-table thead,
+  .eval-table tbody,
+  .eval-table tr,
+  .eval-table th,
+  .eval-table td {
+    display: block;
+  }
+
+  .eval-table thead {
+    display: none;
+  }
+
+  .eval-table tr {
+    margin-block-end: 0.85rem;
+    border: 1px solid #e5dfd5;
+    border-radius: 0.75rem;
+    padding: 0.5rem 0.75rem;
+    background: #ffffff;
+  }
+
+  .eval-table tbody th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background: #faf8f5;
+    padding: 0.4rem 0.5rem;
+    border-radius: 0.4rem;
+    margin-bottom: 0.4rem;
+  }
+
+  .eval-table td {
+    padding: 0.25rem 0.5rem;
+  }
+
+  .eval-table td[data-label]::before {
+    content: attr(data-label) ": ";
+    font-weight: 600;
+    color: #57534e;
+  }
+}

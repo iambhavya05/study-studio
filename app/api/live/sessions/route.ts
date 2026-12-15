@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { connection } from "next/server";
 import {
   createLiveSession,
+  getDb,
   getSetting,
   listChunksBySubject,
   listLiveSessionsBySubject,
@@ -14,6 +15,7 @@ import {
 } from "@/lib/exam/blueprint";
 import { getProvenanceBlocksForNode } from "@/lib/exam/ingestion-mapper";
 import { buildTeachToMasterSystemPrompt } from "@/lib/exam/teach-to-master";
+import { buildTrackVoiceDefensePrompt } from "@/lib/exam/voice-defense-bridge";
 import {
   defaultSimulationRoleForDomain,
   isValidBloomLevel,
@@ -21,7 +23,11 @@ import {
   SIMULATION_PERSONA_MAP,
 } from "@/lib/domains";
 import { errorResponse } from "@/lib/api-helpers";
-import { assertSubjectOwnership, withUserScope } from "@/lib/auth/guards";
+import {
+  assertSubjectOwnership,
+  assertTrackOwnership,
+  withUserScope,
+} from "@/lib/auth/guards";
 import type {
   BloomLevel,
   EvaluationDifficulty,
@@ -67,6 +73,9 @@ export async function POST(req: NextRequest) {
         whole_chapter?: boolean;
         preset?: "standard" | "teach_to_master";
         node_id?: string | null;
+        track_id?: string | null;
+        stage_id?: string | null;
+        syllabus_node_id?: string | null;
       };
 
       if (!body.subject_id) {
@@ -145,11 +154,29 @@ export async function POST(req: NextRequest) {
       typeof body.node_id === "string" && body.node_id.trim()
         ? body.node_id.trim()
         : null;
+    const trackId =
+      typeof body.track_id === "string" && body.track_id.trim()
+        ? body.track_id.trim()
+        : null;
+    const stageId =
+      typeof body.stage_id === "string" && body.stage_id.trim()
+        ? body.stage_id.trim()
+        : null;
+    const syllabusNodeId =
+      typeof body.syllabus_node_id === "string" && body.syllabus_node_id.trim()
+        ? body.syllabus_node_id.trim()
+        : null;
+
+    if (trackId) {
+      assertTrackOwnership(trackId, scope ?? "");
+    }
 
     const simulationRole: SimulationRole | null = isTeachToMaster
-      ? ((teachNodeId
-          ? `teach_to_master:${teachNodeId}`
-          : "teach_to_master") as unknown as SimulationRole)
+      ? trackId
+        ? (`teach_to_master_track:${trackId}:${syllabusNodeId ?? ""}:${stageId ?? ""}` as unknown as SimulationRole)
+        : ((teachNodeId
+            ? `teach_to_master:${teachNodeId}`
+            : "teach_to_master") as unknown as SimulationRole)
       : sessionType === "study_live_chat"
         ? null
         : body.simulation_role && body.simulation_role in SIMULATION_PERSONA_MAP
@@ -194,7 +221,49 @@ export async function POST(req: NextRequest) {
 
     const groundedChunks = activeChunks.filter((c) => syllabusIds.includes(c.id));
     let systemPrompt = "";
-    if (isTeachToMaster) {
+    if (isTeachToMaster && trackId) {
+      const db = getDb();
+      const trackRow = db
+        .prepare("SELECT title FROM goal_tracks WHERE id = ?")
+        .get(trackId) as { title: string } | undefined;
+      const sylNode = syllabusNodeId
+        ? (db
+            .prepare("SELECT title, description FROM syllabus_nodes WHERE id = ? AND track_id = ?")
+            .get(syllabusNodeId, trackId) as
+            | { title: string; description: string | null }
+            | undefined)
+        : undefined;
+      const stageRow = stageId
+        ? (db
+            .prepare("SELECT title FROM exam_stages WHERE id = ? AND track_id = ?")
+            .get(stageId, trackId) as { title: string } | undefined)
+        : undefined;
+      const hlRows = db
+        .prepare(
+          `SELECT exact_text FROM highlights
+           WHERE subject_id = ?
+           ORDER BY created_at DESC LIMIT 8`
+        )
+        .all(subject.id) as Array<{ exact_text: string }>;
+      const actionRows = syllabusNodeId
+        ? (db
+            .prepare(
+              `SELECT root_cause_note FROM corrective_actions
+               WHERE track_id = ? AND syllabus_node_id = ? AND status != 'verified_closed'
+               LIMIT 5`
+            )
+            .all(trackId, syllabusNodeId) as Array<{ root_cause_note: string }>)
+        : [];
+      systemPrompt = buildTrackVoiceDefensePrompt({
+        trackTitle: trackRow?.title || subject.title,
+        syllabusNodeTitle:
+          sylNode?.title || groundedChunks[0]?.topic_title || subject.title,
+        syllabusNodeDescription: sylNode?.description ?? subject.objective,
+        stageTitle: stageRow?.title ?? null,
+        referenceHighlights: hlRows.map((h) => h.exact_text),
+        correctiveNotes: actionRows.map((a) => a.root_cause_note),
+      });
+    } else if (isTeachToMaster) {
       const profile = getActiveOrDefaultExamProfile();
       const node =
         (teachNodeId ? getLearningNodeById(teachNodeId) : null) ?? {

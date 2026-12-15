@@ -1272,6 +1272,372 @@ function initSchema(db: Database.Database) {
   ensureColumns("evaluations", attemptTrackingColumns);
   ensureColumns("exam_mock_attempts", attemptTrackingColumns);
 
+  // Phase 6.5: Global Exam Catalog, Official Syllabus/Competency Graph, 0-4 Maturity & Notice Diffs
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS syllabus_nodes (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      subject_id TEXT REFERENCES subjects(id) ON DELETE SET NULL,
+      parent_id TEXT REFERENCES syllabus_nodes(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      description TEXT,
+      node_kind TEXT NOT NULL DEFAULT 'knowledge_topic'
+        CHECK(node_kind IN ('knowledge_topic', 'skill_competency')),
+      weight REAL NOT NULL DEFAULT 1.0,
+      estimated_minutes INTEGER NOT NULL DEFAULT 60,
+      order_index INTEGER NOT NULL DEFAULT 0,
+      source_count INTEGER NOT NULL DEFAULT 0,
+      maturity_level INTEGER NOT NULL DEFAULT 0
+        CHECK(maturity_level BETWEEN 0 AND 4),
+      study_percent REAL NOT NULL DEFAULT 0,
+      drill_reps INTEGER NOT NULL DEFAULT 0,
+      accuracy_percent REAL NOT NULL DEFAULT 0,
+      avg_sec_per_q REAL NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS syllabus_node_edges (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      from_node_id TEXT NOT NULL REFERENCES syllabus_nodes(id) ON DELETE CASCADE,
+      to_node_id TEXT NOT NULL REFERENCES syllabus_nodes(id) ON DELETE CASCADE,
+      relation_type TEXT NOT NULL DEFAULT 'prerequisite'
+        CHECK(relation_type IN ('prerequisite', 'maps_to', 'related')),
+      UNIQUE(from_node_id, to_node_id, relation_type)
+    );
+
+    CREATE TABLE IF NOT EXISTS stage_node_targets (
+      id TEXT PRIMARY KEY,
+      stage_id TEXT NOT NULL REFERENCES exam_stages(id) ON DELETE CASCADE,
+      syllabus_node_id TEXT NOT NULL REFERENCES syllabus_nodes(id) ON DELETE CASCADE,
+      required_modality TEXT NOT NULL DEFAULT 'mcq_single',
+      target_bloom_level TEXT NOT NULL DEFAULT 'apply',
+      stage_maturity_level INTEGER NOT NULL DEFAULT 0
+        CHECK(stage_maturity_level BETWEEN 0 AND 4),
+      stage_verified_percent REAL NOT NULL DEFAULT 0,
+      last_verified_at TEXT,
+      UNIQUE(stage_id, syllabus_node_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS syllabus_node_links (
+      id TEXT PRIMARY KEY,
+      syllabus_node_id TEXT NOT NULL REFERENCES syllabus_nodes(id) ON DELETE CASCADE,
+      link_type TEXT NOT NULL CHECK(link_type IN ('material', 'chunk', 'ca_entry', 'video_segment')),
+      target_id TEXT NOT NULL,
+      provenance_layer TEXT NOT NULL DEFAULT 'ai_cleaned'
+        CHECK(provenance_layer IN ('verbatim', 'ai_cleaned', 'ai_generated')),
+      relevance_score REAL NOT NULL DEFAULT 1.0,
+      dedup_hash TEXT,
+      conflict_flag INTEGER NOT NULL DEFAULT 0,
+      conflict_note TEXT,
+      conflict_resolved_at TEXT,
+      created_at TEXT NOT NULL,
+      UNIQUE(syllabus_node_id, link_type, target_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS official_notice_diffs (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      source_url TEXT NOT NULL,
+      detected_field TEXT NOT NULL,
+      old_value TEXT,
+      new_value TEXT NOT NULL,
+      confidence REAL NOT NULL DEFAULT 0.85,
+      status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending', 'applied', 'dismissed')),
+      detected_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_syllabus_nodes_track ON syllabus_nodes(track_id, parent_id, order_index ASC);
+    CREATE INDEX IF NOT EXISTS idx_syllabus_nodes_subject ON syllabus_nodes(subject_id);
+    CREATE INDEX IF NOT EXISTS idx_syllabus_node_edges_track ON syllabus_node_edges(track_id, from_node_id);
+    CREATE INDEX IF NOT EXISTS idx_syllabus_node_edges_to ON syllabus_node_edges(to_node_id, relation_type);
+    CREATE INDEX IF NOT EXISTS idx_stage_node_targets_stage ON stage_node_targets(stage_id);
+    CREATE INDEX IF NOT EXISTS idx_stage_node_targets_node ON stage_node_targets(syllabus_node_id);
+    CREATE INDEX IF NOT EXISTS idx_syllabus_node_links_node ON syllabus_node_links(syllabus_node_id, link_type);
+    CREATE INDEX IF NOT EXISTS idx_syllabus_node_links_target ON syllabus_node_links(link_type, target_id);
+    CREATE INDEX IF NOT EXISTS idx_syllabus_node_links_conflict ON syllabus_node_links(conflict_flag);
+    CREATE INDEX IF NOT EXISTS idx_official_notice_diffs_track ON official_notice_diffs(track_id, status, detected_at DESC);
+  `);
+
+  // Phase 6.6: Core Accountability Engine, Backward Prep Cadence, Cut-Off ROI, Risk Register & Dynamic Pivots
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS objectives (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      parent_objective_id TEXT REFERENCES objectives(id) ON DELETE CASCADE,
+      stage_id TEXT REFERENCES exam_stages(id) ON DELETE SET NULL,
+      syllabus_node_id TEXT REFERENCES syllabus_nodes(id) ON DELETE SET NULL,
+      title TEXT NOT NULL,
+      intent TEXT,
+      owner_role TEXT NOT NULL DEFAULT 'aspirant',
+      lifecycle_state TEXT NOT NULL DEFAULT 'active'
+        CHECK(lifecycle_state IN (
+          'draft', 'defined', 'awaiting_agreement', 'active',
+          'under_review', 'revision_proposed', 'closed'
+        )),
+      historical_cutoff REAL,
+      safety_buffer REAL NOT NULL DEFAULT 15,
+      target_score REAL,
+      current_projected_score REAL NOT NULL DEFAULT 0,
+      active_version_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS objective_versions (
+      id TEXT PRIMARY KEY,
+      objective_id TEXT NOT NULL REFERENCES objectives(id) ON DELETE CASCADE,
+      version_number INTEGER NOT NULL,
+      scope_json TEXT NOT NULL DEFAULT '{}',
+      start_date TEXT NOT NULL,
+      target_date TEXT NOT NULL,
+      daily_minutes_weekday INTEGER NOT NULL DEFAULT 120,
+      daily_minutes_weekend INTEGER NOT NULL DEFAULT 240,
+      measurement_rules_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      UNIQUE(objective_id, version_number)
+    );
+
+    CREATE TABLE IF NOT EXISTS objective_revisions (
+      id TEXT PRIMARY KEY,
+      objective_id TEXT NOT NULL REFERENCES objectives(id) ON DELETE CASCADE,
+      from_version_id TEXT REFERENCES objective_versions(id) ON DELETE SET NULL,
+      to_version_id TEXT NOT NULL REFERENCES objective_versions(id) ON DELETE CASCADE,
+      revision_type TEXT NOT NULL
+        CHECK(revision_type IN ('scope', 'timeline', 'measurement', 'ownership', 'strategic')),
+      pivot_strategy TEXT NOT NULL DEFAULT 'manual'
+        CHECK(pivot_strategy IN ('compress', 'reallocate', 're_sequence', 'manual')),
+      trigger_reason TEXT NOT NULL,
+      impact_summary_json TEXT NOT NULL DEFAULT '{}',
+      fair_review_factors_json TEXT NOT NULL DEFAULT '{}',
+      approved_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS attempt_windows (
+      id TEXT PRIMARY KEY,
+      stage_id TEXT NOT NULL REFERENCES exam_stages(id) ON DELETE CASCADE,
+      label TEXT NOT NULL,
+      registration_start TEXT,
+      registration_end TEXT,
+      exam_date TEXT,
+      aggregation_rule TEXT NOT NULL DEFAULT 'latest'
+        CHECK(aggregation_rule IN ('latest', 'best_of', 'superscore')),
+      exemption_min_percent REAL,
+      exemption_valid_attempts INTEGER,
+      order_index INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS prep_phases (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      phase_kind TEXT NOT NULL
+        CHECK(phase_kind IN (
+          'integrated_foundation', 'stage_sprint', 'revision_mock',
+          'peak_recall', 'practical_training'
+        )),
+      deadline_mode TEXT NOT NULL DEFAULT 'normal'
+        CHECK(deadline_mode IN (
+          'normal', 'intensive', 'final_revision', 'last_7_days', 'last_24_hours'
+        )),
+      focus_stage_id TEXT REFERENCES exam_stages(id) ON DELETE SET NULL,
+      start_date TEXT NOT NULL,
+      end_date TEXT NOT NULL,
+      stage_mix_json TEXT NOT NULL DEFAULT '{}',
+      order_index INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS cadence_blocks (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      objective_id TEXT REFERENCES objectives(id) ON DELETE SET NULL,
+      horizon TEXT NOT NULL
+        CHECK(horizon IN ('daily', 'weekly', 'monthly', 'quarterly', 'final_weeks')),
+      block_kind TEXT NOT NULL
+        CHECK(block_kind IN (
+          'static_study', 'growing_syllabus', 'spaced_revision',
+          'dpp', 'weekly_sectional', 'monthly_cumulative',
+          'exam_slot_mock', 'red_sheet_review'
+        )),
+      effort_bucket TEXT NOT NULL
+        CHECK(effort_bucket IN ('acquire', 'consolidate', 'verify', 'sharpen')),
+      scheduled_date TEXT NOT NULL,
+      planned_minutes INTEGER NOT NULL DEFAULT 45,
+      actual_minutes INTEGER NOT NULL DEFAULT 0,
+      syllabus_node_ids_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending', 'in_progress', 'completed', 'rolled_over')),
+      yield_delta_json TEXT NOT NULL DEFAULT '{}',
+      completed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS critical_risks (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      stage_id TEXT REFERENCES exam_stages(id) ON DELETE SET NULL,
+      syllabus_node_id TEXT REFERENCES syllabus_nodes(id) ON DELETE SET NULL,
+      risk_kind TEXT NOT NULL
+        CHECK(risk_kind IN (
+          'qualifying_gate_floor', 'supply_gap_high_weight',
+          'retention_decay', 'ca_backlog', 'speed_deficit'
+        )),
+      severity TEXT NOT NULL DEFAULT 'high'
+        CHECK(severity IN ('medium', 'high', 'critical')),
+      title TEXT NOT NULL,
+      metric_snapshot_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'open'
+        CHECK(status IN ('open', 'mitigated', 'resolved')),
+      detected_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS effort_ledger_events (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      syllabus_node_id TEXT REFERENCES syllabus_nodes(id) ON DELETE SET NULL,
+      cadence_block_id TEXT REFERENCES cadence_blocks(id) ON DELETE SET NULL,
+      effort_bucket TEXT NOT NULL
+        CHECK(effort_bucket IN ('acquire', 'consolidate', 'verify', 'sharpen')),
+      active_seconds INTEGER NOT NULL DEFAULT 0,
+      questions_attempted INTEGER NOT NULL DEFAULT 0,
+      avg_sec_per_q REAL,
+      exam_benchmark_sec_per_q REAL,
+      recorded_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_objectives_track ON objectives(track_id, parent_objective_id, stage_id);
+    CREATE INDEX IF NOT EXISTS idx_objectives_node ON objectives(syllabus_node_id);
+    CREATE INDEX IF NOT EXISTS idx_objective_versions_obj ON objective_versions(objective_id, version_number DESC);
+    CREATE INDEX IF NOT EXISTS idx_objective_revisions_obj ON objective_revisions(objective_id, approved_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_attempt_windows_stage ON attempt_windows(stage_id, order_index ASC);
+    CREATE INDEX IF NOT EXISTS idx_prep_phases_track ON prep_phases(track_id, order_index ASC, start_date ASC);
+    CREATE INDEX IF NOT EXISTS idx_cadence_blocks_track ON cadence_blocks(track_id, horizon, scheduled_date ASC, status);
+    CREATE INDEX IF NOT EXISTS idx_cadence_blocks_obj ON cadence_blocks(objective_id);
+    CREATE INDEX IF NOT EXISTS idx_critical_risks_track ON critical_risks(track_id, status, severity);
+    CREATE INDEX IF NOT EXISTS idx_effort_ledger_track ON effort_ledger_events(track_id, effort_bucket, recorded_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_effort_ledger_node ON effort_ledger_events(syllabus_node_id, effort_bucket);
+  `);
+
+  // Phase 6.7: Modular Coaching Skills, Paper-Craft Telemetry, Evidence-Gated Corrective Actions & Red Sheets
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS corrective_actions (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      stage_id TEXT REFERENCES exam_stages(id) ON DELETE SET NULL,
+      syllabus_node_id TEXT REFERENCES syllabus_nodes(id) ON DELETE SET NULL,
+      source_attempt_id TEXT,
+      error_bucket TEXT NOT NULL
+        CHECK(error_bucket IN ('supply_gap', 'concept_decay', 'silly_misread', 'strategy_time_trap')),
+      root_cause_note TEXT NOT NULL,
+      remediation_plan_json TEXT NOT NULL DEFAULT '{}',
+      deadline_date TEXT,
+      status TEXT NOT NULL DEFAULT 'open'
+        CHECK(status IN ('open', 'in_progress', 'awaiting_verification', 'verified_closed')),
+      verification_evidence_id TEXT,
+      created_at TEXT NOT NULL,
+      closed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS paper_craft_sessions (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      stage_id TEXT REFERENCES exam_stages(id) ON DELETE SET NULL,
+      mock_attempt_id TEXT,
+      pass1_seconds INTEGER NOT NULL DEFAULT 0,
+      pass2_seconds INTEGER NOT NULL DEFAULT 0,
+      pass3_seconds INTEGER NOT NULL DEFAULT 0,
+      sure_shot_count INTEGER NOT NULL DEFAULT 0,
+      sure_shot_correct INTEGER NOT NULL DEFAULT 0,
+      fifty_fifty_count INTEGER NOT NULL DEFAULT 0,
+      fifty_fifty_correct INTEGER NOT NULL DEFAULT 0,
+      wild_guess_count INTEGER NOT NULL DEFAULT 0,
+      wild_guess_correct INTEGER NOT NULL DEFAULT 0,
+      blank_count INTEGER NOT NULL DEFAULT 0,
+      blank_penalty_marks_lost REAL NOT NULL DEFAULT 0,
+      negative_marks_lost REAL NOT NULL DEFAULT 0,
+      ev_delta_fifty_fifty REAL NOT NULL DEFAULT 0,
+      dangerous_misconceptions_count INTEGER NOT NULL DEFAULT 0,
+      avg_sec_per_q REAL NOT NULL DEFAULT 0,
+      exam_benchmark_sec_per_q REAL NOT NULL DEFAULT 60,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS coaching_skill_runs (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      skill_slug TEXT NOT NULL
+        CHECK(skill_slug IN (
+          'cutoff-navigator', 'dynamic-pivot-coach', 'paper-craft-strategist',
+          'growing-syllabus-curator', 'spaced-revision-architect', 'error-autopsy-mentor'
+        )),
+      trigger_event TEXT NOT NULL DEFAULT 'manual',
+      input_snapshot_json TEXT NOT NULL DEFAULT '{}',
+      output_json TEXT NOT NULL DEFAULT '{}',
+      model_used TEXT NOT NULL DEFAULT 'deterministic',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS red_sheets (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      syllabus_node_id TEXT REFERENCES syllabus_nodes(id) ON DELETE SET NULL,
+      title TEXT NOT NULL,
+      markdown_content TEXT NOT NULL,
+      audio_summary_script TEXT,
+      audio_language TEXT NOT NULL DEFAULT 'hinglish',
+      source_highlight_ids_json TEXT NOT NULL DEFAULT '[]',
+      source_action_ids_json TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_corrective_actions_track ON corrective_actions(track_id, status, error_bucket);
+    CREATE INDEX IF NOT EXISTS idx_corrective_actions_node ON corrective_actions(syllabus_node_id, status);
+    CREATE INDEX IF NOT EXISTS idx_paper_craft_track ON paper_craft_sessions(track_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_paper_craft_stage ON paper_craft_sessions(stage_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_skill_runs_track ON coaching_skill_runs(track_id, skill_slug, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_red_sheets_track ON red_sheets(track_id, syllabus_node_id, updated_at DESC);
+
+    -- Phase 6.5.1: Grounded Scout Cache, Live Clock Preferences & Multimodal Intake Uploads
+    CREATE TABLE IF NOT EXISTS exam_scout_cache (
+      cache_key TEXT PRIMARY KEY,
+      exam_name TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      sources_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_clock_preferences (
+      user_id TEXT PRIMARY KEY,
+      time_format TEXT NOT NULL DEFAULT '12h'
+        CHECK(time_format IN ('12h', '24h', 'compact')),
+      date_format TEXT NOT NULL DEFAULT 'DD/MM/YYYY'
+        CHECK(date_format IN ('DD/MM/YYYY', 'MM/DD/YYYY', 'DD MMM YYYY', 'YYYY-MM-DD')),
+      timezone TEXT NOT NULL DEFAULT 'auto',
+      show_seconds INTEGER NOT NULL DEFAULT 1,
+      show_exam_countdown INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS blueprint_intake_uploads (
+      id TEXT PRIMARY KEY,
+      track_id TEXT REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      intake_kind TEXT NOT NULL
+        CHECK(intake_kind IN ('syllabus', 'past_paper', 'timetable', 'notification')),
+      source_type TEXT NOT NULL
+        CHECK(source_type IN ('image', 'pdf', 'url', 'text')),
+      file_name TEXT,
+      source_url TEXT,
+      extracted_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_exam_scout_cache_expires ON exam_scout_cache(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_blueprint_intake_track ON blueprint_intake_uploads(track_id, created_at DESC);
+  `);
+
   // Local single-user mode: preserve any API keys/settings previously stored in user_settings
   db.exec(`
     INSERT OR IGNORE INTO settings (key, value, updated_at)

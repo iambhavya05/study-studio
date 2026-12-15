@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { TimeActivityType } from "@/lib/exam/types";
+import type { EffortBucket } from "@/types/study-studio-v6-6";
 
 export const IDLE_THRESHOLD_MS = 90_000;
 export const FLUSH_INTERVAL_MS = 30_000;
@@ -11,6 +12,10 @@ export type TimeTrackerPauseReason = "hidden" | "idle" | null;
 
 export interface UseActiveTimeTrackerOptions {
   examProfileId: string | null;
+  trackId?: string | null;
+  syllabusNodeId?: string | null;
+  cadenceBlockId?: string | null;
+  effortBucket?: EffortBucket | null;
   nodeId: string | null;
   activityType: TimeActivityType;
   enabled?: boolean;
@@ -27,12 +32,30 @@ export interface UseActiveTimeTrackerResult {
 
 interface TrackerContext {
   examProfileId: string | null;
+  trackId: string | null;
+  syllabusNodeId: string | null;
+  cadenceBlockId: string | null;
+  effortBucket: EffortBucket | null;
   nodeId: string | null;
   activityType: TimeActivityType;
 }
 
 function makeSliceKey(ctx: TrackerContext): string {
-  return `${ctx.examProfileId ?? ""}::${ctx.nodeId ?? ""}::${ctx.activityType}`;
+  return `${ctx.examProfileId ?? ""}::${ctx.trackId ?? ""}::${ctx.syllabusNodeId ?? ctx.nodeId ?? ""}::${ctx.effortBucket ?? ctx.activityType}`;
+}
+
+function mapActivityToEffortBucket(activityType: TimeActivityType): EffortBucket {
+  switch (activityType) {
+    case "test":
+      return "verify";
+    case "revise":
+      return "consolidate";
+    case "ai_assist":
+    case "voice":
+      return "sharpen";
+    default:
+      return "acquire";
+  }
 }
 
 function generateSessionId(): string {
@@ -67,13 +90,25 @@ export function useActiveTimeTracker(
 ): UseActiveTimeTrackerResult {
   const {
     examProfileId,
+    trackId = null,
+    syllabusNodeId = null,
+    cadenceBlockId = null,
+    effortBucket = null,
     nodeId,
     activityType,
     enabled = true,
     audioPlaying = false,
   } = opts;
 
-  const currentSliceKey = makeSliceKey({ examProfileId, nodeId, activityType });
+  const currentSliceKey = makeSliceKey({
+    examProfileId,
+    trackId,
+    syllabusNodeId,
+    cadenceBlockId,
+    effortBucket,
+    nodeId,
+    activityType,
+  });
 
   const [sliceState, setSliceState] = useState<{
     sliceKey: string;
@@ -89,6 +124,10 @@ export function useActiveTimeTracker(
   const segmentStartIsoRef = useRef<string | null>(null);
   const contextRef = useRef<TrackerContext>({
     examProfileId,
+    trackId,
+    syllabusNodeId,
+    cadenceBlockId,
+    effortBucket,
     nodeId,
     activityType,
   });
@@ -119,6 +158,11 @@ export function useActiveTimeTracker(
       return {
         sessionId: ensureSessionId(),
         examProfileId: ctx.examProfileId,
+        trackId: ctx.trackId,
+        syllabusNodeId: ctx.syllabusNodeId,
+        cadenceBlockId: ctx.cadenceBlockId,
+        effortBucket:
+          ctx.effortBucket ?? mapActivityToEffortBucket(ctx.activityType),
         nodeId: ctx.nodeId,
         activityType: ctx.activityType,
         activeSeconds: delta,
@@ -134,26 +178,54 @@ export function useActiveTimeTracker(
       const payload = buildPayloadAndClearDelta(ctx);
       if (!payload) return;
 
+      const ledgerPayload = payload.trackId
+        ? JSON.stringify({
+            syllabusNodeId: payload.syllabusNodeId ?? payload.nodeId ?? null,
+            cadenceBlockId: payload.cadenceBlockId ?? null,
+            effortBucket: payload.effortBucket,
+            activeSeconds: payload.activeSeconds,
+            questionsAttempted: 0,
+          })
+        : null;
+
+      let sentAny = false;
       try {
-        const res = await fetch("/api/exam/time", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-          keepalive,
-        });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
+        if (payload.examProfileId) {
+          const res = await fetch("/api/exam/time", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+            keepalive,
+          });
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          sentAny = true;
+        }
+
+        if (payload.trackId && ledgerPayload) {
+          const ledgerRes = await fetch(
+            `/api/tracks/${encodeURIComponent(payload.trackId)}/effort-ledger`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: ledgerPayload,
+              keepalive,
+            }
+          );
+          if (!ledgerRes.ok && !sentAny) {
+            throw new Error(`HTTP ${ledgerRes.status}`);
+          }
+          sentAny = true;
         }
       } catch {
-        const current = contextRef.current;
-        if (
-          current.examProfileId === ctx.examProfileId &&
-          current.nodeId === ctx.nodeId &&
-          current.activityType === ctx.activityType
-        ) {
-          unsentSecondsRef.current += payload.activeSeconds;
-          if (!segmentStartIsoRef.current) {
-            segmentStartIsoRef.current = payload.startedAt;
+        if (!sentAny) {
+          const current = contextRef.current;
+          if (makeSliceKey(current) === makeSliceKey(ctx)) {
+            unsentSecondsRef.current += payload.activeSeconds;
+            if (!segmentStartIsoRef.current) {
+              segmentStartIsoRef.current = payload.startedAt;
+            }
           }
         }
       }
@@ -166,23 +238,53 @@ export function useActiveTimeTracker(
       const payload = buildPayloadAndClearDelta(ctx);
       if (!payload) return;
 
-      const serialized = JSON.stringify(payload);
-      if (
-        typeof navigator !== "undefined" &&
-        typeof navigator.sendBeacon === "function"
-      ) {
-        const blob = new Blob([serialized], { type: "application/json" });
-        const queued = navigator.sendBeacon("/api/exam/time", blob);
-        if (queued) return;
+      if (payload.examProfileId) {
+        const serialized = JSON.stringify(payload);
+        let delivered = false;
+        if (
+          typeof navigator !== "undefined" &&
+          typeof navigator.sendBeacon === "function"
+        ) {
+          const blob = new Blob([serialized], { type: "application/json" });
+          delivered = navigator.sendBeacon("/api/exam/time", blob);
+        }
+        if (!delivered && typeof fetch === "function") {
+          void fetch("/api/exam/time", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: serialized,
+            keepalive: true,
+          }).catch(() => {});
+        }
       }
 
-      if (typeof fetch === "function") {
-        void fetch("/api/exam/time", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: serialized,
-          keepalive: true,
-        }).catch(() => {});
+      if (payload.trackId) {
+        const ledgerUrl = `/api/tracks/${encodeURIComponent(payload.trackId)}/effort-ledger`;
+        const ledgerSerialized = JSON.stringify({
+          syllabusNodeId: payload.syllabusNodeId ?? payload.nodeId ?? null,
+          cadenceBlockId: payload.cadenceBlockId ?? null,
+          effortBucket: payload.effortBucket,
+          activeSeconds: payload.activeSeconds,
+          questionsAttempted: 0,
+        });
+        let ledgerDelivered = false;
+        if (
+          typeof navigator !== "undefined" &&
+          typeof navigator.sendBeacon === "function"
+        ) {
+          const blob = new Blob([ledgerSerialized], {
+            type: "application/json",
+          });
+          ledgerDelivered = navigator.sendBeacon(ledgerUrl, blob);
+        }
+        if (!ledgerDelivered && typeof fetch === "function") {
+          void fetch(ledgerUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: ledgerSerialized,
+            keepalive: true,
+          }).catch(() => {});
+        }
       }
     },
     [buildPayloadAndClearDelta]
@@ -192,19 +294,34 @@ export function useActiveTimeTracker(
     await flushViaFetch(contextRef.current, false);
   }, [flushViaFetch]);
 
-  // Flush clean delta when nodeId, activityType, or examProfileId changes.
+  // Flush clean delta when nodeId, trackId, activityType, effortBucket, or examProfileId changes.
   useEffect(() => {
     const prev = contextRef.current;
-    const contextChanged =
-      prev.examProfileId !== examProfileId ||
-      prev.nodeId !== nodeId ||
-      prev.activityType !== activityType;
+    const next: TrackerContext = {
+      examProfileId,
+      trackId,
+      syllabusNodeId,
+      cadenceBlockId,
+      effortBucket,
+      nodeId,
+      activityType,
+    };
+    const contextChanged = makeSliceKey(prev) !== makeSliceKey(next);
 
     if (contextChanged) {
       void flushViaFetch(prev, true);
-      contextRef.current = { examProfileId, nodeId, activityType };
+      contextRef.current = next;
     }
-  }, [examProfileId, nodeId, activityType, flushViaFetch]);
+  }, [
+    examProfileId,
+    trackId,
+    syllabusNodeId,
+    cadenceBlockId,
+    effortBucket,
+    nodeId,
+    activityType,
+    flushViaFetch,
+  ]);
 
   // Sync runtime refs and flush if tracking is paused via enabled=false.
   useEffect(() => {

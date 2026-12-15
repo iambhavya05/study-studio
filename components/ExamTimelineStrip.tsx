@@ -208,7 +208,9 @@ export function ExamTimelineStrip({
                     )}
                     {typeof gate.shortlist_ratio === "number" && (
                       <span className="rounded bg-amber-50 px-1.5 py-0.5 font-medium text-[#9a3412]">
-                        {gate.shortlist_ratio}x shortlist
+                        {gate.shortlist_ratio > 0 && gate.shortlist_ratio < 1
+                          ? `Top ${Math.round(gate.shortlist_ratio * 100)}% (1:${Math.max(1, Math.round(1 / gate.shortlist_ratio))} Shortlist)`
+                          : `${gate.shortlist_ratio}x shortlist`}
                       </span>
                     )}
                     {typeof gate.exemption_threshold === "number" && (

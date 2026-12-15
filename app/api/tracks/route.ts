@@ -13,7 +13,29 @@ import {
 import { errorResponse } from "@/lib/api-helpers";
 import { EntityNotFoundError, withUserScope } from "@/lib/auth/guards";
 import { isValidDomain } from "@/lib/domains";
+import { getExamCatalogEntryBySlug } from "@/lib/exam/catalog";
+import { hydrateCatalogSyllabusToTrack } from "@/lib/exam/syllabus-graph";
+import {
+  applyPastPaperWeightBoosts,
+  buildHorizonRetentionPlan,
+} from "@/lib/exam/horizon-retention";
+import { resolveEffectiveTimezone } from "@/lib/clock/time-prefs";
+import { seedTrackObjectiveHierarchy } from "@/lib/accountability/objectives";
+import {
+  persistTrackPrepPhases,
+  seedDefaultAttemptWindows,
+} from "@/lib/exam/prep-planner";
+import { generateCadenceBlocks } from "@/lib/exam/cutoff-roi";
 import { seedObjectivesFromSyllabus } from "@/lib/objectives-store";
+import type {
+  ExamCatalogEdge,
+  ExamCatalogEntry,
+  ExamCatalogNode,
+  MultimodalIntakeResult,
+  RetentionBlueprintPlan,
+  ScoutedPaperLink,
+  TopicWeightBoost,
+} from "@/types/study-studio-v6-5";
 import { parseSyllabusDeterministic } from "@/lib/syllabus-parser";
 import type { DomainCategory, Subject, SubjectMode } from "@/lib/types";
 import type {
@@ -137,6 +159,7 @@ interface RawAttemptRow {
 }
 
 interface SectionInput {
+  section_key?: string;
   title?: string;
   modalities?: QuestionModality[];
   modalities_json?: string;
@@ -169,6 +192,7 @@ interface SectionInput {
 }
 
 interface StageInput {
+  stage_key?: string;
   title?: string;
   stage_kind?: StageKind;
   stage_date?: string | null;
@@ -534,6 +558,24 @@ export async function POST(req: NextRequest) {
         milestones?: MilestoneInput[];
         approaches?: ApproachInput[];
         deliverables?: DeliverableInput[];
+        catalog_slug?: string;
+        catalogSlug?: string;
+        catalog_entry?: ExamCatalogEntry | null;
+        catalogEntry?: ExamCatalogEntry | null;
+        custom_nodes?: ExamCatalogNode[];
+        customNodes?: ExamCatalogNode[];
+        custom_edges?: ExamCatalogEdge[];
+        customEdges?: ExamCatalogEdge[];
+        retention_plan?: RetentionBlueprintPlan | null;
+        retentionPlan?: RetentionBlueprintPlan | null;
+        intake_upload_ids?: string[];
+        intakeUploadIds?: string[];
+        intake_results?: MultimodalIntakeResult[];
+        intakeResults?: MultimodalIntakeResult[];
+        topic_weight_boosts?: TopicWeightBoost[];
+        topicWeightBoosts?: TopicWeightBoost[];
+        past_paper_links?: ScoutedPaperLink[];
+        pastPaperLinks?: ScoutedPaperLink[];
       };
 
       const trackType: GoalTrackType =
@@ -656,6 +698,143 @@ export async function POST(req: NextRequest) {
       const trackId = newId();
       const ts = nowIso();
 
+      const requestedCatalogSlug =
+        typeof body.catalogSlug === "string"
+          ? body.catalogSlug.trim()
+          : typeof body.catalog_slug === "string"
+            ? body.catalog_slug.trim()
+            : typeof parsedConfigObj.catalogSlug === "string"
+              ? parsedConfigObj.catalogSlug.trim()
+              : "";
+      const effectiveCatalogEntry: ExamCatalogEntry | undefined =
+        (body.catalogEntry ?? body.catalog_entry) ||
+        (requestedCatalogSlug
+          ? getExamCatalogEntryBySlug(requestedCatalogSlug) ?? undefined
+          : undefined);
+      const customNodes = Array.isArray(body.customNodes)
+        ? body.customNodes
+        : Array.isArray(body.custom_nodes)
+          ? body.custom_nodes
+          : undefined;
+      const customEdges = Array.isArray(body.customEdges)
+        ? body.customEdges
+        : Array.isArray(body.custom_edges)
+          ? body.custom_edges
+          : undefined;
+
+      const rawTopicBoosts = Array.isArray(body.topicWeightBoosts)
+        ? body.topicWeightBoosts
+        : Array.isArray(body.topic_weight_boosts)
+          ? body.topic_weight_boosts
+          : Array.isArray(parsedConfigObj.topicWeightBoosts)
+            ? (parsedConfigObj.topicWeightBoosts as TopicWeightBoost[])
+            : [];
+      const rawPastPaperLinks = Array.isArray(body.pastPaperLinks)
+        ? body.pastPaperLinks
+        : Array.isArray(body.past_paper_links)
+          ? body.past_paper_links
+          : Array.isArray(parsedConfigObj.pastPaperLinks)
+            ? (parsedConfigObj.pastPaperLinks as ScoutedPaperLink[])
+            : [];
+      const intakeUploadIds = (
+        Array.isArray(body.intakeUploadIds)
+          ? body.intakeUploadIds
+          : Array.isArray(body.intake_upload_ids)
+            ? body.intake_upload_ids
+            : []
+      ).filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+      const inlineIntakeResults = Array.isArray(body.intakeResults)
+        ? body.intakeResults
+        : Array.isArray(body.intake_results)
+          ? body.intake_results
+          : [];
+
+      const mergedBoosts: TopicWeightBoost[] = [...rawTopicBoosts];
+      for (const item of inlineIntakeResults) {
+        if (Array.isArray(item?.topicWeightBoosts)) {
+          mergedBoosts.push(...item.topicWeightBoosts);
+        }
+      }
+
+      const boostedCatalogEntry: ExamCatalogEntry | undefined =
+        effectiveCatalogEntry && mergedBoosts.length > 0
+          ? {
+              ...effectiveCatalogEntry,
+              nodes: applyPastPaperWeightBoosts(
+                effectiveCatalogEntry.nodes,
+                mergedBoosts
+              ),
+            }
+          : effectiveCatalogEntry;
+      const boostedCustomNodes: ExamCatalogNode[] | undefined =
+        customNodes && mergedBoosts.length > 0
+          ? applyPastPaperWeightBoosts(customNodes, mergedBoosts)
+          : customNodes;
+
+      const clockPrefRow = db
+        .prepare(
+          "SELECT timezone FROM user_clock_preferences WHERE user_id = ? LIMIT 1"
+        )
+        .get(effectiveUserId) as { timezone?: string } | undefined;
+      const resolvedTimezone = resolveEffectiveTimezone(
+        clockPrefRow?.timezone || "auto"
+      );
+
+      const planSourceNodes =
+        boostedCustomNodes && boostedCustomNodes.length > 0
+          ? boostedCustomNodes
+          : boostedCatalogEntry?.nodes ?? [];
+      const providedRetentionPlan = body.retentionPlan ?? body.retention_plan;
+      const retentionPlan: RetentionBlueprintPlan | null =
+        trackType === "exam"
+          ? providedRetentionPlan && typeof providedRetentionPlan === "object"
+            ? providedRetentionPlan
+            : buildHorizonRetentionPlan({
+                anchorIsoNow: ts,
+                timezone: resolvedTimezone,
+                targetDate,
+                stages: stageInputs.map((st, idx) => ({
+                  title: (st.title || `Stage ${idx + 1}`).trim(),
+                  stageDate: st.stage_date ?? null,
+                  stageKind: st.stage_kind,
+                })),
+                milestones: Array.isArray(body.milestones)
+                  ? body.milestones
+                      .filter((m) => m?.title && m?.event_date)
+                      .map((m) => ({
+                        title: m.title!.trim(),
+                        eventDate: m.event_date!.trim(),
+                      }))
+                  : [],
+                nodes: planSourceNodes.map((n) => ({
+                  title: n.title,
+                  weight: n.weight,
+                  nodeKey: n.node_key,
+                })),
+                topicWeightBoosts: mergedBoosts,
+                category: effectiveCatalogEntry?.category,
+                catalogSlug: requestedCatalogSlug || effectiveCatalogEntry?.slug || null,
+              })
+          : null;
+
+      const enrichedConfigObj: Record<string, unknown> = {
+        ...parsedConfigObj,
+        ...(rawPastPaperLinks.length > 0
+          ? { pastPaperLinks: rawPastPaperLinks }
+          : {}),
+        ...(mergedBoosts.length > 0
+          ? { topicWeightBoosts: mergedBoosts }
+          : {}),
+        ...(retentionPlan ? { retentionPlan } : {}),
+      };
+      const finalConfigJson = JSON.stringify(enrichedConfigObj);
+
+      let syllabusHydrated: {
+        createdNodes: number;
+        createdEdges: number;
+        createdStageTargets: number;
+      } | null = null;
+
       const tx = db.transaction(() => {
         db.prepare(
           `INSERT INTO goal_tracks (
@@ -670,11 +849,54 @@ export async function POST(req: NextRequest) {
           objectiveStatement,
           targetDate,
           dailyMinutes,
-          configJson,
+          finalConfigJson,
           status,
           ts,
           ts
         );
+
+        if (intakeUploadIds.length > 0) {
+          const linkUploadStmt = db.prepare(
+            `UPDATE blueprint_intake_uploads
+             SET track_id = ?
+             WHERE id = ? AND (track_id IS NULL OR track_id = ?)`
+          );
+          for (const uploadId of intakeUploadIds) {
+            linkUploadStmt.run(trackId, uploadId, trackId);
+          }
+        }
+        if (inlineIntakeResults.length > 0) {
+          const insertIntakeStmt = db.prepare(
+            `INSERT INTO blueprint_intake_uploads (
+              id, track_id, intake_kind, source_type, file_name, source_url, extracted_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          );
+          for (const item of inlineIntakeResults) {
+            if (!item || item.intakeId) continue;
+            const kind =
+              item.intakeKind === "past_paper" ||
+              item.intakeKind === "timetable" ||
+              item.intakeKind === "notification"
+                ? item.intakeKind
+                : "syllabus";
+            const srcType =
+              item.sourceType === "image" ||
+              item.sourceType === "pdf" ||
+              item.sourceType === "url"
+                ? item.sourceType
+                : "text";
+            insertIntakeStmt.run(
+              newId(),
+              trackId,
+              kind,
+              srcType,
+              item.fileName ?? null,
+              item.sourceUrl ?? null,
+              JSON.stringify(item),
+              ts
+            );
+          }
+        }
 
         const upsertTrackSubject = db.prepare(
           `INSERT INTO track_subjects (id, track_id, subject_id, role_label, weight, order_index)
@@ -786,14 +1008,44 @@ export async function POST(req: NextRequest) {
         );
 
         const createdStageIds: string[] = [];
+        const stageIdByKey: Record<string, string> = {};
+        const subjectIdBySectionKey: Record<string, string> = {};
+        const seededStages: Array<{
+          id: string;
+          title: string;
+          stage_kind: string;
+          stage_date: string | null;
+          duration_minutes: number | null;
+          gate_rules_json: string;
+          order_index: number;
+        }> = [];
+        const seededSections: Array<{
+          id: string;
+          stage_id: string;
+          marks_weight: number | null;
+          scoring_rules_json: string;
+        }> = [];
+
         stageInputs.forEach((st, sIdx) => {
           const stageId = newId();
           createdStageIds.push(stageId);
+          const catalogStage = effectiveCatalogEntry?.stages?.[sIdx];
+          const stageKey =
+            (st.stage_key || catalogStage?.stage_key || "").trim();
+          if (stageKey) {
+            stageIdByKey[stageKey] = stageId;
+          }
 
+          const stageTitle = (st.title || `Stage ${sIdx + 1}`).trim();
           const stageKind: StageKind =
             st.stage_kind && VALID_STAGE_KINDS.has(st.stage_kind)
               ? st.stage_kind
               : "objective";
+          const stageDate =
+            typeof st.stage_date === "string" && st.stage_date.trim()
+              ? st.stage_date.trim()
+              : null;
+          const durationMins = toFiniteOrNull(st.duration_minutes);
           const timerMode: TimerMode =
             st.timer_mode && VALID_TIMER_MODES.has(st.timer_mode)
               ? st.timer_mode
@@ -802,20 +1054,28 @@ export async function POST(req: NextRequest) {
             st.gate_rules_json ?? st.gate_rules,
             { counts_toward_merit: true }
           );
+          const stageOrderIdx = toFiniteOrNull(st.order_index) ?? sIdx;
 
           insertStage.run(
             stageId,
             trackId,
-            (st.title || `Stage ${sIdx + 1}`).trim(),
+            stageTitle,
             stageKind,
-            typeof st.stage_date === "string" && st.stage_date.trim()
-              ? st.stage_date.trim()
-              : null,
-            toFiniteOrNull(st.duration_minutes),
+            stageDate,
+            durationMins,
             timerMode,
             gateRulesJson,
-            toFiniteOrNull(st.order_index) ?? sIdx
+            stageOrderIdx
           );
+          seededStages.push({
+            id: stageId,
+            title: stageTitle,
+            stage_kind: stageKind,
+            stage_date: stageDate,
+            duration_minutes: durationMins,
+            gate_rules_json: gateRulesJson,
+            order_index: stageOrderIdx,
+          });
 
           const secs = Array.isArray(st.sections) ? st.sections : [];
           secs.forEach((sec, secIdx) => {
@@ -864,6 +1124,14 @@ export async function POST(req: NextRequest) {
               });
             }
 
+            const catalogSec =
+              effectiveCatalogEntry?.stages?.[sIdx]?.sections?.[secIdx];
+            const sectionKey =
+              (sec.section_key || catalogSec?.section_key || "").trim();
+            if (resolvedSubjectId && sectionKey) {
+              subjectIdBySectionKey[sectionKey] = resolvedSubjectId;
+            }
+
             let modalitiesArr: QuestionModality[] = ["mcq_single"];
             if (Array.isArray(sec.modalities) && sec.modalities.length > 0) {
               const filtered = sec.modalities.filter((m) =>
@@ -895,21 +1163,29 @@ export async function POST(req: NextRequest) {
               }
             );
 
+            const sectionId = newId();
+            const marksWeightVal = toFiniteOrNull(sec.marks_weight);
             insertSection.run(
-              newId(),
+              sectionId,
               trackId,
               stageId,
               resolvedSubjectId,
               secTitle,
               JSON.stringify(modalitiesArr),
               toFiniteOrNull(sec.question_count),
-              toFiniteOrNull(sec.marks_weight),
+              marksWeightVal,
               toFiniteOrNull(sec.section_duration_minutes),
               scoringJson,
               sec.is_optional ? 1 : 0,
               sec.is_exempt ? 1 : 0,
               toFiniteOrNull(sec.order_index) ?? secIdx
             );
+            seededSections.push({
+              id: sectionId,
+              stage_id: stageId,
+              marks_weight: marksWeightVal,
+              scoring_rules_json: scoringJson,
+            });
           });
         });
 
@@ -1058,11 +1334,68 @@ export async function POST(req: NextRequest) {
             );
           });
         }
+
+        if (
+          boostedCatalogEntry ||
+          (Array.isArray(boostedCustomNodes) && boostedCustomNodes.length > 0)
+        ) {
+          const res = hydrateCatalogSyllabusToTrack(db, {
+            trackId,
+            catalogEntry: boostedCatalogEntry,
+            customNodes: boostedCustomNodes,
+            customEdges,
+            stageIdByKey,
+            subjectIdBySectionKey,
+          });
+          syllabusHydrated = {
+            createdNodes: res.createdNodes,
+            createdEdges: res.createdEdges,
+            createdStageTargets: res.createdStageTargets,
+          };
+        }
+
+        if (trackType === "exam") {
+          seedTrackObjectiveHierarchy(db, {
+            trackId,
+            trackTitle: title,
+            objectiveStatement,
+            targetDate,
+            dailyMinutes,
+            stages: seededStages,
+            sections: seededSections,
+            catalogEntry: effectiveCatalogEntry,
+          });
+          seedDefaultAttemptWindows(
+            {
+              trackId,
+              stages: seededStages,
+            },
+            db
+          );
+          persistTrackPrepPhases(
+            {
+              trackId,
+              stages: seededStages,
+              targetDate,
+            },
+            db
+          );
+          generateCadenceBlocks(
+            {
+              trackId,
+              horizon: "all",
+            },
+            db
+          );
+        }
       });
 
       tx();
       const hydrated = hydrateTrackBundle(trackId, scope);
-      return NextResponse.json(hydrated, { status: 201 });
+      return NextResponse.json(
+        { ...hydrated, syllabusHydrated },
+        { status: 201 }
+      );
     });
   } catch (err) {
     return errorResponse(err, 400);

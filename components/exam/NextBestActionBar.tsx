@@ -22,14 +22,48 @@ import type {
   NextBestAction,
   NextBestActionItem,
 } from "@/lib/exam/types";
+import type {
+  CriticalRiskItem,
+  DeadlineMode as Phase66DeadlineMode,
+  EffortBucket,
+} from "@/types/study-studio-v6-6";
+import type { LeisureChallengeOffer } from "@/types/study-studio-v6-7";
+import { LeisureChallengeCard } from "./LeisureChallengeCard";
+
+export interface Phase66NextActionContext {
+  trackId: string;
+  activePhaseTitle?: string | null;
+  deadlineMode?: Phase66DeadlineMode;
+  daysRemaining?: number | null;
+  dailyTargetMinutes?: number;
+  todayActiveMinutes?: number;
+  topRoiBlock?: {
+    blockId?: string;
+    title: string;
+    effortBucket: EffortBucket;
+    plannedMinutes: number;
+    nodeId?: string | null;
+    expectedMarksGain?: number | null;
+    roiScore?: number | null;
+  } | null;
+  highestRisk?: CriticalRiskItem | null;
+  leisureOffer?: LeisureChallengeOffer | null;
+  onLaunchLeisureOffer?: (offer: LeisureChallengeOffer) => void;
+  onLaunchBlock?: (
+    blockId: string | undefined,
+    nodeId: string | null,
+    effortBucket: EffortBucket
+  ) => void;
+}
 
 export interface NextBestActionBarProps {
-  plan: NextBestAction | null;
+  plan?: NextBestAction | null;
+  phase66Context?: Phase66NextActionContext | null;
   loading?: boolean;
   activeSessionSeconds?: number;
   isPaused?: boolean;
   pauseReason?: "hidden" | "idle" | null;
-  onExecuteAction: (item: NextBestActionItem) => void;
+  onExecuteAction?: (item: NextBestActionItem) => void;
   onLaunchLeisureChallenge?: (
     challenge: NonNullable<NextBestAction["leisure_challenge"]>
   ) => void;
@@ -89,7 +123,8 @@ function getActionCtaLabel(item: NextBestActionItem): string {
 }
 
 export function NextBestActionBar({
-  plan,
+  plan = null,
+  phase66Context = null,
   loading = false,
   activeSessionSeconds = 0,
   isPaused = false,
@@ -100,12 +135,19 @@ export function NextBestActionBar({
 }: NextBestActionBarProps) {
   const [queueExpanded, setQueueExpanded] = useState(false);
 
-  const deadlineMeta = plan
-    ? DEADLINE_MODE_STYLES[plan.deadline_mode]
-    : DEADLINE_MODE_STYLES.normal;
+  const effectiveMode: DeadlineMode =
+    plan?.deadline_mode ?? phase66Context?.deadlineMode ?? "normal";
+  const deadlineMeta =
+    DEADLINE_MODE_STYLES[effectiveMode] ?? DEADLINE_MODE_STYLES.normal;
+  const effectiveDaysRemaining =
+    plan?.days_remaining !== undefined
+      ? plan.days_remaining
+      : phase66Context?.daysRemaining ?? null;
 
-  const targetMinutes = plan?.daily_target_minutes ?? 90;
-  const activeMinutes = plan?.today_active_minutes ?? 0;
+  const targetMinutes =
+    plan?.daily_target_minutes ?? phase66Context?.dailyTargetMinutes ?? 120;
+  const activeMinutes =
+    plan?.today_active_minutes ?? phase66Context?.todayActiveMinutes ?? 0;
   const progressPct =
     targetMinutes > 0
       ? Math.min(100, Math.round((activeMinutes / targetMinutes) * 100))
@@ -113,81 +155,268 @@ export function NextBestActionBar({
   const remainingMinutes = Math.max(0, Math.round(targetMinutes - activeMinutes));
 
   const primary = plan?.primary_action ?? null;
+  const topBlock = phase66Context?.topRoiBlock ?? null;
+  const highestRisk = phase66Context?.highestRisk ?? null;
+  const phase67LeisureOffer = phase66Context?.leisureOffer ?? null;
   const leisure = plan?.leisure_challenge ?? null;
   const leisureUnlocked = Boolean(plan?.daily_goal_met && leisure?.unlocked);
 
   return (
     <section
       aria-label="Next Best Action and daily study pace"
-      className="border-b border-[#e5dfd5] bg-[#faf8f5] px-4 py-2.5 text-[#1c1917]"
+      className="border-b border-[#e5dfd5] bg-[#faf8f5] px-4 py-2.5 text-[#1c1917] sm:px-5"
     >
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        {/* Left: Primary Next Best Action + Badges */}
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
-          <span
-            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${deadlineMeta.className}`}
-          >
-            <Flame className="h-3 w-3" aria-hidden="true" />
-            {deadlineMeta.label}
-            {plan?.days_remaining !== null &&
-              plan?.days_remaining !== undefined && (
-                <span className="font-mono opacity-80">
-                  · {plan.days_remaining}d
+      <div className="mx-auto max-w-[1600px] space-y-2">
+        {/* Row 1 (Meta Bar): Phase & DeadlineMode pills + Active Timer, Daily Progress, Queue, Refresh */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${deadlineMeta.className}`}
+            >
+              <Flame className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>{deadlineMeta.label}</span>
+              {effectiveDaysRemaining !== null &&
+                effectiveDaysRemaining !== undefined && (
+                  <span className="font-mono opacity-80">
+                    · {effectiveDaysRemaining}d
+                  </span>
+                )}
+            </span>
+
+            {phase66Context?.activePhaseTitle && (
+              <span className="inline-flex min-w-0 max-w-full items-center rounded-full border border-[#e5dfd5] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#57534e]">
+                <span className="truncate">
+                  Phase: {phase66Context.activePhaseTitle}
+                </span>
+              </span>
+            )}
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {/* Live Active Time Tracker Indicator */}
+            <div
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
+                isPaused
+                  ? "border-amber-200 bg-amber-50 text-amber-900"
+                  : "border-[#e5dfd5] bg-white text-[#1c1917]"
+              }`}
+              title={
+                isPaused
+                  ? pauseReason === "idle"
+                    ? "Paused due to 90s inactivity"
+                    : "Paused while tab is hidden"
+                  : "Active study time tracked automatically"
+              }
+            >
+              {isPaused ? (
+                <PauseCircle className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+              ) : (
+                <span className="h-2 w-2 shrink-0 rounded-full bg-[#0f766e]" aria-hidden="true" />
+              )}
+              <Clock className="h-3 w-3 shrink-0 text-[#57534e]" aria-hidden="true" />
+              <span className="font-mono font-semibold tabular-nums">
+                {formatTimerClock(activeSessionSeconds)}
+              </span>
+              {isPaused && (
+                <span className="text-[10px] font-medium">
+                  {pauseReason === "idle"
+                    ? "Idle"
+                    : pauseReason === "hidden"
+                      ? "Hidden"
+                      : "Paused"}
                 </span>
               )}
-          </span>
+            </div>
 
+            {/* Calm Daily Target Progress */}
+            <div className="flex shrink-0 items-center gap-2 rounded-lg border border-[#e5dfd5] bg-white px-2.5 py-1">
+              <div className="text-right">
+                <div className="flex items-center gap-1 text-[11px] font-medium text-[#1c1917]">
+                  {plan?.daily_goal_met ? (
+                    <CheckCircle2
+                      className="h-3.5 w-3.5 shrink-0 text-[#0f766e]"
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                  <span className="font-mono whitespace-nowrap tabular-nums">
+                    {Math.round(activeMinutes)} / {Math.round(targetMinutes)} min
+                  </span>
+                </div>
+                <div
+                  className="mt-0.5 h-1 w-24 overflow-hidden rounded-full bg-[#f3efe9]"
+                  role="progressbar"
+                  aria-valuenow={progressPct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label="Daily target study minutes"
+                >
+                  <div
+                    className="h-full rounded-full bg-[#0f766e] transition-all duration-300"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {plan && plan.queue.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setQueueExpanded((v) => !v)}
+                aria-expanded={queueExpanded}
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[#e5dfd5] bg-white px-2.5 py-1.5 text-xs font-medium text-[#57534e] transition-colors hover:border-[#d6cbbd] hover:text-[#1c1917]"
+              >
+                <span>Queue ({plan.queue.length})</span>
+                {queueExpanded ? (
+                  <ChevronUp className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                )}
+              </button>
+            )}
+
+            {onRefresh && (
+              <button
+                type="button"
+                onClick={onRefresh}
+                aria-label="Refresh study plan"
+                title="Refresh Next Best Action"
+                className="shrink-0 rounded-lg border border-[#e5dfd5] bg-white p-1.5 text-[#57534e] transition-colors hover:border-[#d6cbbd] hover:text-[#1c1917]"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
+                />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Row 2 (Primary Action Bar): Full-width action title + compact inline metadata + crisp single CTA */}
+        <div className="flex flex-col gap-2.5 rounded-xl border border-[#e5dfd5] bg-white px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
           {loading ? (
             <span className="text-xs text-[#57534e]">
               Calculating highest-ROI study step...
             </span>
           ) : primary ? (
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-semibold uppercase tracking-wider text-[#9a3412]">
+            <>
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                  <span className="shrink-0 whitespace-nowrap text-[11px] font-semibold uppercase tracking-wider text-[#9a3412]">
                     Next Best Action
                   </span>
-                  <span className="truncate font-serif text-sm font-semibold text-[#1c1917]">
+                  <span className="min-w-0 font-serif text-sm font-semibold text-[#1c1917] sm:text-[15px]">
                     {primary.headline}
                   </span>
-                  <span className="font-mono text-[11px] text-[#57534e]">
-                    ~{primary.estimated_minutes}m · {Math.round(primary.node.exam_weightage)}% wt
+                  <span className="shrink-0 whitespace-nowrap font-mono text-[11px] text-[#57534e]">
+                    ~{primary.estimated_minutes}m ·{" "}
+                    {Math.round(primary.node.exam_weightage)}% wt
                   </span>
                 </div>
-                <p className="truncate text-xs text-[#57534e]">
-                  {primary.rationale}
-                </p>
+
+                {primary.rationale && (
+                  <p
+                    className="line-clamp-1 text-xs text-[#57534e]"
+                    title={primary.rationale}
+                  >
+                    {primary.rationale}
+                  </p>
+                )}
+
+                {(primary.prerequisite_node ||
+                  primary.priority_reason === "prerequisite_gap" ||
+                  (primary.dangerous_misconception_count ?? 0) > 0) && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    {(primary.prerequisite_node ||
+                      primary.priority_reason === "prerequisite_gap") && (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-[#9a3412]">
+                        <GitBranch className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span>
+                          Prereq First:{" "}
+                          {primary.prerequisite_node?.title ?? primary.node.title}
+                        </span>
+                      </span>
+                    )}
+
+                    {(primary.dangerous_misconception_count ?? 0) > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-800">
+                        <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span>
+                          {primary.dangerous_misconception_count} High-Conf Error
+                          {(primary.dangerous_misconception_count ?? 0) > 1
+                            ? "s"
+                            : ""}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
 
-              {(primary.prerequisite_node ||
-                primary.priority_reason === "prerequisite_gap") && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-[#9a3412]">
-                  <GitBranch className="h-3 w-3" aria-hidden="true" />
-                  Prereq First:{" "}
-                  {primary.prerequisite_node?.title ??
-                    primary.node.title}
-                </span>
+              {onExecuteAction && (
+                <button
+                  type="button"
+                  onClick={() => onExecuteAction(primary)}
+                  className="inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-[#9a3412] px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#7c2d12] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9a3412]"
+                >
+                  <Zap className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{getActionCtaLabel(primary)}</span>
+                  <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                </button>
               )}
+            </>
+          ) : topBlock ? (
+            <>
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                  <span className="shrink-0 whitespace-nowrap text-[11px] font-semibold uppercase tracking-wider text-[#9a3412]">
+                    Top Cut-Off ROI Action
+                  </span>
+                  <span className="min-w-0 font-serif text-sm font-semibold text-[#1c1917] sm:text-[15px]">
+                    {topBlock.title}
+                  </span>
+                  <span className="shrink-0 whitespace-nowrap font-mono text-[11px] text-[#57534e]">
+                    ~{topBlock.plannedMinutes}m · {topBlock.effortBucket}
+                    {typeof topBlock.expectedMarksGain === "number" &&
+                    topBlock.expectedMarksGain > 0
+                      ? ` · +${topBlock.expectedMarksGain.toFixed(1)} est. marks`
+                      : ""}
+                  </span>
+                </div>
 
-              {(primary.dangerous_misconception_count ?? 0) > 0 && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-800">
-                  <AlertCircle className="h-3 w-3" aria-hidden="true" />
-                  {primary.dangerous_misconception_count} High-Conf Error
-                  {(primary.dangerous_misconception_count ?? 0) > 1 ? "s" : ""}
-                </span>
+                {highestRisk && (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <span
+                      title={highestRisk.title}
+                      className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                        highestRisk.severity === "critical"
+                          ? "border-rose-200 bg-rose-50 text-rose-900"
+                          : "border-amber-200 bg-amber-50 text-[#9a3412]"
+                      }`}
+                    >
+                      <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span className="truncate">{highestRisk.title}</span>
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {phase66Context?.onLaunchBlock && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    phase66Context.onLaunchBlock?.(
+                      topBlock.blockId,
+                      topBlock.nodeId ?? null,
+                      topBlock.effortBucket
+                    )
+                  }
+                  className="inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-[#9a3412] px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#7c2d12] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9a3412]"
+                >
+                  <Zap className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Launch Focus Block</span>
+                  <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                </button>
               )}
-
-              <button
-                type="button"
-                onClick={() => onExecuteAction(primary)}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#9a3412] px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#7c2d12] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9a3412]"
-              >
-                <Zap className="h-3.5 w-3.5" aria-hidden="true" />
-                {getActionCtaLabel(primary)}
-                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            </div>
+            </>
           ) : (
             <span className="text-xs text-[#57534e]">
               All scheduled competencies are up to date — pick any topic or run a mock.
@@ -195,194 +424,104 @@ export function NextBestActionBar({
           )}
         </div>
 
-        {/* Right: Active Timer, Daily Target Progress & Queue Toggle */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          {/* Live Active Time Tracker Indicator */}
-          <div
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
-              isPaused
-                ? "border-amber-200 bg-amber-50 text-amber-900"
-                : "border-[#e5dfd5] bg-white text-[#1c1917]"
-            }`}
-            title={
-              isPaused
-                ? pauseReason === "idle"
-                  ? "Paused due to 90s inactivity"
-                  : "Paused while tab is hidden"
-                : "Active study time tracked automatically"
-            }
-          >
-            {isPaused ? (
-              <PauseCircle className="h-3.5 w-3.5 text-amber-700" aria-hidden="true" />
+        {/* Calm Anti-Backlog Rebalance Notice & Legacy Leisure Challenge Gate */}
+        {(plan?.rebalanced_notice || leisure) && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {plan?.rebalanced_notice ? (
+              <div className="flex items-center gap-1.5 rounded-md border border-[#e5dfd5] bg-white px-2.5 py-1 text-xs text-[#57534e]">
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#0f766e]" aria-hidden="true" />
+                <span>{plan.rebalanced_notice}</span>
+              </div>
             ) : (
-              <span className="h-2 w-2 rounded-full bg-[#0f766e]" aria-hidden="true" />
+              <div />
             )}
-            <Clock className="h-3 w-3 text-[#57534e]" aria-hidden="true" />
-            <span className="font-mono font-semibold">
-              {formatTimerClock(activeSessionSeconds)}
-            </span>
-            {isPaused && (
-              <span className="text-[10px] font-medium">
-                {pauseReason === "idle"
-                  ? "Idle"
-                  : pauseReason === "hidden"
-                    ? "Hidden"
-                    : "Paused"}
-              </span>
-            )}
-          </div>
 
-          {/* Calm Daily Target Progress */}
-          <div className="flex items-center gap-2 rounded-lg border border-[#e5dfd5] bg-white px-2.5 py-1">
-            <div className="text-right">
-              <div className="flex items-center gap-1 text-[11px] font-medium text-[#1c1917]">
-                {plan?.daily_goal_met ? (
-                  <CheckCircle2
-                    className="h-3.5 w-3.5 text-[#0f766e]"
-                    aria-hidden="true"
-                  />
-                ) : null}
-                <span className="font-mono">
-                  {Math.round(activeMinutes)} / {Math.round(targetMinutes)} min
-                </span>
-              </div>
+            {leisure && (
               <div
-                className="mt-0.5 h-1 w-24 overflow-hidden rounded-full bg-[#f3efe9]"
-                role="progressbar"
-                aria-valuenow={progressPct}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-label="Daily target study minutes"
+                className={`flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs ${
+                  leisureUnlocked
+                    ? "border-teal-200 bg-teal-50/70 text-[#0f766e]"
+                    : "border-[#e5dfd5] bg-[#f3efe9]/70 text-[#57534e]"
+                }`}
               >
-                <div
-                  className="h-full rounded-full bg-[#0f766e] transition-all duration-300"
-                  style={{ width: `${progressPct}%` }}
-                />
-              </div>
-            </div>
-          </div>
-
-          {plan && plan.queue.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setQueueExpanded((v) => !v)}
-              aria-expanded={queueExpanded}
-              className="inline-flex items-center gap-1 rounded-lg border border-[#e5dfd5] bg-white px-2.5 py-1.5 text-xs font-medium text-[#57534e] hover:text-[#1c1917]"
-            >
-              <span>Queue ({plan.queue.length})</span>
-              {queueExpanded ? (
-                <ChevronUp className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5" />
-              )}
-            </button>
-          )}
-
-          {onRefresh && (
-            <button
-              type="button"
-              onClick={onRefresh}
-              aria-label="Refresh study plan"
-              title="Refresh Next Best Action"
-              className="rounded-lg border border-[#e5dfd5] bg-white p-1.5 text-[#57534e] hover:text-[#1c1917]"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
-              />
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Calm Anti-Backlog Rebalance Notice & Leisure Challenge Gate */}
-      {(plan?.rebalanced_notice || leisure) && (
-        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[#e5dfd5]/70 pt-2">
-          {plan?.rebalanced_notice ? (
-            <div className="flex items-center gap-1.5 rounded-md border border-[#e5dfd5] bg-white px-2.5 py-1 text-xs text-[#57534e]">
-              <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#0f766e]" aria-hidden="true" />
-              <span>{plan.rebalanced_notice}</span>
-            </div>
-          ) : (
-            <div />
-          )}
-
-          {leisure && (
-            <div
-              className={`flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs ${
-                leisureUnlocked
-                  ? "border-teal-200 bg-teal-50/70 text-[#0f766e]"
-                  : "border-[#e5dfd5] bg-[#f3efe9]/70 text-[#57534e]"
-              }`}
-            >
-              {leisureUnlocked ? (
-                <>
-                  <Trophy className="h-3.5 w-3.5 shrink-0 text-[#0f766e]" aria-hidden="true" />
-                  <div className="min-w-0">
-                    <span className="font-semibold">
-                      Leisure Stretch Unlocked: {leisure.title}
+                {leisureUnlocked ? (
+                  <>
+                    <Trophy className="h-3.5 w-3.5 shrink-0 text-[#0f766e]" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <span className="font-semibold">
+                        Leisure Stretch Unlocked: {leisure.title}
+                      </span>
+                      <span className="ml-1.5 hidden text-[11px] opacity-85 sm:inline">
+                        — {leisure.description}
+                      </span>
+                    </div>
+                    {onLaunchLeisureChallenge && (
+                      <button
+                        type="button"
+                        onClick={() => onLaunchLeisureChallenge(leisure)}
+                        className="ml-1 shrink-0 whitespace-nowrap rounded-md bg-[#0f766e] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0d5f59]"
+                      >
+                        Launch Challenge
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <Lock className="h-3.5 w-3.5 shrink-0 text-[#57534e]" aria-hidden="true" />
+                    <span>
+                      <strong className="font-medium text-[#1c1917]">
+                        Leisure Stretch Challenge Locked:
+                      </strong>{" "}
+                      {remainingMinutes > 0
+                        ? `${remainingMinutes}m left to hit today's ${targetMinutes}m goal`
+                        : leisure.description}
                     </span>
-                    <span className="ml-1.5 hidden text-[11px] opacity-85 sm:inline">
-                      — {leisure.description}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Expandable Queue Drawer */}
+        {queueExpanded && plan && plan.queue.length > 0 && (
+          <div className="grid gap-2 pt-0.5 sm:grid-cols-2 lg:grid-cols-3">
+            {plan.queue.map((item) => (
+              <div
+                key={`${item.rank}-${item.node.id}`}
+                className="flex items-center justify-between gap-2 rounded-lg border border-[#e5dfd5] bg-white px-3 py-2"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#57534e]">
+                    <span>#{item.rank}</span>
+                    <span className="truncate text-[#1c1917]">
+                      {item.node.title}
                     </span>
                   </div>
-                  {onLaunchLeisureChallenge && (
-                    <button
-                      type="button"
-                      onClick={() => onLaunchLeisureChallenge(leisure)}
-                      className="ml-1 shrink-0 rounded-md bg-[#0f766e] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0d5f59]"
-                    >
-                      Launch Challenge
-                    </button>
-                  )}
-                </>
-              ) : (
-                <>
-                  <Lock className="h-3.5 w-3.5 shrink-0 text-[#57534e]" aria-hidden="true" />
-                  <span>
-                    <strong className="font-medium text-[#1c1917]">
-                      Leisure Stretch Challenge Locked:
-                    </strong>{" "}
-                    {remainingMinutes > 0
-                      ? `${remainingMinutes}m left to hit today's ${targetMinutes}m goal`
-                      : leisure.description}
-                  </span>
-                </>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Expandable Queue Drawer */}
-      {queueExpanded && plan && plan.queue.length > 0 && (
-        <div className="mt-2.5 grid gap-2 border-t border-[#e5dfd5] pt-2.5 sm:grid-cols-2 lg:grid-cols-3">
-          {plan.queue.map((item) => (
-            <div
-              key={`${item.rank}-${item.node.id}`}
-              className="flex items-center justify-between gap-2 rounded-lg border border-[#e5dfd5] bg-white px-3 py-2"
-            >
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#57534e]">
-                  <span>#{item.rank}</span>
-                  <span className="truncate text-[#1c1917]">
-                    {item.node.title}
-                  </span>
+                  <p className="truncate text-[11px] text-[#57534e]">
+                    {item.headline} · ~{item.estimated_minutes}m
+                  </p>
                 </div>
-                <p className="truncate text-[11px] text-[#57534e]">
-                  {item.headline} · ~{item.estimated_minutes}m
-                </p>
+                <button
+                  type="button"
+                  onClick={() => onExecuteAction?.(item)}
+                  className="shrink-0 rounded-md border border-[#e5dfd5] bg-[#faf8f5] px-2 py-1 text-[11px] font-medium text-[#9a3412] hover:border-[#9a3412]/40 hover:bg-[#fff7ed]"
+                >
+                  Go
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => onExecuteAction(item)}
-                className="shrink-0 rounded-md border border-[#e5dfd5] bg-[#faf8f5] px-2 py-1 text-[11px] font-medium text-[#9a3412] hover:border-[#9a3412]/40 hover:bg-[#fff7ed]"
-              >
-                Go
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+            ))}
+          </div>
+        )}
+
+        {/* Phase 6.7 Leisure-Time Difficulty Gate Card (track-scoped) */}
+        {phase67LeisureOffer && (
+          <LeisureChallengeCard
+            offer={phase67LeisureOffer}
+            onLaunchChallenge={phase66Context?.onLaunchLeisureOffer}
+          />
+        )}
+      </div>
     </section>
   );
 }

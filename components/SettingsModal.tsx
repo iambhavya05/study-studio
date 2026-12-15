@@ -12,6 +12,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { ModalDialog } from "./ModalDialog";
+import { ClockSettingsSection } from "./settings/ClockSettingsSection";
 import {
   AI_PROVIDERS,
   findCatalogModel,
@@ -423,6 +424,8 @@ function SettingsForm({
           fall back cleanly to Push-to-Talk &amp; browser speech.
         </div>
       )}
+
+      <ClockSettingsSection />
 
       </div>
 

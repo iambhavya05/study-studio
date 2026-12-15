@@ -22,8 +22,14 @@ import {
 } from "lucide-react";
 import { MarkdownView } from "@/components/MarkdownView";
 import { ModalDialog } from "@/components/ModalDialog";
+import { ProvenanceDiffDrawer } from "./ProvenanceDiffDrawer";
+import { SourceConflictBanner } from "./SourceConflictBanner";
 import { VIBGYOR_PALETTE, type HighlightRecord, type VibgyorColor } from "@/types/study-studio-v4";
 import type { LearningNode, ProvenanceBlock } from "@/lib/exam/types";
+import type {
+  ProvenanceBlock as TrackProvenanceBlock,
+  SourceConflictItem,
+} from "@/types/study-studio-v6-5";
 
 export interface ProvenanceReaderProps {
   node: LearningNode | null;
@@ -34,6 +40,9 @@ export interface ProvenanceReaderProps {
   fallbackReaderSlot?: ReactNode;
   highlights?: HighlightRecord[];
   subjectId?: string;
+  trackId?: string | null;
+  trackConflicts?: SourceConflictItem[];
+  onTrackConflictsChanged?: () => void;
 }
 
 type ConflictResolutionAction = "keep_this" | "dismiss_other" | "keep_both";
@@ -170,8 +179,14 @@ export function ProvenanceReader({
   fallbackReaderSlot,
   highlights,
   subjectId,
+  trackId = null,
+  trackConflicts = [],
+  onTrackConflictsChanged,
 }: ProvenanceReaderProps) {
   const [rawDiffOpen, setRawDiffOpen] = useState<Record<string, boolean>>({});
+  const [diffDrawerBlock, setDiffDrawerBlock] = useState<ProvenanceBlock | null>(
+    null
+  );
   const [metaDrawerOpen, setMetaDrawerOpen] = useState<Record<string, boolean>>({});
   const [resolvingLinkId, setResolvingLinkId] = useState<string | null>(null);
   const [resolvedIds, setResolvedIds] = useState<Record<string, boolean>>({});
@@ -357,6 +372,19 @@ export function ProvenanceReader({
       {/* Main Scrollable Area */}
       <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
         <div className="mx-auto max-w-4xl space-y-5">
+          {/* Phase 6.5 Track-Level Source Conflict Banner */}
+          {trackId && trackConflicts.length > 0 && (
+            <SourceConflictBanner
+              trackId={trackId}
+              conflicts={trackConflicts}
+              syllabusNodeId={node?.id}
+              onResolved={() => {
+                onTrackConflictsChanged?.();
+                onResolvedConflict?.();
+              }}
+            />
+          )}
+
           {/* Conflict Resolution Banner */}
           {hasAnyConflict && (
             <div
@@ -561,18 +589,19 @@ export function ProvenanceReader({
                           </span>
                         )}
 
-                        {/* [Raw Diff] toggle Layer 1 raw_text vs Layer 2 cleaned_text */}
+                        {/* [Raw Diff] opens ProvenanceDiffDrawer inspecting Layer 1 raw_text vs Layer 2 cleaned_text */}
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            setDiffDrawerBlock(block);
                             setRawDiffOpen((prev) => ({
                               ...prev,
                               [block.link_id]: !prev[block.link_id],
-                            }))
-                          }
-                          aria-pressed={showDiff}
+                            }));
+                          }}
+                          aria-pressed={showDiff || diffDrawerBlock?.link_id === block.link_id}
                           className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
-                            showDiff
+                            showDiff || diffDrawerBlock?.link_id === block.link_id
                               ? "border-[#1c1917] bg-[#1c1917] text-white"
                               : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:border-[#9a3412]/40 hover:text-[#1c1917]"
                           }`}
@@ -759,6 +788,44 @@ export function ProvenanceReader({
           </div>
         </div>
       </ModalDialog>
+
+      {/* Layer 1 Raw Verbatim vs Layer 2 AI-Cleaned Diff Drawer */}
+      <ProvenanceDiffDrawer
+        open={Boolean(diffDrawerBlock)}
+        onClose={() => setDiffDrawerBlock(null)}
+        title={
+          diffDrawerBlock?.topic_title ||
+          diffDrawerBlock?.chapter_title ||
+          "Source Provenance Diff"
+        }
+        block={
+          diffDrawerBlock
+            ? ({
+                link_id: diffDrawerBlock.link_id,
+                syllabus_node_id: diffDrawerBlock.node_id,
+                target_id: diffDrawerBlock.chunk_id,
+                link_type: "chunk",
+                chunk_id: diffDrawerBlock.chunk_id,
+                subject_id: diffDrawerBlock.subject_id,
+                chapter_title: diffDrawerBlock.chapter_title,
+                topic_title: diffDrawerBlock.topic_title,
+                source_type: diffDrawerBlock.source_type,
+                source_page_ref: diffDrawerBlock.source_page_ref,
+                provenance_layer: diffDrawerBlock.provenance_layer,
+                provenance_type: diffDrawerBlock.provenance_type,
+                is_verified: diffDrawerBlock.is_verified,
+                relevance_score: diffDrawerBlock.relevance_score,
+                conflict_flag: diffDrawerBlock.conflict_flag,
+                conflict_note: diffDrawerBlock.conflict_note,
+                raw_text: diffDrawerBlock.raw_text,
+                cleaned_text: diffDrawerBlock.cleaned_text,
+                assembled_markdown: diffDrawerBlock.assembled_markdown,
+                diagram_paths: diffDrawerBlock.diagram_paths,
+                created_at: diffDrawerBlock.created_at,
+              } satisfies TrackProvenanceBlock)
+            : null
+        }
+      />
     </div>
   );
 }

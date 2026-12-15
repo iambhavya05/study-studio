@@ -54,19 +54,21 @@ dialog::backdrop {
 }
 
 /* Tabbed interface indicator using border pseudo-element (WCAG 1.4.1 & forced colors safe) */
-[role="tab"] {
-  position: relative;
-}
+@layer base {
+  [role="tab"] {
+    position: relative;
+  }
 
-[role="tab"][aria-selected="true"] {
-  color: var(--foreground);
-}
+  [role="tab"][aria-selected="true"] {
+    color: var(--foreground);
+  }
 
-[role="tab"][aria-selected="true"]::after {
-  content: "";
-  position: absolute;
-  inset: auto 0 0;
-  border-block-end: 2.5px solid var(--accent);
+  [role="tab"][aria-selected="true"]::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0;
+    border-block-end: 2.5px solid var(--accent);
+  }
 }
 
 /* Editorial prose reading styles */

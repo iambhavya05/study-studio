@@ -65,6 +65,8 @@ export function TrackWorkspaceClient({
         settings={settings}
         initialUser={initialUser}
         userCount={userCount}
+        activeExamTitle={bundle.track.title}
+        activeTargetDate={bundle.track.target_date}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenSearch={() => setSearchOpen(true)}
       />

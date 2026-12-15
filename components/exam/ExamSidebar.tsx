@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   AlertTriangle,
   Award,
@@ -25,6 +25,11 @@ import type {
   LearningNode,
   NodeEdge,
 } from "@/lib/exam/types";
+import {
+  MATURITY_LEVEL_LABELS,
+  type MaturityLevel,
+  type SyllabusNodeWithRelations,
+} from "@/types/study-studio-v6-5";
 
 export interface ExamSidebarProps {
   profile: ExamProfile | null;
@@ -36,6 +41,8 @@ export interface ExamSidebarProps {
   timeByNode?: Record<string, number>;
   sourcesSlot?: ReactNode;
   onOpenBlueprintSetup?: () => void;
+  trackId?: string | null;
+  syllabusNodes?: SyllabusNodeWithRelations[];
 }
 
 type SidebarTab = "competencies" | "syllabus" | "sources";
@@ -132,6 +139,8 @@ export function ExamSidebar({
   timeByNode,
   sourcesSlot,
   onOpenBlueprintSetup,
+  trackId = null,
+  syllabusNodes,
 }: ExamSidebarProps) {
   const mounted = useSyncExternalStore(
     emptySubscribe,
@@ -147,6 +156,44 @@ export function ExamSidebar({
   const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>(
     {}
   );
+  const [fetchedSyllabusNodes, setFetchedSyllabusNodes] = useState<
+    SyllabusNodeWithRelations[]
+  >([]);
+
+  useEffect(() => {
+    if (syllabusNodes || !trackId) {
+      return;
+    }
+    const controller = new AbortController();
+    fetch(`/api/tracks/${encodeURIComponent(trackId)}/syllabus`, {
+      signal: controller.signal,
+      cache: "no-store",
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { flatNodes?: SyllabusNodeWithRelations[] } | null) => {
+        if (Array.isArray(data?.flatNodes)) {
+          setFetchedSyllabusNodes(data.flatNodes);
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [syllabusNodes, trackId]);
+
+  const resolvedSyllabusNodes = useMemo(
+    () => (syllabusNodes && syllabusNodes.length > 0 ? syllabusNodes : fetchedSyllabusNodes),
+    [syllabusNodes, fetchedSyllabusNodes]
+  );
+
+  const syllabusLookup = useMemo(() => {
+    const map = new Map<string, SyllabusNodeWithRelations>();
+    for (const sNode of resolvedSyllabusNodes) {
+      map.set(sNode.id, sNode);
+      if (sNode.title) {
+        map.set(sNode.title.trim().toLowerCase(), sNode);
+      }
+    }
+    return map;
+  }, [resolvedSyllabusNodes]);
 
   const config = useMemo(() => resolveExamConfig(profile), [profile]);
 
@@ -284,11 +331,30 @@ export function ExamSidebar({
     const meta = FSRS_META[state];
     const isActive = activeNodeId === node.id;
     const activeTimeLabel = formatNodeMinutes(timeByNode?.[node.id]);
+    const matchedSyllabus =
+      syllabusLookup.get(node.id) ??
+      syllabusLookup.get(node.title.trim().toLowerCase());
     const prereqs = prerequisitesByNode.get(node.id) ?? [];
-    const incompletePrereqCount = prereqs.filter((p) => {
-      const st = getNodeState(p);
-      return st === "untested" || st === "shaky";
-    }).length;
+    const incompletePrereqCount =
+      prereqs.filter((p) => {
+        const st = getNodeState(p);
+        return st === "untested" || st === "shaky";
+      }).length + (matchedSyllabus?.blocked_by?.length ?? 0);
+    const fallbackMaturity: MaturityLevel =
+      state === "exam_ready"
+        ? 4
+        : state === "review_due" || state === "shaky"
+          ? 2
+          : (node.linked_chunk_count ?? 0) > 0
+            ? 1
+            : 0;
+    const maturityLevel: MaturityLevel =
+      matchedSyllabus?.maturity_level ?? fallbackMaturity;
+    const maturityMeta = MATURITY_LEVEL_LABELS[maturityLevel];
+    const supplyCount =
+      matchedSyllabus !== undefined
+        ? matchedSyllabus.source_count
+        : node.linked_chunk_count;
     const isNodeCollapsed = Boolean(collapsedNodes[node.id]);
 
     return (
@@ -344,6 +410,36 @@ export function ExamSidebar({
                   >
                     {meta.label}
                   </span>
+
+                  <span
+                    title={`Maturity ${maturityMeta.code}: ${maturityMeta.label}`}
+                    className={`inline-flex items-center rounded-full border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                      maturityLevel >= 4
+                        ? "border-teal-300 bg-teal-50 text-[#0f766e]"
+                        : maturityLevel >= 2
+                          ? "border-amber-200 bg-[#fff7ed] text-[#9a3412]"
+                          : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e]"
+                    }`}
+                  >
+                    {maturityMeta.code}
+                  </span>
+
+                  {typeof supplyCount === "number" && (
+                    <span
+                      title={
+                        supplyCount === 0
+                          ? "Material Supply Gap (0 sources linked)"
+                          : `${supplyCount} source item(s) linked`
+                      }
+                      className={`inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${
+                        supplyCount === 0
+                          ? "border-rose-200 bg-rose-50 text-rose-800"
+                          : "border-teal-200 bg-teal-50/70 text-[#0f766e]"
+                      }`}
+                    >
+                      {supplyCount === 0 ? "0 src · Gap" : `${supplyCount} src`}
+                    </span>
+                  )}
 
                   {node.exam_weightage > 0 && (
                     <span className="inline-flex items-center gap-0.5 rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-1.5 py-0.5 text-[10px] font-medium text-[#57534e]">

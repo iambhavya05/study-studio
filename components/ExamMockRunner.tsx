@@ -27,6 +27,12 @@ import {
 } from "lucide-react";
 import { ModalDialog } from "./ModalDialog";
 import { MarkdownView } from "./MarkdownView";
+import { PaperCraftAutopsyPanel } from "./exam/PaperCraftAutopsyPanel";
+import type {
+  AttemptConfidenceTier,
+  PaperCraftTelemetry,
+  QuestionOriginBadge,
+} from "@/types/study-studio-v6-7";
 import {
   analyzeBlankVsWrongStrategy,
   parseGateRules,
@@ -72,6 +78,64 @@ const SELF_REVIEW_PILLS = [
   "Clear conclusion?",
   "Clear flow?",
 ] as const;
+
+type RunnerQuestionSpec = ExamQuestionSpec & {
+  questionOrigin?: QuestionOriginBadge;
+  syllabusNodeId?: string | null;
+};
+
+const ORIGIN_BADGE_DISPLAY: Record<
+  QuestionOriginBadge,
+  { label: string; className: string }
+> = {
+  official_sample: {
+    label: "Official Sample",
+    className: "border-teal-200 bg-teal-50 text-[#0f766e]",
+  },
+  past_paper: {
+    label: "Past Paper",
+    className: "border-sky-200 bg-sky-50 text-sky-800",
+  },
+  third_party: {
+    label: "Third-Party",
+    className: "border-amber-200 bg-amber-50 text-amber-900",
+  },
+  ai_generated: {
+    label: "AI-Generated",
+    className: "border-violet-200 bg-violet-50 text-violet-800",
+  },
+};
+
+const CONFIDENCE_TIER_OPTIONS: Array<{
+  value: AttemptConfidenceTier;
+  label: string;
+  activeClass: string;
+}> = [
+  {
+    value: "sure_shot",
+    label: "Sure-Shot",
+    activeClass: "border-[#0f766e] bg-[#0f766e] text-white",
+  },
+  {
+    value: "fifty_fifty",
+    label: "50-50",
+    activeClass: "border-amber-600 bg-amber-600 text-white",
+  },
+  {
+    value: "wild_guess",
+    label: "Wild Guess",
+    activeClass: "border-stone-600 bg-stone-800 text-white",
+  },
+];
+
+const PASS_PACING_OPTIONS: Array<{
+  pass: 1 | 2 | 3;
+  label: string;
+}> = [
+  { pass: 1, label: "Pass 1: Sure-Shot Sweep" },
+  { pass: 2, label: "Pass 2: 50-50 Elimination" },
+  { pass: 3, label: "Pass 3: Final Verification" },
+];
 
 function isQuestionResponseFilled(
   q: ExamQuestionSpec,
@@ -201,7 +265,7 @@ export function ExamMockRunner({
   );
 
   const [questionsBySectionId, setQuestionsBySectionId] = useState<
-    Record<string, ExamQuestionSpec[]>
+    Record<string, RunnerQuestionSpec[]>
   >({});
   const [responsesBySectionId, setResponsesBySectionId] = useState<
     Record<string, Record<string, QuestionResponseInput>>
@@ -255,6 +319,23 @@ export function ExamMockRunner({
   const [savingErrorLogs, setSavingErrorLogs] = useState(false);
   const [errorSaveNotice, setErrorSaveNotice] = useState<string | null>(null);
 
+  // Phase 6.7: Confidence tags, Pass 1/2/3 pacing, per-item timer, Paper-Craft session
+  const [confidenceMap, setConfidenceMap] = useState<
+    Record<string, AttemptConfidenceTier>
+  >({});
+  const [activePass, setActivePass] = useState<1 | 2 | 3>(1);
+  const [passSeconds, setPassSeconds] = useState<{
+    1: number;
+    2: number;
+    3: number;
+  }>({ 1: 0, 2: 0, 3: 0 });
+  const passEnterAtRef = useRef<number | null>(null);
+  const [questionElapsedSec, setQuestionElapsedSec] = useState<
+    Record<string, number>
+  >({});
+  const [paperCraftSession, setPaperCraftSession] =
+    useState<PaperCraftTelemetry | null>(null);
+
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const pendingUploadTargetRef = useRef<{
     sectionId: string;
@@ -291,6 +372,11 @@ export function ExamMockRunner({
       setSelfReviewChecks({});
       setErrorLogDrafts({});
       setErrorSaveNotice(null);
+      setConfidenceMap({});
+      setActivePass(1);
+      setPassSeconds({ 1: 0, 2: 0, 3: 0 });
+      setQuestionElapsedSec({});
+      setPaperCraftSession(null);
     } else if (!open) {
       setSpeakingActiveQId(null);
       setRecordingQId(null);
@@ -487,6 +573,13 @@ export function ExamMockRunner({
       const nextTotal = totalElapsedRef.current + 1;
       totalElapsedRef.current = nextTotal;
       setTotalElapsedSec(nextTotal);
+      if (currentQuestion?.id) {
+        const qId = currentQuestion.id;
+        setQuestionElapsedSec((prev) => ({
+          ...prev,
+          [qId]: (prev[qId] || 0) + 1,
+        }));
+      }
       setSectionElapsedSec((prev) => {
         const nextForSec = (prev[currentSection.id] || 0) + 1;
         const updated = { ...prev, [currentSection.id]: nextForSec };
@@ -512,6 +605,7 @@ export function ExamMockRunner({
     phase,
     timerPaused,
     currentSection,
+    currentQuestion?.id,
     stage.timer_mode,
     untimedRecoveryMode,
     getSectionBudgetSec,
@@ -585,6 +679,12 @@ export function ExamMockRunner({
       setPendingSubmitConfirm(false);
       setErrorLogDrafts({});
       setErrorSaveNotice(null);
+      setConfidenceMap({});
+      setActivePass(1);
+      setPassSeconds({ 1: 0, 2: 0, 3: 0 });
+      passEnterAtRef.current = Date.now();
+      setQuestionElapsedSec({});
+      setPaperCraftSession(null);
       setPhase("running");
     } catch (err) {
       setErrorMsg(
@@ -595,12 +695,41 @@ export function ExamMockRunner({
     }
   }
 
+  const switchPass = useCallback(
+    (nextPass: 1 | 2 | 3) => {
+      const now = Date.now();
+      const delta =
+        passEnterAtRef.current !== null
+          ? Math.max(0, Math.round((now - passEnterAtRef.current) / 1000))
+          : 0;
+      const current = activePass;
+      setPassSeconds((prev) => ({
+        ...prev,
+        [current]: prev[current] + delta,
+      }));
+      passEnterAtRef.current = now;
+      setActivePass(nextPass);
+    },
+    [activePass]
+  );
+
   const handleSubmitMock = useCallback(async () => {
     if (submitting) return;
     stopHardwareAndSpeech();
     setSubmitting(true);
     setPendingSubmitConfirm(false);
     setErrorMsg(null);
+    const nowMs = Date.now();
+    const tailPassDelta =
+      passEnterAtRef.current !== null
+        ? Math.max(0, Math.round((nowMs - passEnterAtRef.current) / 1000))
+        : 0;
+    const finalPassSeconds = {
+      1: passSeconds[1] + (activePass === 1 ? tailPassDelta : 0),
+      2: passSeconds[2] + (activePass === 2 ? tailPassDelta : 0),
+      3: passSeconds[3] + (activePass === 3 ? tailPassDelta : 0),
+    };
+    setPassSeconds(finalPassSeconds);
     const activeSplitTargets =
       !untimedRecoveryMode &&
       stage.timer_mode === "combined" &&
@@ -640,11 +769,16 @@ export function ExamMockRunner({
 
       const initialDrafts: Record<string, { cause: ErrorCauseTag; note: string }> =
         {};
+      const outcomeByQId = new Map<
+        string,
+        "correct" | "partial" | "wrong" | "blank"
+      >();
       for (const secRes of nextStageResult?.sectionResults || []) {
         const targetSec = activeSplitTargets?.[secRes.sectionId];
         const actualSec = sectionElapsedSec[secRes.sectionId] || 0;
         const ranOver = Boolean(targetSec && actualSec > targetSec * 60 * 1.1);
         for (const qr of secRes.questionResults) {
+          outcomeByQId.set(qr.questionId, qr.outcome);
           if (qr.outcome === "correct") continue;
           const defaultCause: ErrorCauseTag =
             qr.outcome === "blank"
@@ -658,6 +792,144 @@ export function ExamMockRunner({
           };
         }
       }
+
+      // Phase 6.7: Record Paper-Craft Telemetry & auto-open Corrective Actions for Dangerous Misconceptions
+      const craftResponses: Array<{
+        isCorrect: boolean | null;
+        isBlank: boolean;
+        confidence: AttemptConfidenceTier;
+        elapsedSec: number;
+        questionOrigin: QuestionOriginBadge;
+        correctMarks: number;
+        wrongPenalty: number;
+        blankPenalty: number;
+        syllabusNodeId: string | null;
+      }> = [];
+      let dangerousCount = 0;
+      let blankTrapCount = 0;
+      let firstDangerousNodeId: string | null = null;
+
+      const activeSecResults = (nextStageResult?.sectionResults || []).filter(
+        (s) => !s.isExempt
+      );
+      const totalItems = activeSecResults.reduce(
+        (sum, s) => sum + (questionsBySectionId[s.sectionId]?.length || 0),
+        0
+      );
+      const fallbackPerQSec =
+        totalItems > 0
+          ? Math.max(1, Math.round(Math.max(1, totalElapsedSec) / totalItems))
+          : 30;
+
+      for (const secRes of activeSecResults) {
+        const sec = stageSections.find((s) => s.id === secRes.sectionId);
+        const rules = sec ? parseScoringRules(sec.scoring_rules_json) : null;
+        const cMarks = rules?.correct_marks ?? 1;
+        const wPen = Math.abs(rules?.wrong_penalty ?? 0);
+        const bPen = Math.abs(rules?.blank_penalty ?? 0);
+        const secQs = questionsBySectionId[secRes.sectionId] || [];
+        const secResps = responsesBySectionId[secRes.sectionId] || {};
+
+        for (const q of secQs) {
+          const outcome = outcomeByQId.get(q.id);
+          const isBlank = outcome
+            ? outcome === "blank"
+            : !isQuestionResponseFilled(q, secResps[q.id]);
+          const isCorrect = isBlank
+            ? null
+            : outcome === "correct" || outcome === "partial";
+          const conf = confidenceMap[q.id] ?? "fifty_fifty";
+          const qOrigin: QuestionOriginBadge = q.questionOrigin ?? "ai_generated";
+
+          if (!isBlank && isCorrect === false && conf === "sure_shot") {
+            dangerousCount += 1;
+            if (!firstDangerousNodeId && q.syllabusNodeId) {
+              firstDangerousNodeId = q.syllabusNodeId;
+            }
+          }
+          if (isBlank && bPen > 0) {
+            blankTrapCount += 1;
+          }
+
+          craftResponses.push({
+            isCorrect,
+            isBlank,
+            confidence: conf,
+            elapsedSec: Math.max(
+              1,
+              questionElapsedSec[q.id] || fallbackPerQSec
+            ),
+            questionOrigin: qOrigin,
+            correctMarks: cMarks,
+            wrongPenalty: wPen,
+            blankPenalty: bPen,
+            syllabusNodeId: q.syllabusNodeId ?? null,
+          });
+        }
+      }
+
+      if (craftResponses.length > 0) {
+        try {
+          const craftRes = await fetch(
+            `/api/tracks/${encodeURIComponent(trackId)}/paper-craft`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                stageId: stage.id,
+                mockAttemptId: data.attempt?.id ?? null,
+                pass1Seconds: finalPassSeconds[1],
+                pass2Seconds: finalPassSeconds[2],
+                pass3Seconds: finalPassSeconds[3],
+                responses: craftResponses,
+              }),
+            }
+          );
+          if (craftRes.ok) {
+            const craftJson = (await craftRes.json()) as {
+              session?: PaperCraftTelemetry;
+            };
+            if (craftJson.session) {
+              setPaperCraftSession(craftJson.session);
+            }
+          }
+
+          if (dangerousCount > 0) {
+            await fetch(
+              `/api/tracks/${encodeURIComponent(trackId)}/corrective-actions`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  stageId: stage.id,
+                  syllabusNodeId: firstDangerousNodeId,
+                  sourceAttemptId: data.attempt?.id ?? null,
+                  errorBucket: "concept_decay",
+                  rootCauseNote: `${dangerousCount} Sure-Shot + Incorrect Dangerous Misconception(s) flagged in ${stage.title}.`,
+                }),
+              }
+            );
+          } else if (blankTrapCount > 0) {
+            await fetch(
+              `/api/tracks/${encodeURIComponent(trackId)}/corrective-actions`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  stageId: stage.id,
+                  syllabusNodeId: null,
+                  sourceAttemptId: data.attempt?.id ?? null,
+                  errorBucket: "strategy_time_trap",
+                  rootCauseNote: `${blankTrapCount} blank penalty item(s) lost marks in ${stage.title}.`,
+                }),
+              }
+            );
+          }
+        } catch {
+          // Non-blocking paper-craft / corrective hook
+        }
+      }
+
       setErrorLogDrafts(initialDrafts);
       setSelfReviewChecks({});
       setErrorSaveNotice(null);
@@ -675,8 +947,12 @@ export function ExamMockRunner({
   }, [
     submitting,
     stopHardwareAndSpeech,
+    activePass,
+    passSeconds,
     stage.timer_mode,
     stage.id,
+    stage.title,
+    stageSections,
     untimedRecoveryMode,
     activeNonExemptSections,
     resolvedTimeSplitsMin,
@@ -685,8 +961,10 @@ export function ExamMockRunner({
     selectedSectionIds,
     totalElapsedSec,
     sectionElapsedSec,
+    questionElapsedSec,
     questionsBySectionId,
     responsesBySectionId,
+    confidenceMap,
     onAttemptSaved,
   ]);
 
@@ -924,6 +1202,12 @@ export function ExamMockRunner({
     setErrorLogDrafts({});
     setErrorSaveNotice(null);
     setSelfReviewChecks({});
+    setConfidenceMap({});
+    setActivePass(1);
+    setPassSeconds({ 1: 0, 2: 0, 3: 0 });
+    passEnterAtRef.current = Date.now();
+    setQuestionElapsedSec({});
+    setPaperCraftSession(null);
     setPhase("running");
   }
 
@@ -2179,6 +2463,29 @@ export function ExamMockRunner({
             </div>
           )}
 
+          {/* Pass 1 / Pass 2 / Pass 3 Pacing Switcher */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#e5dfd5] bg-[#faf8f5] px-3 py-2 text-xs">
+            <span className="font-semibold text-[#57534e]">
+              Pass Pacing Mode:
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {PASS_PACING_OPTIONS.map((item) => (
+                <button
+                  key={item.pass}
+                  type="button"
+                  onClick={() => switchPass(item.pass)}
+                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    activePass === item.pass
+                      ? "border-[#9a3412] bg-[#9a3412] text-white"
+                      : "border-[#e5dfd5] bg-white text-[#57534e] hover:text-[#1c1917]"
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* Section Navigation Strip (respects strict_sectional_lock & exemptions) */}
           <div className="flex flex-wrap gap-1.5">
             {activeSittingSections.map((sec) => {
@@ -2294,6 +2601,18 @@ export function ExamMockRunner({
                   <span className="rounded bg-[#f3efe9] px-2 py-0.5 text-[11px] font-semibold text-[#1c1917]">
                     {formatModalityLabel(currentQuestion.modality)}
                   </span>
+                  {(() => {
+                    const qOrigin: QuestionOriginBadge =
+                      currentQuestion.questionOrigin ?? "ai_generated";
+                    const originMeta = ORIGIN_BADGE_DISPLAY[qOrigin];
+                    return (
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${originMeta.className}`}
+                      >
+                        {originMeta.label}
+                      </span>
+                    );
+                  })()}
                   {currentQuestion.citation && (
                     <span className="text-[11px] text-[#78716c]">
                       {currentQuestion.citation}
@@ -2328,6 +2647,36 @@ export function ExamMockRunner({
                       updater
                     )
                 )}
+              </div>
+
+              {/* 1-Tap Confidence Selector */}
+              <div className="mt-4 flex flex-wrap items-center gap-1.5 border-t border-[#f3efe9] pt-3">
+                <span className="text-[11px] font-medium text-[#57534e]">
+                  Confidence:
+                </span>
+                {CONFIDENCE_TIER_OPTIONS.map((opt) => {
+                  const active = confidenceMap[currentQuestion.id] === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() =>
+                        setConfidenceMap((prev) => ({
+                          ...prev,
+                          [currentQuestion.id]: opt.value,
+                        }))
+                      }
+                      className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                        active
+                          ? opt.activeClass
+                          : "border-[#e5dfd5] bg-white text-[#57534e] hover:text-[#1c1917]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
               </div>
 
               {/* Navigation Footer */}
@@ -2527,6 +2876,13 @@ export function ExamMockRunner({
               </div>
             );
           })()}
+
+          {paperCraftSession && (
+            <PaperCraftAutopsyPanel
+              trackId={trackId}
+              session={paperCraftSession}
+            />
+          )}
 
           {newlyExemptIds.length > 0 && (
             <div className="flex items-center gap-2 rounded-lg border border-teal-200 bg-teal-50 p-3 text-xs text-teal-900">
@@ -2759,7 +3115,7 @@ export function ExamMockRunner({
               onClick={onClose}
               className="rounded-lg bg-[#1c1917] px-4 py-2 text-xs font-semibold text-white hover:bg-[#292524]"
             >
-              Done
+              Done &amp; Return to Dashboard
             </button>
           </div>
         </div>

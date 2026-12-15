@@ -12,6 +12,7 @@ import {
   getLearningNodeById,
 } from "@/lib/exam/blueprint";
 import { evaluateTeachToMasterSession } from "@/lib/exam/teach-to-master";
+import { evaluateTrackVoiceDefense } from "@/lib/exam/voice-defense-bridge";
 import { errorResponse } from "@/lib/api-helpers";
 import { assertLiveSessionOwnership, withUserScope } from "@/lib/auth/guards";
 
@@ -59,15 +60,50 @@ export async function POST(
     );
 
     const rawRole = String(data.session.simulation_role || "");
+    const isTrackDefense = rawRole.startsWith("teach_to_master_track:");
     const isTeachToMaster =
-      rawRole === "teach_to_master" || rawRole.startsWith("teach_to_master:");
+      !isTrackDefense &&
+      (rawRole === "teach_to_master" || rawRole.startsWith("teach_to_master:"));
     const teachNodeId = rawRole.startsWith("teach_to_master:")
       ? rawRole.slice("teach_to_master:".length)
       : null;
 
     let teachToMasterEvaluation = null;
+    let voiceDefenseResult = null;
     let graded;
-    if (isTeachToMaster) {
+    if (isTrackDefense) {
+      const parts = rawRole.slice("teach_to_master_track:".length).split(":");
+      const defenseTrackId = parts[0] || "";
+      const defenseSyllabusNodeId = parts[1] || null;
+      const defenseStageId = parts[2] || null;
+      if (defenseTrackId) {
+        voiceDefenseResult = await evaluateTrackVoiceDefense({
+          trackId: defenseTrackId,
+          stageId: defenseStageId,
+          syllabusNodeId: defenseSyllabusNodeId,
+          nodeTitle: groundedChunks[0]?.topic_title || subject.title,
+          turns: data.turns.map((t) => ({
+            speaker: t.speaker,
+            transcript_text: t.transcript_text,
+          })),
+          referenceSummary: groundedChunks
+            .map((c) => c.content_markdown)
+            .join("\n\n"),
+          autoUpdateMastery: true,
+        });
+        graded = {
+          mastery_score: voiceDefenseResult.accuracyScore,
+          clarity_score: voiceDefenseResult.clarityScore,
+          time_value_score: voiceDefenseResult.passed ? 92 : 58,
+          overall_rating: voiceDefenseResult.overallScore,
+          ai_debrief_markdown: voiceDefenseResult.summaryFeedback,
+          chunkScores: groundedChunks.map((c) => ({
+            chunk_id: c.id,
+            score: voiceDefenseResult!.overallScore,
+          })),
+        };
+      }
+    } else if (isTeachToMaster) {
       const profile = getActiveOrDefaultExamProfile();
       const node = teachNodeId ? getLearningNodeById(teachNodeId) : null;
       if (node) {
@@ -134,6 +170,7 @@ export async function POST(
     return NextResponse.json({
       ...completed,
       teachToMasterEvaluation,
+      voiceDefenseResult,
     });
     });
   } catch (err) {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   ArrowDown,
@@ -23,8 +23,37 @@ import {
 } from "lucide-react";
 import { ModalDialog } from "./ModalDialog";
 import { ExamTimelineStrip } from "./ExamTimelineStrip";
+import { ExamCatalogAutocomplete } from "./exam/ExamCatalogAutocomplete";
+import { ScoutPreviewCard } from "./exam/ScoutPreviewCard";
+import { MultimodalIntakeDropzone } from "./exam/MultimodalIntakeDropzone";
+import { RetentionBlueprintPreview } from "./exam/RetentionBlueprintPreview";
+import {
+  WizardBlueprintExporter,
+  WizardSliceExportButtons,
+  type WizardAuditInput,
+} from "./exam/WizardBlueprintExporter";
+import {
+  applyPastPaperWeightBoosts,
+  buildHorizonRetentionPlan,
+} from "@/lib/exam/horizon-retention";
+import {
+  DEFAULT_CLOCK_PREFERENCES,
+  normalizeClockPreferences,
+  resolveEffectiveTimezone,
+} from "@/lib/clock/time-prefs";
 import { STUDY_DOMAINS } from "@/lib/domains";
 import type { DomainCategory, Subject } from "@/lib/types";
+import type {
+  ClockPreferences,
+  ExamCatalogEntry,
+  ExamCatalogEdge,
+  ExamCatalogNode,
+  ExamScoutBundle,
+  MultimodalIntakeResult,
+  RetentionBlueprintPlan,
+  ScoutExtractionDiagnostic,
+  TopicWeightBoost,
+} from "@/types/study-studio-v6-5";
 import type {
   GateRules,
   GoalTrack,
@@ -63,6 +92,7 @@ interface WizardSubjectMapping {
 }
 
 interface WizardSectionDraft {
+  section_key?: string;
   title: string;
   modalities: QuestionModality[];
   question_count: number | null;
@@ -75,6 +105,7 @@ interface WizardSectionDraft {
 }
 
 interface WizardStageDraft {
+  stage_key?: string;
   title: string;
   stage_kind: StageKind;
   stage_date: string | null;
@@ -215,6 +246,138 @@ function createEmptyStage(examName: string, idx: number): WizardStageDraft {
   };
 }
 
+const MONTH_NAME_MAP: Record<string, number> = {
+  january: 1,
+  february: 2,
+  march: 3,
+  april: 4,
+  may: 5,
+  june: 6,
+  july: 7,
+  august: 8,
+  september: 9,
+  october: 10,
+  november: 11,
+  december: 12,
+};
+
+function inferStageDateFromHint(
+  hint: string | null | undefined,
+  fallbackOffsetDays: number
+): string {
+  const now = new Date();
+  const baseUtc = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
+  );
+  if (hint && /^\d{4}-\d{2}-\d{2}/.test(hint.trim())) {
+    return hint.trim().slice(0, 10);
+  }
+  const lower = (hint || "").toLowerCase();
+  for (const [mName, mNum] of Object.entries(MONTH_NAME_MAP)) {
+    if (lower.includes(mName)) {
+      let year = baseUtc.getUTCFullYear();
+      const candidate = new Date(Date.UTC(year, mNum - 1, 15));
+      if (candidate.getTime() <= baseUtc.getTime() + 14 * 86_400_000) {
+        year += 1;
+      }
+      return `${year}-${String(mNum).padStart(2, "0")}-15`;
+    }
+  }
+  const fallback = new Date(baseUtc.getTime() + fallbackOffsetDays * 86_400_000);
+  return fallback.toISOString().slice(0, 10);
+}
+
+function buildBlueprintFromCatalogEntry(entry: ExamCatalogEntry): WizardBlueprint {
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const stages: WizardStageDraft[] = entry.stages.map((st, sIdx) => {
+    const inferredDate = inferStageDateFromHint(
+      st.stage_date || st.typical_month || entry.typical_cycle,
+      90 + sIdx * 75
+    );
+    const sections: WizardSectionDraft[] = st.sections.map((sec) => {
+      const matchingNodeTitles = entry.nodes
+        .filter((n) => n.section_key === sec.section_key || n.subject_title === sec.title)
+        .map((n) => `- ${n.title}${n.description ? `: ${n.description}` : ""}`);
+      const syllabusExcerpt =
+        sec.syllabus_excerpt ||
+        (matchingNodeTitles.length > 0 ? matchingNodeTitles.join("\n") : "");
+
+      return {
+        section_key: sec.section_key,
+        title: sec.title,
+        modalities:
+          sec.modalities.length > 0 ? [...sec.modalities] : ["mcq_single"],
+        question_count: sec.question_count ?? null,
+        marks_weight: sec.marks_weight ?? null,
+        section_duration_minutes: sec.section_duration_minutes ?? null,
+        scoring_rules: { ...sec.scoring_rules },
+        is_optional: Boolean(sec.is_optional),
+        is_exempt: Boolean(sec.is_exempt),
+        subject_mapping: {
+          mode: "create",
+          existing_subject_id: null,
+          new_subject_title: sec.title,
+          new_subject_objective: `Master ${sec.title} for ${entry.name}.`,
+          domain_category: sec.domain_category || "other",
+          is_current_affairs: Boolean(sec.is_current_affairs),
+          syllabus_excerpt: syllabusExcerpt,
+        },
+      };
+    });
+
+    return {
+      stage_key: st.stage_key,
+      title: st.title,
+      stage_kind: st.stage_kind,
+      stage_date: inferredDate,
+      duration_minutes: st.duration_minutes ?? null,
+      timer_mode: st.timer_mode,
+      gate_rules: { ...st.gate_rules },
+      sections: sections.length > 0 ? sections : [createEmptySection(entry.name, 0)],
+    };
+  });
+
+  const lastStageDate =
+    stages[stages.length - 1]?.stage_date ||
+    inferStageDateFromHint(entry.typical_cycle, 180);
+  const firstStageDate = stages[0]?.stage_date || lastStageDate;
+
+  const milestones: WizardMilestoneDraft[] = stages.map((st, sIdx) => ({
+    title: `${st.title} Exam Window`,
+    event_date: st.stage_date || lastStageDate,
+    date_end: null,
+    badge_type: "expected",
+    stage_index: sIdx,
+  }));
+
+  return {
+    examName: entry.name,
+    objectiveStatement:
+      entry.objective_statement ||
+      `Master all ${entry.stages.length} stage(s) and ${entry.nodes.length} official syllabus nodes for ${entry.name}.`,
+    targetDate: firstStageDate,
+    dailyMinutes: entry.default_daily_minutes || 120,
+    includeCurrentAffairs: Boolean(entry.include_current_affairs),
+    currentAffairsConfig: {
+      window_start: entry.include_current_affairs ? todayIso : null,
+      window_end: entry.include_current_affairs ? lastStageDate : null,
+      themes: entry.current_affairs_themes ?? [],
+      publications: entry.include_current_affairs ? ["The Hindu", "PIB"] : [],
+      cadence: "daily",
+    },
+    stages,
+    milestones,
+    extractedNotes: [
+      `Hydrated from Global Exam Catalog (${entry.country} · ${entry.primary_portal_domain}) with ${entry.nodes.length} syllabus nodes.`,
+    ],
+    sourceSummary: {
+      sourceUrl: entry.official_urls[0] ?? null,
+      extractedChars: 0,
+      parserMode: "deterministic",
+    },
+  };
+}
+
 function ExamPrepWizardInner({
   onClose,
   existingSubjects,
@@ -251,6 +414,14 @@ function ExamPrepWizardInner({
 
   // Step 1 state
   const [examName, setExamName] = useState("");
+  const [selectedCatalogSlug, setSelectedCatalogSlug] = useState<string | null>(
+    null
+  );
+  const [selectedCatalogEntry, setSelectedCatalogEntry] =
+    useState<ExamCatalogEntry | null>(null);
+  const [isCatalogHydrated, setIsCatalogHydrated] = useState(false);
+  const [customNodesDraft, setCustomNodesDraft] = useState<ExamCatalogNode[]>([]);
+  const [customEdgesDraft, setCustomEdgesDraft] = useState<ExamCatalogEdge[]>([]);
   const [sourceUrl, setSourceUrl] = useState("");
   const [brochureText, setBrochureText] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -265,8 +436,32 @@ function ExamPrepWizardInner({
   const [manualWrongPenalty, setManualWrongPenalty] = useState(0.25);
 
   const [drafting, setDrafting] = useState(false);
+  const [scoutingDates, setScoutingDates] = useState(false);
+  const [scoutDatesMessage, setScoutDatesMessage] = useState<string | null>(null);
+  const [scoutBundle, setScoutBundle] = useState<ExamScoutBundle | null>(null);
+  const [scoutError, setScoutError] = useState<string | null>(null);
+  const [intakeResults, setIntakeResults] = useState<MultimodalIntakeResult[]>([]);
+  const [anchorIsoNow] = useState(() => new Date().toISOString());
+  const [clockPrefs, setClockPrefs] = useState<ClockPreferences>(
+    DEFAULT_CLOCK_PREFERENCES
+  );
   const [draftNote, setDraftNote] = useState<string | null>(null);
   const [blueprint, setBlueprint] = useState<WizardBlueprint | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/settings/clock", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { preferences?: ClockPreferences } | null) => {
+        if (active && data?.preferences) {
+          setClockPrefs(normalizeClockPreferences(data.preferences));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Step 2 & 3 interactive controls
   const [expandedGateStage, setExpandedGateStage] = useState<number | null>(
@@ -295,7 +490,574 @@ function ExamPrepWizardInner({
     setExpandedGateStage(null);
   }
 
+  function applyCatalogEntry(entry: ExamCatalogEntry | null, rawQuery: string) {
+    setError(null);
+    setScoutDatesMessage(null);
+    setScoutBundle(null);
+    setScoutError(null);
+    setIntakeResults([]);
+    if (!entry) {
+      setSelectedCatalogSlug(null);
+      setSelectedCatalogEntry(null);
+      setIsCatalogHydrated(false);
+      setCustomNodesDraft([]);
+      setCustomEdgesDraft([]);
+      setExamName(rawQuery);
+      return;
+    }
+
+    setSelectedCatalogSlug(entry.slug);
+    setSelectedCatalogEntry(entry);
+    setIsCatalogHydrated(true);
+    setCustomNodesDraft(entry.nodes);
+    setCustomEdgesDraft(entry.edges);
+    setExamName(entry.name);
+    setSourceUrl(entry.official_urls.join("\n"));
+    setManualDailyMinutes(entry.default_daily_minutes || 120);
+    setManualIncludeCa(Boolean(entry.include_current_affairs));
+    setManualStageCount(Math.max(1, Math.min(6, entry.stages.length)));
+    const hydrated = buildBlueprintFromCatalogEntry(entry);
+    setManualTargetDate(hydrated.targetDate || "");
+    applyBlueprint(hydrated);
+    setDraftNote(
+      `Loaded "${entry.name}" (${entry.country} · ${entry.primary_portal_domain}): ${entry.stages.length} stage(s), ${entry.nodes.length} syllabus nodes. Edit any field or launch directly.`
+    );
+  }
+
+  async function handleScoutLatestOfficialDates(forceRefresh = false) {
+    const resolvedName = examName.trim() || selectedCatalogEntry?.name || "";
+    if (!resolvedName && !sourceUrl.trim() && !brochureText.trim()) {
+      setScoutDatesMessage(
+        "Select an exam or add at least one official URL / brochure snippet to scout live dates."
+      );
+      return;
+    }
+
+    setScoutingDates(true);
+    setScoutDatesMessage(null);
+    setScoutError(null);
+    setError(null);
+    try {
+      const urlList = sourceUrl
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await fetch("/api/exam-catalog/scout-preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          examName: resolvedName || "Exam Track",
+          catalogSlug: selectedCatalogSlug,
+          officialUrls: urlList,
+          brochureText: brochureText.trim(),
+          forceRefresh,
+        }),
+      });
+      const data = (await res.json()) as {
+        bundle?: ExamScoutBundle;
+        error?: string;
+      };
+      if (!res.ok || !data.bundle) {
+        const msg =
+          data.error ||
+          "Official portal could not be queried live; catalog defaults remain ready.";
+        setScoutError(msg);
+        setScoutDatesMessage(msg);
+        return;
+      }
+
+      setScoutBundle(data.bundle);
+      setScoutDatesMessage(
+        data.bundle.fromCache
+          ? `Loaded verified official dates (${data.bundle.targetDate ?? "pending"}) from 7-day scout cache.`
+          : `Scouted ${data.bundle.officialUrls.length} official URL(s) — click "Apply All to Wizard" to hydrate Wizard fields.`
+      );
+    } catch {
+      const msg =
+        "Offline / portal unreachable — catalog defaults remain intact and editable.";
+      setScoutError(msg);
+      setScoutDatesMessage(msg);
+    } finally {
+      setScoutingDates(false);
+    }
+  }
+
+  function handleApplyScoutBundle(bundle: ExamScoutBundle) {
+    if (bundle.officialUrls.length > 0) {
+      setSourceUrl(bundle.officialUrls.join("\n"));
+    }
+    if (bundle.targetDate) {
+      setManualTargetDate(bundle.targetDate);
+    }
+
+    const mappedStages: WizardStageDraft[] = bundle.stages.map((st) => ({
+      stage_key: st.stageKey,
+      title: st.title,
+      stage_kind: st.stageKind,
+      stage_date: st.stageDate ?? bundle.targetDate ?? null,
+      duration_minutes: st.durationMinutes ?? null,
+      timer_mode: st.timerMode,
+      gate_rules: {
+        shortlist_ratio: st.shortlistRatio ?? null,
+        qualifying_min_percent: st.qualifyingMinPercent ?? null,
+        counts_toward_merit: true,
+        exemption_threshold: null,
+      },
+      sections: st.sections.map((sec) => ({
+        section_key: sec.sectionKey,
+        title: sec.title,
+        modalities:
+          sec.modalities.length > 0 ? [...sec.modalities] : ["mcq_single"],
+        question_count: sec.questionCount ?? null,
+        marks_weight: sec.marksWeight ?? null,
+        section_duration_minutes: sec.sectionDurationMinutes ?? null,
+        scoring_rules: {
+          correct_marks: sec.correctMarks,
+          wrong_penalty: sec.wrongPenalty,
+          blank_penalty: sec.blankPenalty,
+          partial_credit_rule: "all_or_nothing",
+          scale_transform: "raw",
+          is_qualifying_only: sec.isQualifyingOnly,
+          sectional_cutoff: sec.sectionalCutoff ?? null,
+        },
+        is_optional: false,
+        is_exempt: false,
+        subject_mapping: {
+          mode: "create",
+          existing_subject_id: null,
+          new_subject_title: sec.title,
+          new_subject_objective: `Master ${sec.title} for ${bundle.examName}.`,
+          domain_category: "other",
+          is_current_affairs: /current affairs/i.test(sec.title),
+          syllabus_excerpt: sec.syllabusExcerpt ?? "",
+        },
+      })),
+    }));
+
+    const mappedMilestones: WizardMilestoneDraft[] = bundle.dates.map((d) => ({
+      title: d.label,
+      event_date: d.date,
+      date_end: null,
+      badge_type: d.verified ? "official" : "expected",
+      stage_index:
+        d.stageKey
+          ? Math.max(
+              0,
+              bundle.stages.findIndex((s) => s.stageKey === d.stageKey)
+            )
+          : 0,
+    }));
+
+    setBlueprint((prev) => {
+      if (!prev) {
+        const name = bundle.examName || examName.trim() || "Exam Track";
+        return {
+          examName: name,
+          objectiveStatement: `Master all stages and official cut-offs for ${name}.`,
+          targetDate: bundle.targetDate,
+          dailyMinutes: manualDailyMinutes,
+          includeCurrentAffairs: manualIncludeCa,
+          currentAffairsConfig: {
+            window_start: manualIncludeCa
+              ? anchorIsoNow.slice(0, 10)
+              : null,
+            window_end: manualIncludeCa ? bundle.targetDate : null,
+            themes: manualIncludeCa
+              ? ["Constitutional & Governance", "Economy", "Global Affairs"]
+              : [],
+            publications: manualIncludeCa ? ["The Hindu", "PIB"] : [],
+            cadence: "daily",
+          },
+          stages:
+            mappedStages.length > 0
+              ? mappedStages
+              : [createEmptyStage(name, 0)],
+          milestones: mappedMilestones,
+          extractedNotes: bundle.detectedNotes,
+          sourceSummary: {
+            sourceUrl: bundle.officialUrls[0] ?? null,
+            extractedChars: bundle.detectedNotes.join(" ").length,
+            parserMode: bundle.portalStatus === "grounded" ? "ai" : "deterministic",
+          },
+        };
+      }
+
+      const nextStages = prev.stages.map((existingSt, idx) => {
+        const scoutSt =
+          bundle.stages.find((s) => s.stageKey === existingSt.stage_key) ??
+          bundle.stages[idx];
+        if (!scoutSt) return existingSt;
+        return {
+          ...existingSt,
+          stage_date: scoutSt.stageDate ?? bundle.targetDate ?? existingSt.stage_date,
+          duration_minutes:
+            scoutSt.durationMinutes ?? existingSt.duration_minutes,
+          sections: existingSt.sections.map((sec, secIdx) => {
+            if (
+              isCatalogHydrated &&
+              selectedCatalogEntry &&
+              bundle.portalStatus !== "grounded"
+            ) {
+              return sec;
+            }
+            const scoutSec =
+              scoutSt.sections.find((s) => s.sectionKey === sec.section_key) ??
+              scoutSt.sections[secIdx];
+            if (!scoutSec) return sec;
+            const isSubjectiveOnly =
+              sec.modalities.length > 0 &&
+              sec.modalities.every(
+                (m) =>
+                  m === "written_short" ||
+                  m === "written_essay" ||
+                  m === "oral_interview_viva" ||
+                  m === "speaking_recorded"
+              );
+            return {
+              ...sec,
+              question_count: scoutSec.questionCount ?? sec.question_count,
+              marks_weight: scoutSec.marksWeight ?? sec.marks_weight,
+              scoring_rules: isSubjectiveOnly
+                ? sec.scoring_rules
+                : {
+                    ...sec.scoring_rules,
+                    correct_marks: scoutSec.correctMarks,
+                    wrong_penalty: scoutSec.wrongPenalty,
+                    blank_penalty: scoutSec.blankPenalty,
+                  },
+            };
+          }),
+        };
+      });
+
+      const mergedMs = [...prev.milestones];
+      for (const m of mappedMilestones) {
+        const dup = mergedMs.some(
+          (ex) =>
+            ex.title.toLowerCase() === m.title.toLowerCase() &&
+            ex.event_date === m.event_date
+        );
+        if (!dup) mergedMs.push(m);
+      }
+
+      return {
+        ...prev,
+        targetDate: bundle.targetDate || prev.targetDate,
+        stages: nextStages,
+        milestones: mergedMs,
+        sourceSummary: {
+          sourceUrl: bundle.officialUrls[0] ?? prev.sourceSummary?.sourceUrl ?? null,
+          extractedChars: prev.sourceSummary?.extractedChars ?? 0,
+          parserMode: bundle.portalStatus === "grounded" ? "ai" : "deterministic",
+        },
+      };
+    });
+
+    setScoutDatesMessage(
+      `Applied scouted target date (${bundle.targetDate ?? "unchanged"}) & ${bundle.officialUrls.length} official URL(s) to Wizard.`
+    );
+  }
+
+  function mergeIntakeNodes(
+    baseNodes: ExamCatalogNode[],
+    results: MultimodalIntakeResult[]
+  ): ExamCatalogNode[] {
+    const byKey = new Map<string, ExamCatalogNode>();
+    const titleToKey = new Map<string, string>();
+    for (const n of baseNodes) {
+      byKey.set(n.node_key, n);
+      titleToKey.set(n.title.trim().toLowerCase(), n.node_key);
+    }
+    let nextOrder = baseNodes.reduce(
+      (max, n) => Math.max(max, Number.isFinite(n.order_index) ? n.order_index : 0),
+      0
+    );
+    for (const res of results) {
+      for (const node of res.syllabusNodes) {
+        const normTitle = node.title.trim().toLowerCase();
+        if (!normTitle || titleToKey.has(normTitle) || byKey.has(node.node_key)) {
+          continue;
+        }
+        nextOrder += 10;
+        const cleanParent =
+          node.parent_key && byKey.has(node.parent_key) ? node.parent_key : null;
+        const added: ExamCatalogNode = {
+          ...node,
+          parent_key: cleanParent,
+          order_index: nextOrder,
+        };
+        byKey.set(added.node_key, added);
+        titleToKey.set(normTitle, added.node_key);
+      }
+    }
+    const boosts = results.flatMap((r) => r.topicWeightBoosts ?? []);
+    return applyPastPaperWeightBoosts(Array.from(byKey.values()), boosts);
+  }
+
+  function handleIntakeParsed(result: MultimodalIntakeResult) {
+    const nextResults = [...intakeResults, result];
+    setIntakeResults(nextResults);
+
+    const baseNodes = selectedCatalogEntry?.nodes ?? customNodesDraft;
+    const mergedNodes = mergeIntakeNodes(baseNodes, nextResults);
+    setCustomNodesDraft(mergedNodes);
+
+    const incomingDates = [
+      ...result.milestones.map((m) => ({
+        title: m.title,
+        event_date: m.eventDate,
+        date_end: null,
+        badge_type: m.badgeType as MilestoneBadgeType,
+        stage_index: 0,
+      })),
+      ...result.detectedDates.map((d) => ({
+        title: d.label,
+        event_date: d.date,
+        date_end: null,
+        badge_type: (d.verified ? "official" : "expected") as MilestoneBadgeType,
+        stage_index: 0,
+      })),
+    ];
+
+    const firstDate = incomingDates[0]?.event_date ?? null;
+    if (firstDate && !manualTargetDate) {
+      setManualTargetDate(firstDate);
+    }
+
+    setBlueprint((prev) => {
+      if (!prev) {
+        const name = examName.trim() || selectedCatalogEntry?.name || "Custom Study Track";
+        const target = manualTargetDate || firstDate || anchorIsoNow.slice(0, 10);
+        return {
+          examName: name,
+          objectiveStatement: `Complete uploaded syllabus units and milestones for ${name}.`,
+          targetDate: target,
+          dailyMinutes: manualDailyMinutes,
+          includeCurrentAffairs: manualIncludeCa,
+          currentAffairsConfig: {
+            window_start: manualIncludeCa ? anchorIsoNow.slice(0, 10) : null,
+            window_end: manualIncludeCa ? target : null,
+            themes: [],
+            publications: [],
+            cadence: "daily",
+          },
+          stages: [createEmptyStage(name, 0)],
+          milestones: incomingDates,
+          extractedNotes: [result.summary],
+        };
+      }
+
+      const mergedMs = [...prev.milestones];
+      for (const m of incomingDates) {
+        if (
+          !mergedMs.some(
+            (ex) =>
+              ex.title.toLowerCase() === m.title.toLowerCase() &&
+              ex.event_date === m.event_date
+          )
+        ) {
+          mergedMs.push(m);
+        }
+      }
+
+      return {
+        ...prev,
+        targetDate: prev.targetDate || firstDate,
+        milestones: mergedMs,
+        extractedNotes: [...prev.extractedNotes, result.summary],
+      };
+    });
+  }
+
+  function handleRemoveIntakeResult(index: number) {
+    const nextResults = intakeResults.filter((_, idx) => idx !== index);
+    setIntakeResults(nextResults);
+    const baseNodes = selectedCatalogEntry?.nodes ?? [];
+    setCustomNodesDraft(mergeIntakeNodes(baseNodes, nextResults));
+  }
+
+  const allTopicBoosts = useMemo<TopicWeightBoost[]>(
+    () => intakeResults.flatMap((r) => r.topicWeightBoosts ?? []),
+    [intakeResults]
+  );
+
+  const prioritizedNodes = useMemo(
+    () =>
+      applyPastPaperWeightBoosts(
+        customNodesDraft.length > 0
+          ? customNodesDraft
+          : selectedCatalogEntry?.nodes ?? [],
+        allTopicBoosts
+      ),
+    [customNodesDraft, selectedCatalogEntry?.nodes, allTopicBoosts]
+  );
+
+  const step4RetentionPlan = useMemo<RetentionBlueprintPlan>(
+    () =>
+      buildHorizonRetentionPlan({
+        anchorIsoNow,
+        timezone: resolveEffectiveTimezone(clockPrefs.timezone),
+        targetDate: blueprint?.targetDate ?? (manualTargetDate || null),
+        stages: (blueprint?.stages ?? []).map((st) => ({
+          title: st.title,
+          stageDate: st.stage_date,
+          stageKind: st.stage_kind,
+        })),
+        milestones: (blueprint?.milestones ?? []).map((m) => ({
+          title: m.title,
+          eventDate: m.event_date,
+        })),
+        nodes: prioritizedNodes.map((n) => ({
+          title: n.title,
+          weight: n.weight,
+          nodeKey: n.node_key,
+        })),
+        topicWeightBoosts: allTopicBoosts,
+        category: selectedCatalogEntry?.category,
+        catalogSlug: selectedCatalogSlug,
+      }),
+    [
+      anchorIsoNow,
+      clockPrefs.timezone,
+      blueprint?.targetDate,
+      blueprint?.stages,
+      blueprint?.milestones,
+      manualTargetDate,
+      prioritizedNodes,
+      allTopicBoosts,
+      selectedCatalogEntry?.category,
+      selectedCatalogSlug,
+    ]
+  );
+
+  const wizardExtractionDiagnostics = useMemo<ScoutExtractionDiagnostic[]>(() => {
+    const out: ScoutExtractionDiagnostic[] = [
+      ...(scoutBundle?.extractionDiagnostics ?? []),
+    ];
+    for (const res of intakeResults) {
+      const targetUrl =
+        res.sourceUrl ||
+        res.fileName ||
+        `intake://${res.intakeKind}/${res.sourceType}`;
+      if (!out.some((d) => d.url === targetUrl)) {
+        out.push({
+          url: targetUrl,
+          kind:
+            res.sourceType === "pdf"
+              ? "pdf"
+              : res.sourceType === "url"
+                ? "html"
+                : "text",
+          charCount: res.summary.length,
+          ocrUsed: res.sourceType === "image",
+          ocrModel: res.modelUsed === "gemini-4-hydrogen" ? "gemini-4-hydrogen" : null,
+          warning: res.warnings[0] ?? null,
+        });
+      }
+    }
+    return out;
+  }, [scoutBundle?.extractionDiagnostics, intakeResults]);
+
+  const wizardAuditInput = useMemo<WizardAuditInput>(() => {
+    const urls = sourceUrl
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const themes = themesText
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const publications = publicationsText
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    return {
+      activeStep: step,
+      selectedCatalogSlug,
+      catalogBaseline: selectedCatalogEntry,
+      examName: blueprint?.examName ?? examName,
+      objectiveStatement: blueprint?.objectiveStatement ?? "",
+      targetDate: blueprint?.targetDate ?? (manualTargetDate || null),
+      dailyMins: blueprint?.dailyMinutes ?? manualDailyMinutes,
+      urls,
+      pastedTextLength: brochureText.trim().length,
+      selectedFileName: selectedFile?.name ?? null,
+      includeCurrentAffairs: blueprint?.includeCurrentAffairs ?? manualIncludeCa,
+      currentAffairsConfig: blueprint
+        ? {
+            ...blueprint.currentAffairsConfig,
+            themes,
+            publications,
+          }
+        : undefined,
+      stages: blueprint?.stages ?? [],
+      milestones: blueprint?.milestones ?? [],
+      extractedNotes: blueprint?.extractedNotes ?? [],
+      retentionPlan: blueprint ? step4RetentionPlan : null,
+      prioritizedNodes,
+      topicWeightBoostsCount: allTopicBoosts.length,
+      scoutBundle,
+      intakeUploads: intakeResults,
+      extractionDiagnostics: wizardExtractionDiagnostics,
+      existingSubjects: subjectsList.map((s) => ({ id: s.id, title: s.title })),
+    };
+  }, [
+    step,
+    selectedCatalogSlug,
+    selectedCatalogEntry,
+    blueprint,
+    examName,
+    manualTargetDate,
+    manualDailyMinutes,
+    sourceUrl,
+    brochureText,
+    selectedFile?.name,
+    manualIncludeCa,
+    themesText,
+    publicationsText,
+    step4RetentionPlan,
+    prioritizedNodes,
+    allTopicBoosts.length,
+    scoutBundle,
+    intakeResults,
+    wizardExtractionDiagnostics,
+    subjectsList,
+  ]);
+
   async function handleDraftBlueprint(useAi = true) {
+    if (isCatalogHydrated && selectedCatalogEntry && blueprint) {
+      setDraftNote(
+        `Preserved verified "${selectedCatalogEntry.name}" catalog blueprint (${blueprint.stages.length} stage(s), ${blueprint.stages.reduce((sum, st) => sum + st.sections.length, 0)} verified section(s), ${prioritizedNodes.length} syllabus nodes).`
+      );
+      setStep(2);
+      return;
+    }
+
+    if (
+      selectedCatalogEntry &&
+      blueprint &&
+      !useAi &&
+      !selectedFile &&
+      !brochureText.trim()
+    ) {
+      // Preserve verified catalog multi-stage & marking structure while respecting manual overrides
+      const baseBp = buildBlueprintFromCatalogEntry(selectedCatalogEntry);
+      if (showManualOverrides) {
+        baseBp.includeCurrentAffairs = manualIncludeCa;
+      }
+      if (manualTargetDate) {
+        baseBp.targetDate = manualTargetDate;
+      }
+      baseBp.dailyMinutes = manualDailyMinutes;
+      applyBlueprint(baseBp);
+      setDraftNote(
+        `Prepared catalog blueprint for "${selectedCatalogEntry.name}" (${baseBp.stages.length} stages, ${selectedCatalogEntry.nodes.length} syllabus nodes).`
+      );
+      setStep(2);
+      return;
+    }
+
     if (
       !examName.trim() &&
       !sourceUrl.trim() &&
@@ -389,6 +1151,11 @@ function ExamPrepWizardInner({
 
   function handleStartBlankManual() {
     setError(null);
+    setSelectedCatalogSlug(null);
+    setSelectedCatalogEntry(null);
+    setIsCatalogHydrated(false);
+    setCustomNodesDraft([]);
+    setCustomEdgesDraft([]);
     const name = examName.trim() || "Custom Exam Track";
     const today = new Date().toISOString().slice(0, 10);
     const target = manualTargetDate || today;
@@ -487,13 +1254,33 @@ function ExamPrepWizardInner({
         .map((s) => s.trim())
         .filter(Boolean);
 
+      const officialUrls = sourceUrl
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
       const payload = {
         track_type: "exam" as const,
         title: blueprint.examName.trim(),
         objective_statement: blueprint.objectiveStatement.trim(),
         target_date: blueprint.targetDate || null,
         daily_minutes: blueprint.dailyMinutes,
+        catalogSlug: selectedCatalogSlug || undefined,
+        catalogEntry: selectedCatalogEntry || undefined,
+        customNodes: prioritizedNodes.length > 0 ? prioritizedNodes : undefined,
+        customEdges: !selectedCatalogEntry && customEdgesDraft.length > 0 ? customEdgesDraft : undefined,
+        intakeUploadIds: intakeResults
+          .map((r) => r.intakeId)
+          .filter((id): id is string => Boolean(id)),
+        intakeResults,
+        topicWeightBoosts: allTopicBoosts,
+        pastPaperLinks: scoutBundle?.paperLinks ?? [],
+        retentionPlan: step4RetentionPlan,
         config: {
+          catalogSlug: selectedCatalogSlug,
+          officialUrls,
+          cutoffBaselines: selectedCatalogEntry?.cutoff_baselines ?? [],
+          subjectiveTemplates: selectedCatalogEntry?.subjective_templates ?? [],
           includeCurrentAffairs: blueprint.includeCurrentAffairs,
           currentAffairs: {
             ...blueprint.currentAffairsConfig,
@@ -501,6 +1288,9 @@ function ExamPrepWizardInner({
             publications,
           },
           sourceSummary: blueprint.sourceSummary ?? null,
+          retentionPlan: step4RetentionPlan,
+          pastPaperLinks: scoutBundle?.paperLinks ?? [],
+          topicWeightBoosts: allTopicBoosts,
         },
         stages: blueprint.stages.map((st, idx) => ({
           ...st,
@@ -561,6 +1351,8 @@ function ExamPrepWizardInner({
 
   return (
     <div className="space-y-4">
+      <WizardBlueprintExporter input={wizardAuditInput} />
+
       {/* Stepper bar */}
       <nav aria-label="Exam wizard steps" className="grid grid-cols-4 gap-1.5">
         {stepTitles.map((s) => {
@@ -611,6 +1403,19 @@ function ExamPrepWizardInner({
       {/* STEP 1 */}
       {step === 1 && (
         <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-3 py-1.5">
+            <span className="text-[11px] font-semibold text-[#57534e]">
+              Step 1 · Source, Dates &amp; Intake
+              {isCatalogHydrated && selectedCatalogEntry
+                ? ` · Verified Catalog Guard Active (${selectedCatalogEntry.name})`
+                : ""}
+            </span>
+            <WizardSliceExportButtons
+              slice={{ kind: "step", step: 1, input: wizardAuditInput }}
+              compact
+            />
+          </div>
+
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label
@@ -619,13 +1424,24 @@ function ExamPrepWizardInner({
               >
                 Exam / Certification Name
               </label>
-              <input
-                id={`${baseId}-exam-name`}
-                type="text"
+              <ExamCatalogAutocomplete
+                inputId={`${baseId}-exam-name`}
                 value={examName}
-                onChange={(e) => setExamName(e.target.value)}
-                placeholder="e.g., Bar Exam, Medical Licensing, Cloud Architect, Civil Services"
-                className="w-full rounded-lg border border-[#d6cbbd] bg-white px-3 py-2 text-sm text-[#1c1917] placeholder:text-[#a8a29e] focus:border-[#9a3412] focus:outline-none"
+                selectedSlug={selectedCatalogSlug}
+                onChange={(val) => {
+                  setExamName(val);
+                  if (
+                    selectedCatalogEntry &&
+                    val.trim().toLowerCase() !==
+                      selectedCatalogEntry.name.toLowerCase()
+                  ) {
+                    setSelectedCatalogSlug(null);
+                    setSelectedCatalogEntry(null);
+                    setIsCatalogHydrated(false);
+                  }
+                }}
+                onSelectCatalogEntry={applyCatalogEntry}
+                placeholder="e.g., Bar Exam, Civil Services, NLSAT, IAS, RJS, JEE, SAT, CSAT"
               />
             </div>
 
@@ -641,7 +1457,75 @@ function ExamPrepWizardInner({
                   id={`${baseId}-target-date`}
                   type="date"
                   value={manualTargetDate}
-                  onChange={(e) => setManualTargetDate(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setManualTargetDate(nextVal);
+                    setBlueprint((prev) => {
+                      if (!prev) return prev;
+                      if (!/^\d{4}-\d{2}-\d{2}$/.test(nextVal)) {
+                        return { ...prev, targetDate: nextVal || null };
+                      }
+                      const anchorIso = anchorIsoNow.slice(0, 10);
+                      const anchorMs = Date.parse(`${anchorIso}T00:00:00Z`);
+                      const targetMs = Date.parse(`${nextVal}T00:00:00Z`);
+                      const totalSpanDays = Math.max(
+                        0,
+                        Math.round((targetMs - anchorMs) / 86_400_000)
+                      );
+                      const stageCount = prev.stages.length;
+                      const hasLaterAutoStage = prev.stages.some(
+                        (s) => Boolean(s.stage_date && s.stage_date > nextVal)
+                      );
+                      const nextStages =
+                        stageCount <= 1 || hasLaterAutoStage
+                          ? prev.stages.map((st, sIdx) => {
+                              if (stageCount <= 1) {
+                                return { ...st, stage_date: nextVal };
+                              }
+                              const frac = (sIdx + 1) / stageCount;
+                              const offset = Math.round(totalSpanDays * frac);
+                              const scaledIso = new Date(
+                                anchorMs + offset * 86_400_000
+                              )
+                                .toISOString()
+                                .slice(0, 10);
+                              return {
+                                ...st,
+                                stage_date:
+                                  sIdx === stageCount - 1 ? nextVal : scaledIso,
+                              };
+                            })
+                          : prev.stages;
+                      const nextMilestones =
+                        stageCount <= 1 || hasLaterAutoStage
+                          ? prev.milestones.map((m) => {
+                              if (
+                                m.stage_index != null &&
+                                nextStages[m.stage_index]?.stage_date
+                              ) {
+                                return {
+                                  ...m,
+                                  event_date:
+                                    nextStages[m.stage_index].stage_date!,
+                                };
+                              }
+                              if (
+                                m.event_date > nextVal &&
+                                !/deadline/i.test(m.title)
+                              ) {
+                                return { ...m, event_date: nextVal };
+                              }
+                              return m;
+                            })
+                          : prev.milestones;
+                      return {
+                        ...prev,
+                        targetDate: nextVal,
+                        stages: nextStages,
+                        milestones: nextMilestones,
+                      };
+                    });
+                  }}
                   className="w-full rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-2 text-xs text-[#1c1917] focus:border-[#9a3412] focus:outline-none"
                 />
               </div>
@@ -658,9 +1542,13 @@ function ExamPrepWizardInner({
                   min={15}
                   max={720}
                   value={manualDailyMinutes}
-                  onChange={(e) =>
-                    setManualDailyMinutes(Number(e.target.value) || 120)
-                  }
+                  onChange={(e) => {
+                    const mins = Number(e.target.value) || 120;
+                    setManualDailyMinutes(mins);
+                    setBlueprint((prev) =>
+                      prev ? { ...prev, dailyMinutes: mins } : prev
+                    );
+                  }}
                   className="w-full rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-2 text-xs text-[#1c1917] focus:border-[#9a3412] focus:outline-none"
                 />
               </div>
@@ -687,7 +1575,70 @@ function ExamPrepWizardInner({
             <p id={urlHintId} className="mt-1 text-[11px] text-[#57534e]">
               Enter one or up to 5 public URLs (newline or comma separated) — safely extracted server-side to infer stages, timers, negative marking, and subjects.
             </p>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={
+                  scoutingDates ||
+                  (!examName.trim() &&
+                    !selectedCatalogEntry &&
+                    !sourceUrl.trim() &&
+                    !brochureText.trim())
+                }
+                onClick={() => void handleScoutLatestOfficialDates(false)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-1.5 text-xs font-medium text-[#1c1917] hover:bg-[#faf8f5] disabled:opacity-50"
+              >
+                {scoutingDates ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9a3412]" />
+                ) : (
+                  <Globe className="h-3.5 w-3.5 text-[#0f766e]" />
+                )}
+                Scout Latest Official Dates
+              </button>
+              {selectedCatalogEntry && (
+                <button
+                  type="button"
+                  onClick={() => setStep(2)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-teal-300 bg-teal-50 px-2.5 py-1.5 text-xs font-semibold text-[#0f766e] hover:bg-teal-100"
+                >
+                  Customize {selectedCatalogEntry.stages.length} Catalog Stages
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            {scoutDatesMessage && (
+              <p className="mt-1.5 rounded-md border border-[#e5dfd5] bg-[#faf8f5] px-2.5 py-1.5 text-[11px] text-[#57534e]">
+                {scoutDatesMessage}
+              </p>
+            )}
+            {(scoutBundle || scoutingDates || scoutError) && (
+              <div className="mt-2.5">
+                <ScoutPreviewCard
+                  bundle={scoutBundle}
+                  loading={scoutingDates}
+                  error={scoutError}
+                  onRefreshLive={() => void handleScoutLatestOfficialDates(true)}
+                  onApplyAll={handleApplyScoutBundle}
+                />
+              </div>
+            )}
           </div>
+
+          {selectedCatalogEntry && (
+            <div className="rounded-xl border border-teal-200 bg-teal-50/50 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold text-[#0f766e]">
+                  Verified Catalog Entry · {selectedCatalogEntry.name}
+                </div>
+                <span className="rounded-full border border-teal-200 bg-white px-2 py-0.5 text-[10px] font-medium text-[#0f766e]">
+                  {selectedCatalogEntry.country} · {selectedCatalogEntry.primary_portal_domain}
+                </span>
+              </div>
+              <p className="mt-1 text-[11px] text-[#57534e]">
+                {selectedCatalogEntry.conducting_body} — {selectedCatalogEntry.stages.length} stage(s), {selectedCatalogEntry.nodes.length} official syllabus/competency nodes, {selectedCatalogEntry.edges.length} edges ready to hydrate.
+              </p>
+            </div>
+          )}
 
           <div className="space-y-2 rounded-xl border border-[#e5dfd5] bg-[#faf8f5] p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -743,6 +1694,13 @@ function ExamPrepWizardInner({
               className="w-full rounded-lg border border-[#d6cbbd] bg-white px-3 py-2 text-xs text-[#1c1917] placeholder:text-[#a8a29e] focus:border-[#9a3412] focus:outline-none"
             />
           </div>
+
+          <MultimodalIntakeDropzone
+            examName={blueprint?.examName || examName}
+            uploadedResults={intakeResults}
+            onIntakeParsed={handleIntakeParsed}
+            onRemoveResult={handleRemoveIntakeResult}
+          />
 
           <div className="rounded-xl border border-[#e5dfd5] bg-white">
             <button
@@ -895,7 +1853,9 @@ function ExamPrepWizardInner({
                 ) : (
                   <Sparkles className="h-3.5 w-3.5 text-amber-300" />
                 )}
-                Draft Blueprint
+                {isCatalogHydrated && selectedCatalogEntry
+                  ? "Continue with Verified Catalog →"
+                  : "Draft Blueprint"}
               </button>
             </div>
           </div>
@@ -905,6 +1865,21 @@ function ExamPrepWizardInner({
       {/* STEP 2 */}
       {step === 2 && blueprint && (
         <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-3 py-1.5">
+            <span className="text-[11px] font-semibold text-[#57534e]">
+              Step 2 · Stages, Gates, CA &amp; Milestones
+            </span>
+            <WizardSliceExportButtons
+              slice={{
+                kind: "step",
+                step: 2,
+                input: wizardAuditInput,
+                stageIndex: resolvedActiveStageIdx,
+              }}
+              compact
+            />
+          </div>
+
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div className="sm:col-span-2">
               <label
@@ -1591,22 +2566,33 @@ function ExamPrepWizardInner({
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              onClick={() =>
-                updateStage(resolvedActiveStageIdx, (st) => ({
-                  ...st,
-                  sections: [
-                    ...st.sections,
-                    createEmptySection(blueprint.examName, st.sections.length),
-                  ],
-                }))
-              }
-              className="inline-flex items-center gap-1 rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-1 text-xs font-medium text-[#1c1917] hover:bg-[#f3efe9]"
-            >
-              <Plus className="h-3 w-3" />
-              Add Section
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <WizardSliceExportButtons
+                slice={{
+                  kind: "step",
+                  step: 3,
+                  input: wizardAuditInput,
+                  stageIndex: resolvedActiveStageIdx,
+                }}
+                compact
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  updateStage(resolvedActiveStageIdx, (st) => ({
+                    ...st,
+                    sections: [
+                      ...st.sections,
+                      createEmptySection(blueprint.examName, st.sections.length),
+                    ],
+                  }))
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-1 text-xs font-medium text-[#1c1917] hover:bg-[#f3efe9]"
+              >
+                <Plus className="h-3 w-3" />
+                Add Section
+              </button>
+            </div>
           </div>
 
           <div className="space-y-3">
@@ -1618,25 +2604,40 @@ function ExamPrepWizardInner({
                   key={`sec-${resolvedActiveStageIdx}-${secIdx}`}
                   className="space-y-3 rounded-xl border border-[#e5dfd5] bg-[#faf8f5]/70 p-3.5"
                 >
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-bold text-[#1c1917]">
                       Section {secIdx + 1}: {sec.title}
                     </span>
-                    {currentStage.sections.length > 1 && (
-                      <button
-                        type="button"
-                        aria-label={`Remove section ${sec.title}`}
-                        onClick={() =>
-                          updateStage(resolvedActiveStageIdx, (st) => ({
-                            ...st,
-                            sections: st.sections.filter((_, i) => i !== secIdx),
-                          }))
-                        }
-                        className="rounded p-1 text-[#78716c] hover:bg-rose-50 hover:text-rose-700"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
+                    <div className="flex items-center gap-1.5">
+                      <WizardSliceExportButtons
+                        slice={{
+                          kind: "section",
+                          stageIndex: resolvedActiveStageIdx,
+                          sectionIndex: secIdx,
+                          stage: currentStage,
+                          section: sec,
+                          examName: blueprint.examName,
+                          catalogSlug: selectedCatalogSlug,
+                          input: wizardAuditInput,
+                        }}
+                        compact
+                      />
+                      {currentStage.sections.length > 1 && (
+                        <button
+                          type="button"
+                          aria-label={`Remove section ${sec.title}`}
+                          onClick={() =>
+                            updateStage(resolvedActiveStageIdx, (st) => ({
+                              ...st,
+                              sections: st.sections.filter((_, i) => i !== secIdx),
+                            }))
+                          }
+                          className="rounded p-1 text-[#78716c] hover:bg-rose-50 hover:text-rose-700"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
@@ -2270,6 +3271,21 @@ function ExamPrepWizardInner({
       {/* STEP 4 */}
       {step === 4 && blueprint && (
         <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-3 py-1.5">
+            <span className="text-[11px] font-semibold text-[#57534e]">
+              Step 4 · Review &amp; Launch Readiness Audit
+            </span>
+            <WizardSliceExportButtons
+              slice={{
+                kind: "step",
+                step: 4,
+                input: wizardAuditInput,
+                stageIndex: resolvedActiveStageIdx,
+              }}
+              compact
+            />
+          </div>
+
           <div className="rounded-xl border border-[#e5dfd5] bg-[#faf8f5] p-3.5">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
@@ -2289,6 +3305,11 @@ function ExamPrepWizardInner({
                     Current Affairs Calendar Enabled
                   </span>
                 )}
+                {selectedCatalogEntry && (
+                  <span className="rounded-full border border-amber-200 bg-[#fff7ed] px-2.5 py-0.5 font-semibold text-[#9a3412]">
+                    {selectedCatalogEntry.nodes.length} Official Syllabus Nodes
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -2300,6 +3321,14 @@ function ExamPrepWizardInner({
               is_completed: false,
             }))}
             targetDate={blueprint.targetDate}
+          />
+
+          <RetentionBlueprintPreview
+            plan={step4RetentionPlan}
+            prioritizedTopics={prioritizedNodes.slice(0, 8).map((n) => ({
+              title: n.title,
+              weight: n.weight,
+            }))}
           />
 
           <div className="space-y-2">

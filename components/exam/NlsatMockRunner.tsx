@@ -39,9 +39,13 @@ import type {
   QuestionVerificationStatus,
   SubjectiveTemplateDefault,
 } from "@/lib/exam/types";
+import type { PaperCraftTelemetry } from "@/types/study-studio-v6-7";
+import { PaperCraftAutopsyPanel } from "./PaperCraftAutopsyPanel";
 
 export interface NlsatMockRunnerProps {
   profile: ExamProfile;
+  trackId?: string | null;
+  stageId?: string | null;
   nodes?: LearningNode[];
   subjectId?: string;
   onAttemptCompleted?: () => void;
@@ -135,17 +139,17 @@ const CONFIDENCE_OPTIONS: Array<{
 }> = [
   {
     value: "low",
-    label: "Low",
+    label: "Wild Guess",
     activeClass: "border-stone-500 bg-stone-800 text-white",
   },
   {
     value: "medium",
-    label: "Medium",
+    label: "50-50",
     activeClass: "border-amber-600 bg-amber-600 text-white",
   },
   {
     value: "high",
-    label: "High",
+    label: "Sure-Shot",
     activeClass: "border-[#0f766e] bg-[#0f766e] text-white",
   },
 ];
@@ -334,6 +338,8 @@ function normalizeGeneratedPayload(
 
 export function NlsatMockRunner({
   profile,
+  trackId = null,
+  stageId = null,
   nodes = [],
   subjectId,
   onAttemptCompleted,
@@ -382,6 +388,15 @@ export function NlsatMockRunner({
   );
   const questionEnterTimestampRef = useRef<number | null>(null);
   const [remainingSeconds, setRemainingSeconds] = useState<number>(0);
+  const [activePass, setActivePass] = useState<1 | 2 | 3>(1);
+  const [passSeconds, setPassSeconds] = useState<{ 1: number; 2: number; 3: number }>({
+    1: 0,
+    2: 0,
+    3: 0,
+  });
+  const passEnterTimestampRef = useRef<number | null>(null);
+  const [partAPaperCraftSession, setPartAPaperCraftSession] =
+    useState<PaperCraftTelemetry | null>(null);
 
   // Part A submitted state
   const [partAAttemptId, setPartAAttemptId] = useState<string | null>(null);
@@ -486,6 +501,24 @@ export function NlsatMockRunner({
     questionEnterTimestampRef.current = Date.now();
   }
 
+  const switchPass = useCallback(
+    (nextPass: 1 | 2 | 3) => {
+      const now = Date.now();
+      const deltaSec =
+        passEnterTimestampRef.current !== null
+          ? Math.max(0, Math.round((now - passEnterTimestampRef.current) / 1000))
+          : 0;
+      const currentPass = activePass;
+      setPassSeconds((prev) => ({
+        ...prev,
+        [currentPass]: prev[currentPass] + deltaSec,
+      }));
+      passEnterTimestampRef.current = now;
+      setActivePass(nextPass);
+    },
+    [activePass]
+  );
+
   function jumpToQuestion(nextIndex: number) {
     if (nextIndex < 0 || nextIndex >= partAQuestions.length) return;
     flushActiveQuestionTime(partAQuestions[activeQIndex]?.id);
@@ -533,6 +566,10 @@ export function NlsatMockRunner({
       setConfidenceMap({});
       setFlaggedMap({});
       setTimeSpentMsMap({});
+      setActivePass(1);
+      setPassSeconds({ 1: 0, 2: 0, 3: 0 });
+      passEnterTimestampRef.current = Date.now();
+      setPartAPaperCraftSession(null);
       setErrorTags({});
       setAttemptRowIdByQId({});
       setPartAAttemptId(null);
@@ -642,6 +679,210 @@ export function NlsatMockRunner({
         }
       }
       setAttemptRowIdByQId(attemptMap);
+
+      const nowMs = Date.now();
+      const tailPassSec =
+        passEnterTimestampRef.current !== null
+          ? Math.max(0, Math.round((nowMs - passEnterTimestampRef.current) / 1000))
+          : 0;
+      const finalPassSeconds = {
+        1: passSeconds[1] + (activePass === 1 ? tailPassSec : 0),
+        2: passSeconds[2] + (activePass === 2 ? tailPassSec : 0),
+        3: passSeconds[3] + (activePass === 3 ? tailPassSec : 0),
+      };
+      setPassSeconds(finalPassSeconds);
+
+      let sureShotCount = 0;
+      let sureShotCorrect = 0;
+      let fiftyFiftyCount = 0;
+      let fiftyFiftyCorrect = 0;
+      let wildGuessCount = 0;
+      let wildGuessCorrect = 0;
+      let blankCount = 0;
+      let dangerousMisconceptions = 0;
+      let evDeltaFiftyFifty = 0;
+      let evDeltaWildGuess = 0;
+      const originBreakdown: Record<QuestionOrigin, number> = {
+        official_sample: 0,
+        past_paper: 0,
+        third_party: 0,
+        ai_generated: 0,
+      };
+
+      const craftResponses = partAQuestions.map((q) => {
+        const sel = selectedAnswers[q.id];
+        const isBlank = sel === undefined || sel === null;
+        const isCorrect = !isBlank && sel === q.correct_index;
+        const conf = confidenceMap[q.id] ?? "medium";
+        originBreakdown[q.question_origin] =
+          (originBreakdown[q.question_origin] ?? 0) + 1;
+        if (isBlank) {
+          blankCount += 1;
+        } else if (conf === "high") {
+          sureShotCount += 1;
+          if (isCorrect) sureShotCorrect += 1;
+          else dangerousMisconceptions += 1;
+        } else if (conf === "low") {
+          wildGuessCount += 1;
+          if (isCorrect) {
+            wildGuessCorrect += 1;
+            evDeltaWildGuess += config.correct_marks;
+          } else {
+            evDeltaWildGuess -= Math.abs(config.wrong_penalty);
+          }
+        } else {
+          fiftyFiftyCount += 1;
+          if (isCorrect) {
+            fiftyFiftyCorrect += 1;
+            evDeltaFiftyFifty += config.correct_marks;
+          } else {
+            evDeltaFiftyFifty -= Math.abs(config.wrong_penalty);
+          }
+        }
+        return {
+          isCorrect: isBlank ? null : isCorrect,
+          isBlank,
+          confidence: conf,
+          elapsedSec: Math.round((timeSpentMsMap[q.id] ?? 0) / 1000),
+          questionOrigin: q.question_origin,
+          correctMarks: config.correct_marks,
+          wrongPenalty: config.wrong_penalty,
+          blankPenalty: config.unanswered_penalty,
+        };
+      });
+
+      const totalPassSec = Math.max(
+        1,
+        finalPassSeconds[1] + finalPassSeconds[2] + finalPassSeconds[3]
+      );
+      const clientPreviewSession: PaperCraftTelemetry = {
+        id: `preview-${Date.now()}`,
+        track_id: trackId ?? profile.id,
+        stage_id: stageId ?? null,
+        mock_attempt_id: typeof data.attemptId === "string" ? data.attemptId : null,
+        pass1_seconds: finalPassSeconds[1],
+        pass2_seconds: finalPassSeconds[2],
+        pass3_seconds: finalPassSeconds[3],
+        sure_shot_count: sureShotCount,
+        sure_shot_correct: sureShotCorrect,
+        fifty_fifty_count: fiftyFiftyCount,
+        fifty_fifty_correct: fiftyFiftyCorrect,
+        wild_guess_count: wildGuessCount,
+        wild_guess_correct: wildGuessCorrect,
+        blank_count: blankCount,
+        blank_penalty_marks_lost: Number(summary.unanswered_penalty_total ?? 0),
+        negative_marks_lost: Number(summary.wrong_penalty_total ?? 0),
+        ev_delta_fifty_fifty: Math.round(evDeltaFiftyFifty * 100) / 100,
+        dangerous_misconceptions_count: dangerousMisconceptions,
+        avg_sec_per_q: Number(summary.avg_seconds_per_question ?? 0),
+        exam_benchmark_sec_per_q: Number(
+          summary.benchmark_seconds_per_question ?? 60
+        ),
+        created_at: new Date().toISOString(),
+        pass_split_pct: {
+          pass1: Math.round((finalPassSeconds[1] / totalPassSec) * 100),
+          pass2: Math.round((finalPassSeconds[2] / totalPassSec) * 100),
+          pass3: Math.round((finalPassSeconds[3] / totalPassSec) * 100),
+        },
+        matrix: {
+          sureShot: {
+            total: sureShotCount,
+            correct: sureShotCorrect,
+            incorrect: sureShotCount - sureShotCorrect,
+            accuracyPct:
+              sureShotCount > 0
+                ? Math.round((sureShotCorrect / sureShotCount) * 100)
+                : 0,
+          },
+          fiftyFifty: {
+            total: fiftyFiftyCount,
+            correct: fiftyFiftyCorrect,
+            incorrect: fiftyFiftyCount - fiftyFiftyCorrect,
+            accuracyPct:
+              fiftyFiftyCount > 0
+                ? Math.round((fiftyFiftyCorrect / fiftyFiftyCount) * 100)
+                : 0,
+          },
+          wildGuess: {
+            total: wildGuessCount,
+            correct: wildGuessCorrect,
+            incorrect: wildGuessCount - wildGuessCorrect,
+            accuracyPct:
+              wildGuessCount > 0
+                ? Math.round((wildGuessCorrect / wildGuessCount) * 100)
+                : 0,
+          },
+          blankCount,
+          dangerousMisconceptionsCount: dangerousMisconceptions,
+          evDeltaFiftyFifty: Math.round(evDeltaFiftyFifty * 100) / 100,
+          evDeltaWildGuess: Math.round(evDeltaWildGuess * 100) / 100,
+          blankPenaltyMarksLost: Number(summary.unanswered_penalty_total ?? 0),
+          negativeMarksLost: Number(summary.wrong_penalty_total ?? 0),
+          recoverableBlankMarks:
+            Math.abs(config.wrong_penalty) === 0
+              ? Math.round(blankCount * config.correct_marks * 0.5 * 100) / 100
+              : Math.round(Number(summary.unanswered_penalty_total ?? 0) * 100) / 100,
+        },
+        origin_breakdown: originBreakdown,
+      };
+      setPartAPaperCraftSession(clientPreviewSession);
+
+      if (trackId) {
+        try {
+          const craftRes = await fetch(
+            `/api/tracks/${encodeURIComponent(trackId)}/paper-craft`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                stageId: stageId ?? null,
+                mockAttemptId:
+                  typeof data.attemptId === "string" ? data.attemptId : null,
+                pass1Seconds: finalPassSeconds[1],
+                pass2Seconds: finalPassSeconds[2],
+                pass3Seconds: finalPassSeconds[3],
+                responses: craftResponses,
+                stageScoring: {
+                  correctMarks: config.correct_marks,
+                  wrongPenalty: config.wrong_penalty,
+                  blankPenalty: config.unanswered_penalty,
+                },
+                examBenchmarkSecPerQ: Number(
+                  summary.benchmark_seconds_per_question ?? 60
+                ),
+              }),
+            }
+          );
+          if (craftRes.ok) {
+            const craftJson = (await craftRes.json()) as {
+              session?: PaperCraftTelemetry;
+            };
+            if (craftJson.session) {
+              setPartAPaperCraftSession(craftJson.session);
+            }
+          }
+
+          if (dangerousMisconceptions > 0) {
+            await fetch(
+              `/api/tracks/${encodeURIComponent(trackId)}/corrective-actions`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  stageId: stageId ?? null,
+                  sourceAttemptId:
+                    typeof data.attemptId === "string" ? data.attemptId : null,
+                  errorBucket: "concept_decay",
+                  rootCauseNote: `${dangerousMisconceptions} Sure-Shot + Incorrect Dangerous Misconception(s) detected in ${profile.name} mock.`,
+                }),
+              }
+            );
+          }
+        } catch {
+          // keep client telemetry preview cleanly
+        }
+      }
+
       setPhase("part_a_results");
       onAttemptCompleted?.();
       loadPastMocks();
@@ -1501,6 +1742,34 @@ export function NlsatMockRunner({
               })}
             </div>
 
+            <div className="space-y-1.5 rounded-lg border border-[#e5dfd5] bg-[#faf8f5] p-2.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#57534e]">
+                Pass Pacing Switcher
+              </div>
+              <div className="grid grid-cols-3 gap-1">
+                {(
+                  [
+                    { pass: 1 as const, label: "Pass 1" },
+                    { pass: 2 as const, label: "Pass 2" },
+                    { pass: 3 as const, label: "Pass 3" },
+                  ]
+                ).map((item) => (
+                  <button
+                    key={item.pass}
+                    type="button"
+                    onClick={() => switchPass(item.pass)}
+                    className={`rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors ${
+                      activePass === item.pass
+                        ? "border-[#9a3412] bg-[#9a3412] text-white"
+                        : "border-[#e5dfd5] bg-white text-[#57534e] hover:text-[#1c1917]"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <button
               type="button"
               disabled={loading}
@@ -1601,6 +1870,13 @@ export function NlsatMockRunner({
               {partASummary.guessing_roi_note}
             </p>
           </div>
+
+          {partAPaperCraftSession && (
+            <PaperCraftAutopsyPanel
+              trackId={trackId ?? undefined}
+              session={partAPaperCraftSession}
+            />
+          )}
 
           {/* Section Breakdown Table */}
           {partASummary.section_breakdown &&

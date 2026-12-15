@@ -22,9 +22,12 @@ import type {
   FSRSNodeState,
   QuestionOrigin,
 } from "@/lib/exam/types";
+import { PaperCraftAutopsyPanel } from "./PaperCraftAutopsyPanel";
+import { CorrectiveActionsBoard } from "./CorrectiveActionsBoard";
 
 export interface ExamAnalyticsDashboardProps {
   examProfileId: string;
+  trackId?: string | null;
   examName?: string;
   initialTab?: "knowledge" | "performance" | "time";
 }
@@ -355,6 +358,7 @@ function normalizeAnalyticsPayload(
 
 export function ExamAnalyticsDashboard({
   examProfileId,
+  trackId = null,
   examName,
   initialTab = "knowledge",
 }: ExamAnalyticsDashboardProps) {
@@ -1069,6 +1073,13 @@ export function ExamAnalyticsDashboard({
                   </div>
                 )}
               </section>
+
+              {trackId && (
+                <div className="space-y-5">
+                  <PaperCraftAutopsyPanel trackId={trackId} compact />
+                  <CorrectiveActionsBoard trackId={trackId} />
+                </div>
+              )}
             </div>
           )}
 

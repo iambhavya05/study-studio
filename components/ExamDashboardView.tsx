@@ -1,6 +1,7 @@
 "use client";
 
-import { useId, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useRouter } from "next/navigation";
 
 const emptySubscribe = () => () => {};
 import Link from "next/link";
@@ -11,21 +12,65 @@ import {
   BookOpen,
   Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
+  FileSpreadsheet,
   Layers,
   Loader2,
   Play,
   Plus,
   Save,
-  ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Target,
   Trash2,
+  Upload,
   XCircle,
 } from "lucide-react";
 import { ModalDialog } from "./ModalDialog";
 import { ExamTimelineStrip } from "./ExamTimelineStrip";
+import { IngestModal } from "./IngestModal";
+import { AttemptWindowsManager } from "./exam/AttemptWindowsManager";
+import { CadenceWorkbench } from "./exam/CadenceWorkbench";
+import { CoachingSkillsDock } from "./exam/CoachingSkillsDock";
+import { CorrectiveActionsBoard } from "./exam/CorrectiveActionsBoard";
+import { DynamicPivotModal } from "./exam/DynamicPivotModal";
+import {
+  NextBestActionBar,
+  type Phase66NextActionContext,
+} from "./exam/NextBestActionBar";
+import { ObjectiveHierarchyPanel } from "./exam/ObjectiveHierarchyPanel";
+import { OfficialNoticeDiffBanner } from "./exam/OfficialNoticeDiffBanner";
+import { PaperCraftAutopsyPanel } from "./exam/PaperCraftAutopsyPanel";
+import { PrepPhaseTimeline } from "./exam/PrepPhaseTimeline";
+import { ProvenanceDiffDrawer } from "./exam/ProvenanceDiffDrawer";
+import { RedSheetStudioModal } from "./exam/RedSheetStudioModal";
+import { SourceConflictBanner } from "./exam/SourceConflictBanner";
+import { SyllabusSupplyGapTree } from "./exam/SyllabusSupplyGapTree";
+import { useActiveTimeTracker } from "@/hooks/useActiveTimeTracker";
 import { DOMAIN_MAP } from "@/lib/domains";
+import type {
+  OfficialNoticeDiff,
+  ProvenanceLayer,
+  SourceConflictItem,
+  SyllabusNodeWithRelations,
+  SyllabusReadinessSummary,
+} from "@/types/study-studio-v6-5";
+import type {
+  CadenceBlock,
+  CriticalRiskItem,
+  CutoffTrajectorySummary,
+  DeadlineMode,
+  EffortBucket,
+  EffortToYieldReport,
+} from "@/types/study-studio-v6-6";
+import type {
+  AttemptConfidenceTier,
+  LeisureChallengeOffer,
+  PaperCraftTelemetry,
+  QuestionOriginBadge,
+} from "@/types/study-studio-v6-7";
 import {
   parseGateRules,
   type ErrorCauseTag,
@@ -60,6 +105,11 @@ export interface ExamDashboardViewProps {
 
 interface ParsedTrackConfig {
   includeCurrentAffairs?: boolean;
+  officialUrls?: string[];
+  catalogSlug?: string | null;
+  sourceSummary?: {
+    sourceUrl?: string | null;
+  } | null;
   targetScoresBySectionId?: Record<string, number>;
   currentAffairs?: {
     window_start?: string | null;
@@ -125,7 +175,53 @@ interface QuickMockQuestion {
   passageMarkdown?: string;
   audioTranscript?: string;
   citation?: string | null;
+  questionOrigin?: QuestionOriginBadge;
+  syllabusNodeId?: string | null;
 }
+
+const ORIGIN_BADGE_DISPLAY: Record<
+  QuestionOriginBadge,
+  { label: string; className: string }
+> = {
+  official_sample: {
+    label: "Official Sample",
+    className: "border-teal-200 bg-teal-50 text-[#0f766e]",
+  },
+  past_paper: {
+    label: "Past Paper",
+    className: "border-sky-200 bg-sky-50 text-sky-800",
+  },
+  third_party: {
+    label: "Third-Party",
+    className: "border-amber-200 bg-amber-50 text-amber-900",
+  },
+  ai_generated: {
+    label: "AI-Generated",
+    className: "border-violet-200 bg-violet-50 text-violet-800",
+  },
+};
+
+const CONFIDENCE_TIER_OPTIONS: Array<{
+  value: AttemptConfidenceTier;
+  label: string;
+  activeClass: string;
+}> = [
+  {
+    value: "sure_shot",
+    label: "Sure-Shot",
+    activeClass: "border-[#0f766e] bg-[#0f766e] text-white",
+  },
+  {
+    value: "fifty_fifty",
+    label: "50-50",
+    activeClass: "border-amber-600 bg-amber-600 text-white",
+  },
+  {
+    value: "wild_guess",
+    label: "Wild Guess",
+    activeClass: "border-stone-600 bg-stone-800 text-white",
+  },
+];
 
 const MODALITY_LABELS: Record<QuestionModality, string> = {
   mcq_single: "MCQ Single",
@@ -234,6 +330,43 @@ function formatDaysLeft(targetDate: string | null | undefined): string {
   return `${Math.abs(diff)} days past target`;
 }
 
+function formatDaysShort(targetDate: string | null | undefined): string {
+  const diff = computeCountdownDays(targetDate);
+  if (diff === null) return "Scheduled";
+  if (diff === 0) return "Today";
+  if (diff > 0) return `${diff}d left`;
+  return `${Math.abs(diff)}d past`;
+}
+
+function formatShortlistLabel(ratio: number): string {
+  if (!Number.isFinite(ratio) || ratio <= 0) return "Shortlist Filter";
+  if (ratio < 1) {
+    const pct = Math.round(ratio * 100);
+    const denom = Math.max(1, Math.round(1 / ratio));
+    return `Top ${pct}% (1:${denom} Shortlist)`;
+  }
+  return `Shortlist 1:${Math.round(ratio * 10) / 10}`;
+}
+
+function flattenSyllabusNodes(
+  nodes: SyllabusNodeWithRelations[]
+): SyllabusNodeWithRelations[] {
+  const out: SyllabusNodeWithRelations[] = [];
+  const walk = (items: SyllabusNodeWithRelations[]) => {
+    for (const item of items) {
+      out.push(item);
+      if (item.children && item.children.length > 0) {
+        walk(item.children);
+      }
+    }
+  };
+  walk(nodes);
+  return out;
+}
+
+type DashboardTabKey = "today" | "syllabus" | "practice" | "plan";
+type PracticeSubTabKey = "actions" | "autopsy" | "trends";
+
 export function ExamDashboardView({
   track: initialTrack,
   stages: initialStages,
@@ -245,6 +378,7 @@ export function ExamDashboardView({
   onTrackUpdated,
   onLaunchMock,
 }: ExamDashboardViewProps) {
+  const router = useRouter();
   const baseId = useId();
   const mounted = useSyncExternalStore(
     emptySubscribe,
@@ -261,6 +395,8 @@ export function ExamDashboardView({
     useState<TrackSubjectLink[]>(initialLinks);
   const [subjects, setSubjects] = useState<Subject[]>(initialSubjects);
   const [attempts, setAttempts] = useState<ExamMockAttempt[]>(initialAttempts);
+  const [phase66RefreshNonce, setPhase66RefreshNonce] = useState(0);
+  const [phase67RefreshNonce, setPhase67RefreshNonce] = useState(0);
 
   const [prevProps, setPrevProps] = useState({
     initialTrack,
@@ -281,6 +417,7 @@ export function ExamDashboardView({
     prevProps.initialSubjects !== initialSubjects ||
     prevProps.initialAttempts !== initialAttempts
   ) {
+    const attemptsChanged = prevProps.initialAttempts !== initialAttempts;
     setPrevProps({
       initialTrack,
       initialStages,
@@ -297,11 +434,26 @@ export function ExamDashboardView({
     setSubjectLinks(initialLinks);
     setSubjects(initialSubjects);
     setAttempts(initialAttempts);
+    if (attemptsChanged) {
+      setPhase66RefreshNonce((n) => n + 1);
+      setPhase67RefreshNonce((n) => n + 1);
+    }
   }
 
   const [selectedStageId, setSelectedStageId] = useState<string | null>(
     initialStages[0]?.id ?? null
   );
+  const [activeTab, setActiveTab] = useState<DashboardTabKey>("today");
+  const [practiceSubTab, setPracticeSubTab] =
+    useState<PracticeSubTabKey>("actions");
+  const [expandedSectionTopics, setExpandedSectionTopics] = useState<
+    Record<string, boolean>
+  >({});
+  const [syllabusSummary, setSyllabusSummary] =
+    useState<SyllabusReadinessSummary | null>(null);
+  const [syllabusTree, setSyllabusTree] = useState<
+    SyllabusNodeWithRelations[]
+  >([]);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerNotice, setBannerNotice] = useState<string | null>(null);
@@ -328,6 +480,20 @@ export function ExamDashboardView({
     Record<string, Record<string, string>>
   >({});
   const [fallbackStartedAt, setFallbackStartedAt] = useState<number>(0);
+  const [fallbackConfidenceMap, setFallbackConfidenceMap] = useState<
+    Record<string, AttemptConfidenceTier>
+  >({});
+  const [fallbackActivePass, setFallbackActivePass] = useState<1 | 2 | 3>(1);
+  const [fallbackPassSeconds, setFallbackPassSeconds] = useState<{
+    1: number;
+    2: number;
+    3: number;
+  }>({ 1: 0, 2: 0, 3: 0 });
+  const fallbackPassEnterAtRef = useRef<number | null>(null);
+  const [fallbackResultAttempt, setFallbackResultAttempt] =
+    useState<ExamMockAttempt | null>(null);
+  const [fallbackPaperCraftSession, setFallbackPaperCraftSession] =
+    useState<PaperCraftTelemetry | null>(null);
 
   const trackConfig = useMemo(
     () => parseConfig(track.config_json),
@@ -340,6 +506,525 @@ export function ExamDashboardView({
   const [errorCauseFilter, setErrorCauseFilter] = useState<
     ErrorCauseTag | "all"
   >("all");
+
+  // Phase 6.5: Official Notice Diffs, Source Conflicts, Syllabus Graph & Auto-Mapping
+  const [noticeDiffs, setNoticeDiffs] = useState<OfficialNoticeDiff[]>([]);
+  const [scoutingNotice, setScoutingNotice] = useState(false);
+  const [scoutPortalStatus, setScoutPortalStatus] = useState<
+    "ok" | "portal_unreachable" | "offline_brochure_only" | null
+  >(null);
+  const [scoutWarnings, setScoutWarnings] = useState<string[]>([]);
+  const [trackConflicts, setTrackConflicts] = useState<SourceConflictItem[]>([]);
+  const [mappingSources, setMappingSources] = useState(false);
+  const [syllabusRefreshNonce, setSyllabusRefreshNonce] = useState(0);
+  const [ingestTargetSubjectId, setIngestTargetSubjectId] = useState<string | null>(
+    null
+  );
+  const [ingestTargetNodeTitle, setIngestTargetNodeTitle] = useState<string | null>(
+    null
+  );
+  const [provenanceDrawer, setProvenanceDrawer] = useState<{
+    open: boolean;
+    title: string;
+    rawText: string;
+    cleanedText: string;
+    sourcePageRef: string | null;
+    provenanceLayer: ProvenanceLayer;
+    provenanceType: string;
+    isVerified: boolean;
+  }>({
+    open: false,
+    title: "",
+    rawText: "",
+    cleanedText: "",
+    sourcePageRef: null,
+    provenanceLayer: "ai_cleaned",
+    provenanceType: "verbatim",
+    isVerified: false,
+  });
+
+  // Phase 6.6 / 6.7: Accountability Objectives, Prep Phases, Cut-Off ROI, Risk Register, Red Sheet & Pivot
+  const [pivotModalOpen, setPivotModalOpen] = useState(false);
+  const [redSheetModalOpen, setRedSheetModalOpen] = useState(false);
+  const [phase67LeisureOffer, setPhase67LeisureOffer] =
+    useState<LeisureChallengeOffer | null>(null);
+  const [activeFocusNodeId, setActiveFocusNodeId] = useState<string | null>(null);
+  const [activeCadenceBlockId, setActiveCadenceBlockId] = useState<string | null>(
+    null
+  );
+  const [activeEffortBucket, setActiveEffortBucket] =
+    useState<EffortBucket>("acquire");
+  const [phase66PrepOverview, setPhase66PrepOverview] = useState<{
+    activePhaseTitle: string | null;
+    deadlineMode: DeadlineMode;
+    daysRemaining: number | null;
+  } | null>(null);
+  const [phase66RoiSummary, setPhase66RoiSummary] =
+    useState<CutoffTrajectorySummary | null>(null);
+  const [phase66Risks, setPhase66Risks] = useState<CriticalRiskItem[]>([]);
+  const [phase66DailyBlocks, setPhase66DailyBlocks] = useState<CadenceBlock[]>(
+    []
+  );
+  const [phase66EffortReport, setPhase66EffortReport] =
+    useState<EffortToYieldReport | null>(null);
+
+  const trackedActivity =
+    activeEffortBucket === "verify"
+      ? "test"
+      : activeEffortBucket === "consolidate"
+        ? "revise"
+        : activeEffortBucket === "sharpen"
+          ? "ai_assist"
+          : "read";
+
+  const activeTime = useActiveTimeTracker({
+    examProfileId: null,
+    trackId: track.id,
+    syllabusNodeId: activeFocusNodeId,
+    cadenceBlockId: activeCadenceBlockId,
+    effortBucket: activeEffortBucket,
+    nodeId: activeFocusNodeId,
+    activityType: trackedActivity,
+    enabled: true,
+  });
+
+  const handleInspectNodeProvenance = useCallback(
+    async (
+      node: SyllabusNodeWithRelations,
+      link?: SyllabusNodeWithRelations["links"][number]
+    ) => {
+      const targetLink =
+        link ??
+        node.links.find(
+          (l) => l.link_type === "chunk" || l.link_type === "video_segment"
+        ) ??
+        node.links[0];
+      if (!targetLink) return;
+
+      const drawerTitle = targetLink.target_title
+        ? `${node.title} — ${targetLink.target_title}`
+        : node.title;
+      const fallbackRaw = targetLink.raw_excerpt ?? "";
+      const fallbackCleaned = targetLink.cleaned_excerpt ?? fallbackRaw;
+
+      setProvenanceDrawer({
+        open: true,
+        title: drawerTitle,
+        rawText: fallbackRaw,
+        cleanedText: fallbackCleaned,
+        sourcePageRef: targetLink.source_page_ref ?? null,
+        provenanceLayer: targetLink.provenance_layer,
+        provenanceType: targetLink.link_type,
+        isVerified: false,
+      });
+
+      if (
+        targetLink.link_type === "chunk" ||
+        targetLink.link_type === "video_segment"
+      ) {
+        try {
+          const res = await fetch(
+            `/api/chunks/${encodeURIComponent(targetLink.target_id)}`,
+            { cache: "no-store" }
+          );
+          if (!res.ok) return;
+          const payload = (await res.json()) as {
+            chunk?: {
+              raw_text?: string | null;
+              cleaned_text?: string | null;
+              content_markdown?: string | null;
+              source_page_ref?: string | null;
+              provenance_type?: string | null;
+              is_verified?: number | boolean | null;
+            };
+          };
+          const chunk = payload.chunk;
+          if (!chunk) return;
+          const fullRaw = chunk.raw_text ?? chunk.content_markdown ?? fallbackRaw;
+          const fullCleaned = chunk.cleaned_text ?? fullRaw;
+          setProvenanceDrawer((prev) =>
+            prev.open && prev.title === drawerTitle
+              ? {
+                  ...prev,
+                  rawText: fullRaw,
+                  cleanedText: fullCleaned,
+                  sourcePageRef:
+                    chunk.source_page_ref ?? prev.sourcePageRef,
+                  provenanceType:
+                    chunk.provenance_type ?? prev.provenanceType,
+                  isVerified: Boolean(chunk.is_verified),
+                }
+              : prev
+          );
+        } catch {
+          // keep excerpt fallback
+        }
+      }
+    },
+    []
+  );
+
+  const handleSelectTab = useCallback((nextTab: DashboardTabKey) => {
+    setActiveTab(nextTab);
+    if (typeof window !== "undefined") {
+      try {
+        window.history.replaceState(null, "", `#${nextTab}`);
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncFromHash = () => {
+      const h = window.location.hash.replace(/^#/, "");
+      if (h === "today" || h === "syllabus" || h === "practice" || h === "plan") {
+        setActiveTab(h);
+      }
+    };
+    const timer = window.setTimeout(syncFromHash, 0);
+    window.addEventListener("hashchange", syncFromHash);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("hashchange", syncFromHash);
+    };
+  }, []);
+
+  const loadPhase65Feeds = useCallback(async () => {
+    try {
+      const [diffRes, confRes, sylRes] = await Promise.all([
+        fetch(`/api/tracks/${track.id}/scout-official?status=pending`, {
+          cache: "no-store",
+        }),
+        fetch(`/api/tracks/${track.id}/conflicts`, { cache: "no-store" }),
+        fetch(`/api/tracks/${track.id}/syllabus`, { cache: "no-store" }),
+      ]);
+      if (diffRes.ok) {
+        const dJson = (await diffRes.json()) as {
+          diffs?: OfficialNoticeDiff[];
+        };
+        if (Array.isArray(dJson.diffs)) {
+          setNoticeDiffs(dJson.diffs);
+        }
+      }
+      if (confRes.ok) {
+        const cJson = (await confRes.json()) as {
+          conflicts?: SourceConflictItem[];
+        };
+        if (Array.isArray(cJson.conflicts)) {
+          setTrackConflicts(cJson.conflicts);
+        }
+      }
+      if (sylRes.ok) {
+        const sJson = (await sylRes.json()) as {
+          tree?: SyllabusNodeWithRelations[];
+          summary?: SyllabusReadinessSummary;
+        };
+        if (Array.isArray(sJson.tree)) setSyllabusTree(sJson.tree);
+        if (sJson.summary) setSyllabusSummary(sJson.summary);
+      }
+    } catch {
+      // ignore non-fatal background feed errors
+    }
+  }, [track.id]);
+
+  useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
+    Promise.all([
+      fetch(`/api/tracks/${track.id}/scout-official?status=pending`, {
+        cache: "no-store",
+        signal: controller.signal,
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(`/api/tracks/${track.id}/conflicts`, {
+        cache: "no-store",
+        signal: controller.signal,
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(`/api/tracks/${track.id}/prep-phases`, {
+        cache: "no-store",
+        signal: controller.signal,
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(`/api/tracks/${track.id}/cutoff-roi`, {
+        cache: "no-store",
+        signal: controller.signal,
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(`/api/tracks/${track.id}/cadence?horizon=daily`, {
+        cache: "no-store",
+        signal: controller.signal,
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(`/api/tracks/${track.id}/effort-ledger`, {
+        cache: "no-store",
+        signal: controller.signal,
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(`/api/tracks/${track.id}/leisure-challenge`, {
+        cache: "no-store",
+        signal: controller.signal,
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(`/api/tracks/${track.id}/syllabus`, {
+        cache: "no-store",
+        signal: controller.signal,
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    ]).then(([dJson, cJson, prepJson, roiJson, cadJson, effJson, leisureJson, sylJson]) => {
+      if (!active) return;
+      if (Array.isArray((dJson as { diffs?: OfficialNoticeDiff[] } | null)?.diffs)) {
+        setNoticeDiffs((dJson as { diffs: OfficialNoticeDiff[] }).diffs);
+      }
+      if (Array.isArray((cJson as { conflicts?: SourceConflictItem[] } | null)?.conflicts)) {
+        setTrackConflicts((cJson as { conflicts: SourceConflictItem[] }).conflicts);
+      }
+      if (prepJson && typeof prepJson === "object") {
+        const p = prepJson as {
+          activePhase?: { title?: string } | null;
+          deadlineMode?: DeadlineMode;
+          daysRemaining?: number | null;
+        };
+        setPhase66PrepOverview({
+          activePhaseTitle: p.activePhase?.title ?? null,
+          deadlineMode: p.deadlineMode ?? "normal",
+          daysRemaining:
+            typeof p.daysRemaining === "number" ? p.daysRemaining : null,
+        });
+      }
+      if (roiJson && typeof roiJson === "object") {
+        const r = roiJson as {
+          summary?: CutoffTrajectorySummary;
+          criticalRisks?: CriticalRiskItem[];
+        };
+        if (r.summary) setPhase66RoiSummary(r.summary);
+        if (Array.isArray(r.criticalRisks)) setPhase66Risks(r.criticalRisks);
+      }
+      if (Array.isArray((cadJson as { blocks?: CadenceBlock[] } | null)?.blocks)) {
+        setPhase66DailyBlocks(
+          (cadJson as { blocks: CadenceBlock[] }).blocks
+        );
+      }
+      if (effJson && typeof effJson === "object") {
+        const e = effJson as { report?: EffortToYieldReport };
+        if (e.report) setPhase66EffortReport(e.report);
+      }
+      if (leisureJson && typeof leisureJson === "object") {
+        const lObj = leisureJson as { offer?: LeisureChallengeOffer } & LeisureChallengeOffer;
+        setPhase67LeisureOffer(lObj.offer ?? lObj);
+      }
+      if (sylJson && typeof sylJson === "object") {
+        const sObj = sylJson as {
+          tree?: SyllabusNodeWithRelations[];
+          summary?: SyllabusReadinessSummary;
+        };
+        if (Array.isArray(sObj.tree)) setSyllabusTree(sObj.tree);
+        if (sObj.summary) setSyllabusSummary(sObj.summary);
+      }
+    });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [track.id, phase66RefreshNonce, phase67RefreshNonce, syllabusRefreshNonce]);
+
+  const syllabusLeafNodesBySubjectId = useMemo(() => {
+    const all = flattenSyllabusNodes(syllabusTree);
+    const map = new Map<string, SyllabusNodeWithRelations[]>();
+    for (const node of all) {
+      const hasChildren = Boolean(node.children && node.children.length > 0);
+      if (hasChildren || !node.subject_id) continue;
+      const list = map.get(node.subject_id) ?? [];
+      list.push(node);
+      map.set(node.subject_id, list);
+    }
+    return map;
+  }, [syllabusTree]);
+
+  const phase66NextActionContext = useMemo<Phase66NextActionContext>(() => {
+    const severityRank: Record<string, number> = {
+      critical: 0,
+      high: 1,
+      medium: 2,
+    };
+    const openRisks = [...phase66Risks]
+      .filter((r) => r.status === "open")
+      .sort(
+        (a, b) =>
+          (severityRank[a.severity] ?? 3) - (severityRank[b.severity] ?? 3)
+      );
+    const highestRisk = openRisks[0] ?? null;
+
+    const pendingDaily =
+      phase66DailyBlocks.find(
+        (b) => b.status === "pending" || b.status === "in_progress"
+      ) ?? phase66DailyBlocks[0];
+    const topRoi = phase66RoiSummary?.topRoiNodes?.[0] ?? null;
+
+    const resolvedTopBlock = pendingDaily
+      ? {
+          blockId: pendingDaily.id,
+          title:
+            pendingDaily.node_titles?.[0] ||
+            topRoi?.title ||
+            pendingDaily.block_kind.replace(/_/g, " "),
+          effortBucket: pendingDaily.effort_bucket,
+          plannedMinutes: pendingDaily.planned_minutes,
+          nodeId:
+            pendingDaily.syllabus_node_ids?.[0] ?? topRoi?.nodeId ?? null,
+          expectedMarksGain: topRoi?.expectedMarksGain ?? null,
+          roiScore: topRoi?.roiScore ?? null,
+        }
+      : topRoi
+        ? {
+            title: topRoi.title,
+            effortBucket: "acquire" as EffortBucket,
+            plannedMinutes: 45,
+            nodeId: topRoi.nodeId,
+            expectedMarksGain: topRoi.expectedMarksGain,
+            roiScore: topRoi.roiScore,
+          }
+        : null;
+
+    return {
+      trackId: track.id,
+      activePhaseTitle: phase66PrepOverview?.activePhaseTitle ?? null,
+      deadlineMode: phase66PrepOverview?.deadlineMode ?? "normal",
+      daysRemaining: phase66PrepOverview?.daysRemaining ?? null,
+      dailyTargetMinutes: track.daily_minutes || 120,
+      todayActiveMinutes: Math.round(
+        (phase66EffortReport?.totalActiveSeconds ?? 0) / 60
+      ),
+      topRoiBlock: resolvedTopBlock,
+      highestRisk,
+      leisureOffer: phase67LeisureOffer,
+      onLaunchLeisureOffer: (offer) => {
+        if (offer.recommendedNodeId) {
+          setActiveFocusNodeId(offer.recommendedNodeId);
+        }
+        setActiveEffortBucket("sharpen");
+        setBannerNotice(
+          `Leisure Stretch unlocked (${offer.targetBloomLevel}): ${offer.title}`
+        );
+      },
+      onLaunchBlock: (blockId, nodeId, effortBucket) => {
+        setActiveCadenceBlockId(blockId ?? null);
+        setActiveFocusNodeId(nodeId ?? null);
+        setActiveEffortBucket(effortBucket);
+        setBannerNotice(
+          `Active timer locked on ${resolvedTopBlock?.title ?? "focus block"} (${effortBucket} bucket).`
+        );
+      },
+    };
+  }, [
+    track.id,
+    track.daily_minutes,
+    phase66PrepOverview,
+    phase66RoiSummary,
+    phase66Risks,
+    phase66DailyBlocks,
+    phase66EffortReport,
+    phase67LeisureOffer,
+  ]);
+
+  const officialUrls = useMemo(() => {
+    const urls = new Set<string>();
+    if (Array.isArray(trackConfig.officialUrls)) {
+      for (const u of trackConfig.officialUrls) {
+        if (typeof u === "string" && u.trim()) urls.add(u.trim());
+      }
+    }
+    if (trackConfig.sourceSummary?.sourceUrl?.trim()) {
+      urls.add(trackConfig.sourceSummary.sourceUrl.trim());
+    }
+    return Array.from(urls);
+  }, [trackConfig]);
+
+  const handleScoutNow = useCallback(async () => {
+    setScoutingNotice(true);
+    setBannerError(null);
+    try {
+      const res = await fetch(`/api/tracks/${track.id}/scout-official`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          officialUrls: officialUrls.length > 0 ? officialUrls : undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        portalStatus?: "ok" | "portal_unreachable" | "offline_brochure_only";
+        warnings?: string[];
+        pendingDiffs?: OfficialNoticeDiff[];
+        detectedDiffs?: OfficialNoticeDiff[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || "Official Exam Scout check failed.");
+      }
+      setScoutPortalStatus(data.portalStatus ?? null);
+      setScoutWarnings(data.warnings ?? []);
+      if (Array.isArray(data.pendingDiffs)) {
+        setNoticeDiffs(data.pendingDiffs);
+      }
+      setBannerNotice(
+        data.detectedDiffs && data.detectedDiffs.length > 0
+          ? `Official Scout detected ${data.detectedDiffs.length} candidate notice update(s) for confirmation.`
+          : data.portalStatus === "portal_unreachable"
+            ? "Official portal blocked bots or was unreachable — existing dates preserved."
+            : "Official portals checked — no new date/pattern changes detected."
+      );
+    } catch (err) {
+      setBannerError(
+        err instanceof Error ? err.message : "Failed to run Official Exam Scout."
+      );
+    } finally {
+      setScoutingNotice(false);
+    }
+  }, [officialUrls, track.id]);
+
+  const handleMapSourcesToSyllabus = useCallback(
+    async (subjectIdsOverride?: string[]) => {
+      setMappingSources(true);
+      try {
+        const res = await fetch(`/api/tracks/${track.id}/syllabus/map-sources`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            subjectIdsOverride && subjectIdsOverride.length > 0
+              ? { subjectIds: subjectIdsOverride }
+              : {}
+          ),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            mappedLinks?: number;
+            skippedDuplicates?: number;
+            flaggedConflicts?: number;
+          };
+          setBannerNotice(
+            `Syllabus Mapper synced: ${data.mappedLinks ?? 0} linked · ${data.skippedDuplicates ?? 0} duplicates skipped · ${data.flaggedConflicts ?? 0} conflict(s) flagged.`
+          );
+          setSyllabusRefreshNonce((n) => n + 1);
+          await loadPhase65Feeds();
+        }
+      } catch {
+        // non-blocking auto-map
+      } finally {
+        setMappingSources(false);
+      }
+    },
+    [loadPhase65Feeds, track.id]
+  );
 
   const resolvedTargetScores = useMemo(() => {
     const saved = trackConfig.targetScoresBySectionId || {};
@@ -837,6 +1522,12 @@ export function ExamDashboardView({
     setFallbackLoading(true);
     setFallbackQuestionsBySec({});
     setFallbackAnswers({});
+    setFallbackConfidenceMap({});
+    setFallbackActivePass(1);
+    setFallbackPassSeconds({ 1: 0, 2: 0, 3: 0 });
+    fallbackPassEnterAtRef.current = Date.now();
+    setFallbackResultAttempt(null);
+    setFallbackPaperCraftSession(null);
     setBannerError(null);
 
     try {
@@ -869,10 +1560,40 @@ export function ExamDashboardView({
     }
   }
 
+  const switchFallbackPass = useCallback(
+    (nextPass: 1 | 2 | 3) => {
+      const now = Date.now();
+      const delta =
+        fallbackPassEnterAtRef.current !== null
+          ? Math.max(0, Math.round((now - fallbackPassEnterAtRef.current) / 1000))
+          : 0;
+      const current = fallbackActivePass;
+      setFallbackPassSeconds((prev) => ({
+        ...prev,
+        [current]: prev[current] + delta,
+      }));
+      fallbackPassEnterAtRef.current = now;
+      setFallbackActivePass(nextPass);
+    },
+    [fallbackActivePass]
+  );
+
   async function handleSubmitFallbackMock() {
     setFallbackSubmitting(true);
     setBannerError(null);
     try {
+      const nowMs = Date.now();
+      const tailPassDelta =
+        fallbackPassEnterAtRef.current !== null
+          ? Math.max(0, Math.round((nowMs - fallbackPassEnterAtRef.current) / 1000))
+          : 0;
+      const finalPassSeconds = {
+        1: fallbackPassSeconds[1] + (fallbackActivePass === 1 ? tailPassDelta : 0),
+        2: fallbackPassSeconds[2] + (fallbackActivePass === 2 ? tailPassDelta : 0),
+        3: fallbackPassSeconds[3] + (fallbackActivePass === 3 ? tailPassDelta : 0),
+      };
+      setFallbackPassSeconds(finalPassSeconds);
+
       const responsesBySectionId: Record<
         string,
         Record<string, { questionId: string; answerText?: string; numericalValue?: number }>
@@ -919,13 +1640,143 @@ export function ExamDashboardView({
       });
       const data = (await res.json()) as {
         attempt?: ExamMockAttempt;
+        stageResult?: {
+          sectionResults?: Array<{
+            sectionId: string;
+            questionResults?: Array<{
+              questionId: string;
+              outcome: "correct" | "partial" | "wrong" | "blank";
+            }>;
+          }>;
+        };
         error?: string;
       };
       if (!res.ok || !data.attempt) {
         throw new Error(data.error || "Failed to score mock attempt.");
       }
       setAttempts((prev) => [data.attempt!, ...prev]);
-      setFallbackMockOpen(false);
+      setFallbackResultAttempt(data.attempt);
+
+      // Build Paper-Craft Telemetry & auto-open Corrective Actions for Dangerous Misconceptions / wrong clusters
+      const outcomeByQId = new Map<string, "correct" | "partial" | "wrong" | "blank">();
+      for (const sr of data.stageResult?.sectionResults ?? []) {
+        for (const qr of sr.questionResults ?? []) {
+          outcomeByQId.set(qr.questionId, qr.outcome);
+        }
+      }
+
+      const craftResponses: Array<{
+        isCorrect: boolean | null;
+        isBlank: boolean;
+        confidence: AttemptConfidenceTier;
+        elapsedSec: number;
+        questionOrigin: QuestionOriginBadge;
+        correctMarks: number;
+        wrongPenalty: number;
+        blankPenalty: number;
+        syllabusNodeId: string | null;
+      }> = [];
+      let dangerousCount = 0;
+      let blankTrapCount = 0;
+
+      const totalQs = Object.values(fallbackQuestionsBySec).reduce(
+        (sum, arr) => sum + arr.length,
+        0
+      );
+      const perQSec = totalQs > 0 ? Math.max(1, Math.round(durationUsedSec / totalQs)) : 30;
+      const defaultNodeId =
+        activeFocusNodeId ?? phase66RoiSummary?.topRoiNodes?.[0]?.nodeId ?? null;
+
+      for (const [secId, qs] of Object.entries(fallbackQuestionsBySec)) {
+        const sec = sections.find((s) => s.id === secId);
+        const rules = sec ? parseScoring(sec.scoring_rules_json) : null;
+        const cMarks = rules?.correct_marks ?? 1;
+        const wPen = Math.abs(rules?.wrong_penalty ?? 0);
+        const bPen = Math.abs(rules?.blank_penalty ?? 0);
+
+        for (const q of qs) {
+          const outcome = outcomeByQId.get(q.id);
+          const rawAns = fallbackAnswers[secId]?.[q.id] ?? "";
+          const isBlank =
+            outcome === "blank" || (!outcome && !rawAns.trim());
+          const isCorrect =
+            isBlank ? null : outcome === "correct" || outcome === "partial";
+          const conf = fallbackConfidenceMap[q.id] ?? "fifty_fifty";
+          const qOrigin: QuestionOriginBadge = q.questionOrigin ?? "ai_generated";
+
+          if (!isBlank && isCorrect === false && conf === "sure_shot") {
+            dangerousCount += 1;
+          }
+          if (isBlank && bPen > 0) {
+            blankTrapCount += 1;
+          }
+
+          craftResponses.push({
+            isCorrect,
+            isBlank,
+            confidence: conf,
+            elapsedSec: perQSec,
+            questionOrigin: qOrigin,
+            correctMarks: cMarks,
+            wrongPenalty: wPen,
+            blankPenalty: bPen,
+            syllabusNodeId: q.syllabusNodeId ?? defaultNodeId,
+          });
+        }
+      }
+
+      try {
+        const craftRes = await fetch(`/api/tracks/${track.id}/paper-craft`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            stageId: fallbackMockStageId,
+            mockAttemptId: data.attempt.id,
+            pass1Seconds: finalPassSeconds[1],
+            pass2Seconds: finalPassSeconds[2],
+            pass3Seconds: finalPassSeconds[3],
+            responses: craftResponses,
+          }),
+        });
+        if (craftRes.ok) {
+          const craftJson = (await craftRes.json()) as {
+            session?: PaperCraftTelemetry;
+          };
+          if (craftJson.session) {
+            setFallbackPaperCraftSession(craftJson.session);
+          }
+        }
+
+        if (dangerousCount > 0) {
+          await fetch(`/api/tracks/${track.id}/corrective-actions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              stageId: fallbackMockStageId,
+              syllabusNodeId: defaultNodeId,
+              sourceAttemptId: data.attempt.id,
+              errorBucket: "concept_decay",
+              rootCauseNote: `${dangerousCount} Sure-Shot + Incorrect Dangerous Misconception(s) flagged in ${fallbackMockMode.replace(/_/g, " ")} mock.`,
+            }),
+          });
+        } else if (blankTrapCount > 0) {
+          await fetch(`/api/tracks/${track.id}/corrective-actions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              stageId: fallbackMockStageId,
+              syllabusNodeId: defaultNodeId,
+              sourceAttemptId: data.attempt.id,
+              errorBucket: "strategy_time_trap",
+              rootCauseNote: `${blankTrapCount} blank penalty item(s) lost marks in ${fallbackMockMode.replace(/_/g, " ")} mock.`,
+            }),
+          });
+        }
+      } catch {
+        // non-blocking paper-craft / corrective hook
+      }
+
+      setPhase67RefreshNonce((n) => n + 1);
       setBannerNotice(
         `Mock attempt scored: ${data.attempt.raw_score ?? 0}${
           data.attempt.max_score ? ` / ${data.attempt.max_score}` : ""
@@ -946,130 +1797,203 @@ export function ExamDashboardView({
     (s) => s.stage_kind === "adaptive" || s.timer_mode === "per_module_adaptive"
   );
 
+  const completedMilestones = milestones.filter((m) => m.is_completed).length;
+  const openRisksAll = phase66Risks.filter((r) => r.status === "open");
+  const isSupplyGapRiskItem = (r: CriticalRiskItem): boolean =>
+    String(r.risk_kind || "").toLowerCase().includes("supply_gap") ||
+    String(r.risk_kind || "").toLowerCase() === "zero_source" ||
+    /0[- ]*sources?|supply\s*gap|need\s*study\s*material/i.test(
+      `${r.risk_kind ?? ""} ${r.title ?? ""}`
+    );
+  const openSupplyRiskCount = openRisksAll.filter(isSupplyGapRiskItem).length;
+  const effectiveSupplyGapCount =
+    syllabusSummary?.supplyGapCount ?? openSupplyRiskCount;
+  const openOtherRisks = openRisksAll.filter((r) => !isSupplyGapRiskItem(r));
+  const projectedMarks =
+    typeof phase66RoiSummary?.overallProjectedScore === "number"
+      ? Math.round(phase66RoiSummary.overallProjectedScore * 10) / 10
+      : 0;
+
   return (
-    <div className="space-y-6">
-      {/* Command Center Header */}
-      <section className="rounded-2xl border border-[#e5dfd5] bg-white p-5 sm:p-6">
-        <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-start">
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="rounded-full border border-amber-200 bg-[#fff7ed] px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-[#9a3412]">
-                Exam Command Center
+    <div className="space-y-4">
+      {/* Compact Command Header (Always Visible) */}
+      <section className="rounded-2xl border border-[#e5dfd5] bg-white px-4 py-3.5 sm:px-5">
+        <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-center">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="rounded-full border border-amber-200 bg-[#fff7ed] px-2 py-0.5 font-semibold uppercase tracking-wider text-[#9a3412]">
+                Exam Track
               </span>
-              <span className="rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-2.5 py-0.5 text-[11px] font-medium text-[#57534e]">
-                {mounted ? formatDaysLeft(track.target_date) : track.target_date || "Exam Scheduled"}
+              <span
+                title={mounted ? formatDaysLeft(track.target_date) : track.target_date || "Exam Scheduled"}
+                className="rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-2 py-0.5 font-semibold text-[#1c1917]"
+              >
+                {mounted
+                  ? formatDaysShort(track.target_date)
+                  : track.target_date || "Scheduled"}
               </span>
-              <span className="inline-flex items-center gap-1 rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-2.5 py-0.5 text-[11px] font-medium text-[#57534e]">
+              <span className="inline-flex items-center gap-1 rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-2 py-0.5 font-medium text-[#57534e]">
                 <Clock className="h-3 w-3 text-[#9a3412]" aria-hidden="true" />
-                {track.daily_minutes} min/day
+                {track.daily_minutes}m/day
+              </span>
+              <span className="rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 font-mono font-semibold text-[#0f766e]">
+                Projected {projectedMarks} / Target {targetSplitSummary.sumTarget}
               </span>
             </div>
 
-            <h1 className="font-serif text-2xl font-medium tracking-tight text-[#1c1917] sm:text-3xl">
-              {track.title}
-            </h1>
-            {track.objective_statement && (
-              <p className="max-w-3xl text-sm text-[#57534e]">
-                {track.objective_statement}
-              </p>
-            )}
-            <p className="text-xs font-medium text-[#9a3412]">
-              Stage Focus: {commandFocusCue.phaseLabel}
-              {commandFocusCue.weakSectionTitle && (
-                <span className="text-[#57534e]">
-                  {" "}
-                  · Priority Boost:{" "}
-                  <strong className="text-[#1c1917]">
-                    {commandFocusCue.weakSectionTitle}
-                    {commandFocusCue.weakSectionPct !== null
-                      ? ` (${commandFocusCue.weakSectionPct}%)`
-                      : ""}
-                  </strong>
-                </span>
-              )}
-            </p>
+            <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+              <h1 className="font-serif text-xl font-medium tracking-tight text-[#1c1917] sm:text-2xl">
+                {track.title}
+              </h1>
+              <span className="text-xs text-[#57534e]">
+                {commandFocusCue.phaseLabel}
+                {commandFocusCue.weakSectionTitle && (
+                  <>
+                    {" · "}Focus:{" "}
+                    <strong className="text-[#9a3412]">
+                      {commandFocusCue.weakSectionTitle}
+                      {commandFocusCue.weakSectionPct !== null
+                        ? ` (${commandFocusCue.weakSectionPct}%)`
+                        : ""}
+                    </strong>
+                  </>
+                )}
+              </span>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => triggerMock(activeStage?.id ?? null, "full_stage")}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#9a3412] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#7c2d12]"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#9a3412] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#7c2d12]"
             >
               <Play className="h-3.5 w-3.5" />
               Launch Stage Mock
             </button>
             <button
               type="button"
-              onClick={() => triggerMock(activeStage?.id ?? null, "sectional")}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#d6cbbd] bg-white px-3 py-2 text-xs font-semibold text-[#1c1917] hover:bg-[#faf8f5]"
+              onClick={() => setRedSheetModalOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-teal-300 bg-teal-50 px-2.5 py-1.5 text-xs font-semibold text-[#0f766e] hover:bg-teal-100"
             >
-              <Layers className="h-3.5 w-3.5 text-[#9a3412]" />
-              Sectional Drill
+              <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
+              Red Sheet &amp; Audio
             </button>
-            {hasAdaptiveStage && (
-              <button
-                type="button"
-                onClick={() =>
-                  triggerMock(activeStage?.id ?? null, "adaptive_sim")
-                }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-[#9a3412] hover:bg-amber-100"
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                Adaptive Sim
-              </button>
-            )}
-            {caSubjects.length > 0 && (
-              <button
-                type="button"
-                onClick={() =>
-                  triggerMock(activeStage?.id ?? null, "ca_date_range")
-                }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-xs font-semibold text-[#0f766e] hover:bg-teal-100"
-              >
-                <Calendar className="h-3.5 w-3.5" />
-                CA Date-Range Mock
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setPivotModalOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-[#fff7ed] px-2.5 py-1.5 text-xs font-semibold text-[#9a3412] hover:bg-amber-100"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+              Calibrate / Pivot
+            </button>
+            <button
+              type="button"
+              disabled={scoutingNotice}
+              onClick={() => void handleScoutNow()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#1c1917] hover:bg-[#faf8f5] disabled:opacity-50"
+            >
+              {scoutingNotice && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              Scout Dates
+            </button>
           </div>
         </div>
 
-        {/* Summary KPI Strip */}
-        <div className="mt-5 grid grid-cols-2 gap-3 border-t border-[#f3efe9] pt-4 sm:grid-cols-4">
-          <div className="rounded-xl border border-[#e5dfd5] bg-[#faf8f5] px-3.5 py-2.5">
-            <div className="text-[11px] font-medium text-[#78716c]">
-              Avg Study Coverage
-            </div>
-            <div className="mt-0.5 text-lg font-bold text-[#9a3412]">
+        {/* Compact 4-Tile KPI Strip */}
+        <div className="mt-3 grid grid-cols-2 gap-2 border-t border-[#f3efe9] pt-2.5 sm:grid-cols-4">
+          <div className="flex items-center justify-between rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-3 py-1.5">
+            <span className="text-[11px] font-medium text-[#78716c]">
+              Study Coverage
+            </span>
+            <span className="font-mono text-sm font-bold text-[#9a3412]">
               {readinessStats.avgStudy}%
-            </div>
+            </span>
           </div>
-          <div className="rounded-xl border border-[#e5dfd5] bg-[#faf8f5] px-3.5 py-2.5">
-            <div className="text-[11px] font-medium text-[#78716c]">
+          <div className="flex items-center justify-between rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-3 py-1.5">
+            <span className="text-[11px] font-medium text-[#78716c]">
               Verified Mastery
-            </div>
-            <div className="mt-0.5 text-lg font-bold text-[#0f766e]">
+            </span>
+            <span className="font-mono text-sm font-bold text-[#0f766e]">
               {readinessStats.avgVerified}%
-            </div>
+            </span>
           </div>
-          <div className="rounded-xl border border-[#e5dfd5] bg-[#faf8f5] px-3.5 py-2.5">
-            <div className="text-[11px] font-medium text-[#78716c]">
-              Mock Attempts
-            </div>
-            <div className="mt-0.5 text-lg font-bold text-[#1c1917]">
-              {attempts.length}
-            </div>
+          <div className="flex items-center justify-between rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-3 py-1.5">
+            <span className="text-[11px] font-medium text-[#78716c]">
+              Supply Coverage
+            </span>
+            <span className="font-mono text-sm font-bold text-[#1c1917]">
+              {syllabusSummary
+                ? `${syllabusSummary.suppliedNodes}/${syllabusSummary.leafNodes}`
+                : "--"}
+            </span>
           </div>
-          <div className="rounded-xl border border-[#e5dfd5] bg-[#faf8f5] px-3.5 py-2.5">
-            <div className="text-[11px] font-medium text-[#78716c]">
-              Milestones Done
-            </div>
-            <div className="mt-0.5 text-lg font-bold text-[#1c1917]">
-              {milestones.filter((m) => m.is_completed).length} /{" "}
-              {milestones.length}
-            </div>
+          <div className="flex items-center justify-between rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-3 py-1.5">
+            <span className="text-[11px] font-medium text-[#78716c]">
+              Mocks / Milestones
+            </span>
+            <span className="font-mono text-sm font-bold text-[#1c1917]">
+              {attempts.length} / {completedMilestones}/{milestones.length}
+            </span>
           </div>
         </div>
+
+        {/* 4-Tab Navigation Strip */}
+        <nav
+          role="tablist"
+          aria-label="Exam Command Center views"
+          className="mt-3 flex flex-wrap gap-1.5 border-t border-[#f3efe9] pt-2.5"
+        >
+          {(
+            [
+              { key: "today", label: "Today" },
+              {
+                key: "syllabus",
+                label: "Syllabus & Materials",
+                badge:
+                  effectiveSupplyGapCount > 0
+                    ? `${effectiveSupplyGapCount} gaps`
+                    : undefined,
+              },
+              {
+                key: "practice",
+                label: "Practice & Mocks",
+                badge: attempts.length > 0 ? `${attempts.length}` : undefined,
+              },
+              { key: "plan", label: "Plan & Settings" },
+            ] as Array<{ key: DashboardTabKey; label: string; badge?: string }>
+          ).map((tab) => {
+            const active = activeTab === tab.key;
+            return (
+              <button
+                key={tab.key}
+                id={`tab-${tab.key}`}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                aria-controls={`panel-${tab.key}`}
+                onClick={() => handleSelectTab(tab.key)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  active
+                    ? "border-[#9a3412] bg-[#9a3412] text-white"
+                    : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:border-[#d6cbbd] hover:bg-white hover:text-[#1c1917]"
+                }`}
+              >
+                <span>{tab.label}</span>
+                {tab.badge && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none ${
+                      active
+                        ? "bg-white/20 text-white"
+                        : "border border-[#e5dfd5] bg-white text-[#9a3412]"
+                    }`}
+                  >
+                    {tab.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
       </section>
 
       {bannerError && (
@@ -1089,935 +2013,1311 @@ export function ExamDashboardView({
         </div>
       )}
 
-      {/* Stage Timeline Strip */}
-      <ExamTimelineStrip
-        stages={stages}
-        milestones={milestones}
-        targetDate={track.target_date}
-        selectedStageId={activeStage?.id ?? null}
-        onSelectStage={(sid) => setSelectedStageId(sid)}
+      {/* Official Exam Scout Diff Confirmation Banner (auto-hidden when empty) */}
+      <OfficialNoticeDiffBanner
+        trackId={track.id}
+        diffs={noticeDiffs}
+        scouting={scoutingNotice}
+        portalStatus={scoutPortalStatus}
+        warnings={scoutWarnings}
+        onScoutNow={handleScoutNow}
+        onResolved={async () => {
+          await loadPhase65Feeds();
+          await onTrackUpdated?.();
+        }}
+        onTrackUpdated={onTrackUpdated}
       />
 
-      {/* Current Affairs Calendar Stream Card */}
-      {(caSubjects.length > 0 || trackConfig.includeCurrentAffairs) && (
-        <section className="rounded-2xl border border-teal-200 bg-teal-50/40 p-4 sm:p-5">
-          <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-xs font-semibold text-[#0f766e]">
-                <Calendar className="h-4 w-4" aria-hidden="true" />
-                Temporal Current Affairs Stream
+      {/* Source Conflict Resolution Banner (auto-hidden when empty) */}
+      {trackConflicts.length > 0 && (
+        <SourceConflictBanner
+          trackId={track.id}
+          conflicts={trackConflicts}
+          onResolved={() => {
+            setSyllabusRefreshNonce((n) => n + 1);
+            void loadPhase65Feeds();
+          }}
+        />
+      )}
+
+      {/* TAB 1: TODAY */}
+      {activeTab === "today" && (
+        <div
+          id="panel-today"
+          role="tabpanel"
+          aria-labelledby="tab-today"
+          className="space-y-4"
+        >
+          <div className="overflow-hidden rounded-2xl border border-[#e5dfd5] bg-[#faf8f5]">
+            <NextBestActionBar
+              plan={null}
+              phase66Context={phase66NextActionContext}
+              activeSessionSeconds={activeTime.activeSeconds}
+              isPaused={activeTime.isPaused}
+              pauseReason={activeTime.pauseReason}
+              onRefresh={() => {
+                setPhase66RefreshNonce((n) => n + 1);
+                setPhase67RefreshNonce((n) => n + 1);
+              }}
+            />
+          </div>
+
+          {/* Compact Risk & Supply Alert Bar */}
+          {(effectiveSupplyGapCount > 0 ||
+            openOtherRisks.length > 0 ||
+            caSubjects.length > 0) && (
+            <section
+              aria-label="Supply and cadence alert summary"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200/90 bg-[#fffaf3] px-3.5 py-2.5 text-xs"
+            >
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                <AlertTriangle
+                  className="h-3.5 w-3.5 shrink-0 text-[#9a3412]"
+                  aria-hidden="true"
+                />
+                {effectiveSupplyGapCount > 0 && (
+                  <span className="font-medium text-[#1c1917]">
+                    {effectiveSupplyGapCount} high-weight syllabus{" "}
+                    {effectiveSupplyGapCount === 1
+                      ? "topic needs"
+                      : "topics need"}{" "}
+                    study material (0 sources)
+                  </span>
+                )}
+                {openOtherRisks.map((risk) => (
+                  <span
+                    key={risk.id}
+                    className="rounded-full border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-medium text-[#9a3412]"
+                  >
+                    {risk.title}
+                  </span>
+                ))}
+                {caSubjects.length > 0 && (
+                  <span className="rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[11px] font-medium text-[#0f766e]">
+                    Current Affairs active
+                  </span>
+                )}
               </div>
-              <p className="text-xs text-[#57534e]">
-                {trackConfig.currentAffairs?.window_start ||
-                trackConfig.currentAffairs?.window_end
-                  ? `Coverage window: ${trackConfig.currentAffairs.window_start || "Start"} → ${trackConfig.currentAffairs.window_end || "Exam Date"}`
-                  : "Calendar-driven daily newspaper & editorial issue tracking."}
-              </p>
-              {Array.isArray(trackConfig.currentAffairs?.themes) &&
-                trackConfig.currentAffairs.themes.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {trackConfig.currentAffairs.themes.map((theme) => (
+
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                {effectiveSupplyGapCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab("syllabus")}
+                    className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#9a3412] hover:bg-[#fff7ed]"
+                  >
+                    Syllabus &amp; Materials
+                    <ArrowRight className="h-3 w-3" />
+                  </button>
+                )}
+                {caSubjects.map((caSubj) => (
+                  <Link
+                    key={caSubj.id}
+                    href={`/subjects/${caSubj.id}`}
+                    className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#0f766e] hover:bg-teal-50"
+                  >
+                    <Calendar className="h-3 w-3" />
+                    CA Calendar
+                  </Link>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Focused Daily Execution Cadence & Effort Strip */}
+          <CadenceWorkbench
+            trackId={track.id}
+            refreshNonce={phase66RefreshNonce}
+            onLaunchNode={(nodeId, effortBucket, blockId) => {
+              setActiveFocusNodeId(nodeId || null);
+              setActiveCadenceBlockId(blockId ?? null);
+              setActiveEffortBucket(effortBucket);
+              setBannerNotice(
+                `Timer & 4-bucket effort ledger synced (${effortBucket} mode).`
+              );
+            }}
+            onOpenPivot={() => setPivotModalOpen(true)}
+            onJumpToSyllabus={() => handleSelectTab("syllabus")}
+          />
+        </div>
+      )}
+
+      {/* TAB 2: SYLLABUS & MATERIALS */}
+      {activeTab === "syllabus" && (
+        <div
+          id="panel-syllabus"
+          role="tabpanel"
+          aria-labelledby="tab-syllabus"
+          className="space-y-4"
+        >
+          {/* Top Action Row & Optional Current Affairs Controls */}
+          <section className="flex flex-col justify-between gap-3 rounded-2xl border border-[#e5dfd5] bg-white p-4 sm:flex-row sm:items-center">
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-serif text-lg font-medium text-[#1c1917]">
+                  Syllabus &amp; Study Workspaces
+                </h2>
+                <span className="rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-2 py-0.5 text-[11px] font-medium text-[#57534e]">
+                  {visibleSections.length} sections · {subjectLinks.length} linked
+                </span>
+              </div>
+              {(caSubjects.length > 0 || trackConfig.includeCurrentAffairs) && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#57534e]">
+                  <span className="font-medium text-[#0f766e]">
+                    {trackConfig.currentAffairs?.window_start ||
+                    trackConfig.currentAffairs?.window_end
+                      ? `CA Window: ${trackConfig.currentAffairs.window_start || "Start"} → ${trackConfig.currentAffairs.window_end || "Exam"}`
+                      : "Daily Current Affairs tracking enabled"}
+                  </span>
+                  {Array.isArray(trackConfig.currentAffairs?.themes) &&
+                    trackConfig.currentAffairs.themes.slice(0, 6).map((theme) => (
                       <span
                         key={theme}
-                        className="rounded-full border border-teal-200 bg-white px-2 py-0.5 text-[10px] font-medium text-[#0f766e]"
+                        className="rounded-full border border-teal-200 bg-teal-50/70 px-2 py-0.5 text-[10px] font-medium text-[#0f766e]"
                       >
                         {theme}
                       </span>
                     ))}
-                  </div>
-                )}
+                </div>
+              )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {subjects.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIngestTargetSubjectId(subjects[0].id);
+                    setIngestTargetNodeTitle(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#d6cbbd] bg-[#faf8f5] px-3 py-1.5 text-xs font-medium text-[#1c1917] hover:bg-[#f3efe9]"
+                >
+                  <Plus className="h-3.5 w-3.5 text-[#9a3412]" />
+                  Add Material to Track
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={mappingSources}
+                onClick={() => void handleMapSourcesToSyllabus()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1c1917] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#292524] disabled:opacity-50"
+              >
+                {mappingSources ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+                )}
+                Sync Sources to Syllabus
+              </button>
               {caSubjects.map((caSubj) => (
                 <Link
                   key={caSubj.id}
                   href={`/subjects/${caSubj.id}`}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0f766e] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#115e59]"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0f766e] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#115e59]"
                 >
                   <Calendar className="h-3.5 w-3.5" />
                   Open {caSubj.title} Calendar
-                  <ArrowRight className="h-3.5 w-3.5" />
                 </Link>
               ))}
             </div>
-          </div>
-        </section>
-      )}
+          </section>
 
-      {/* Per-Stage Sections: Study Progress, Scoring & Exemptions */}
-      <section className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="font-serif text-xl font-medium text-[#1c1917]">
-              {activeStage ? `${activeStage.title} — Sections & Mastery` : "Sections & Mastery"}
-            </h2>
-            <p className="text-xs text-[#57534e]">
-              Inspect algebraic scoring rules, toggle carry-forward exemptions, or jump directly into each linked Study Workspace.
-            </p>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          {visibleSections.map((sec) => {
-            const sr = parseScoring(sec.scoring_rules_json);
-            const mods = parseModalities(sec.modalities_json);
-            const subj = sec.subject_id ? subjectById.get(sec.subject_id) : undefined;
-            const studyPct = subj?.study_percent ?? 0;
-            const verifiedPct = subj?.verified_percent ?? 0;
-            const extraStudyPct = Math.max(0, studyPct - verifiedPct);
-            const domain = subj
-              ? DOMAIN_MAP[subj.domain_category] || DOMAIN_MAP.other
-              : null;
-            const exemptCheckId = `${baseId}-exempt-${sec.id}`;
-
-            return (
-              <article
-                key={sec.id}
-                className={`flex flex-col justify-between rounded-2xl border p-4 transition-colors ${
-                  sec.is_exempt
-                    ? "border-teal-200 bg-teal-50/30"
-                    : "border-[#e5dfd5] bg-white"
-                }`}
-              >
-                <div className="space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <h3 className="text-base font-semibold text-[#1c1917]">
-                          {sec.title}
-                        </h3>
-                        {sec.is_exempt && (
-                          <span className="rounded-full border border-teal-300 bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-[#0f766e]">
-                            Exempted (Carried Forward)
-                          </span>
-                        )}
-                        {sr.is_qualifying_only && (
-                          <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-[#9a3412]">
-                            Qualifying Only
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-1 flex flex-wrap gap-1.5 text-[11px] text-[#57534e]">
-                        {sec.question_count && (
-                          <span>{sec.question_count} Qs</span>
-                        )}
-                        {sec.marks_weight && (
-                          <span>· {sec.marks_weight} Marks</span>
-                        )}
-                        {sec.section_duration_minutes && (
-                          <span>· {sec.section_duration_minutes}m lock</span>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Inline Exemption Toggle */}
-                    <div className="flex items-center gap-1.5 rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-2.5 py-1">
-                      <input
-                        id={exemptCheckId}
-                        type="checkbox"
-                        checked={sec.is_exempt}
-                        disabled={busyId === `exempt-${sec.id}`}
-                        onChange={() => handleToggleExemption(sec)}
-                        className="h-3.5 w-3.5 accent-[#0f766e]"
-                      />
-                      <label
-                        htmlFor={exemptCheckId}
-                        className="cursor-pointer text-[11px] font-medium text-[#1c1917]"
-                      >
-                        Exempt
-                      </label>
-                    </div>
-                  </div>
-
-                  {/* Modalities & Scoring Formula */}
-                  <div className="flex flex-wrap gap-1.5 text-[10px]">
-                    {mods.map((m) => (
-                      <span
-                        key={m}
-                        className="rounded border border-[#e5dfd5] bg-[#faf8f5] px-1.5 py-0.5 font-medium text-[#1c1917]"
-                      >
-                        {MODALITY_LABELS[m] || m}
-                      </span>
-                    ))}
-                    <span className="rounded border border-amber-200 bg-[#fff7ed] px-1.5 py-0.5 font-semibold text-[#9a3412]">
-                      +{sr.correct_marks} / -{sr.wrong_penalty}
-                      {sr.blank_penalty > 0 ? ` / -${sr.blank_penalty} blank` : ""}
-                    </span>
-                    <span className="rounded border border-[#e5dfd5] bg-white px-1.5 py-0.5 text-[#57534e]">
-                      {SCALE_LABELS[sr.scale_transform || "raw"]}
-                    </span>
-                    {typeof sr.sectional_cutoff === "number" && (
-                      <span className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-sky-800">
-                        Cutoff {sr.sectional_cutoff}
-                      </span>
-                    )}
-                    {typeof sr.exemption_threshold === "number" && (
-                      <span className="rounded border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[#0f766e]">
-                        Exempt ≥{sr.exemption_threshold}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Linked Subject Progress */}
-                  {subj ? (
-                    <div className="space-y-2 rounded-xl border border-[#f3efe9] bg-[#faf8f5] p-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5">
-                          <BookOpen
-                            className="h-3.5 w-3.5 text-[#9a3412]"
-                            aria-hidden="true"
-                          />
-                          <span className="text-xs font-semibold text-[#1c1917]">
-                            {subj.title}
-                          </span>
-                          {domain && (
-                            <span
-                              className={`rounded-full border px-1.5 py-0.5 text-[10px] ${domain.badgeClass}`}
-                            >
-                              {domain.label}
-                            </span>
-                          )}
-                        </div>
-                        <span className="text-[11px] font-medium text-[#57534e]">
-                          {studyPct}% studied ·{" "}
-                          <strong className="text-[#0f766e]">
-                            {verifiedPct}% verified
-                          </strong>
-                        </span>
-                      </div>
-
-                      <div className="flex h-2 w-full overflow-hidden rounded-full bg-[#e5dfd5]">
-                        {verifiedPct > 0 && (
-                          <div
-                            className="h-full bg-[#0f766e]"
-                            style={{ width: `${verifiedPct}%` }}
-                          />
-                        )}
-                        {extraStudyPct > 0 && (
-                          <div
-                            className="h-full bg-amber-500"
-                            style={{ width: `${extraStudyPct}%` }}
-                          />
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                        <span className="text-[11px] text-[#57534e]">
-                          {subj.total_chunks ?? 0} chunks ·{" "}
-                          {subj.needs_review_chunks ?? 0} needs review ·{" "}
-                          {subj.open_anomalies ?? 0} open flags
-                        </span>
-                        <div className="flex items-center gap-2">
-                          {subj.subject_mode === "current_affairs" && (
-                            <Link
-                              href={`/subjects/${subj.id}`}
-                              className="inline-flex items-center gap-1 rounded-md border border-teal-200 bg-teal-50 px-2 py-1 text-[11px] font-semibold text-[#0f766e] hover:bg-teal-100"
-                            >
-                              <Calendar className="h-3 w-3" />
-                              CA Calendar
-                            </Link>
-                          )}
-                          <Link
-                            href={`/subjects/${subj.id}`}
-                            className="inline-flex items-center gap-1 rounded-md bg-[#1c1917] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#292524]"
-                          >
-                            Open Subject
-                            <ArrowRight className="h-3 w-3" />
-                          </Link>
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="rounded-xl border border-dashed border-[#d6cbbd] bg-[#faf8f5]/60 px-3 py-2 text-xs text-[#57534e]">
-                      No subject workspace linked to this section yet.
-                    </div>
-                  )}
-                </div>
-              </article>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* Target Score Split & Gatekeeper Strategy Simulator */}
-      {visibleSections.some((s) => !s.is_exempt) && (
-        <section className="rounded-2xl border border-[#e5dfd5] bg-white p-5">
-          <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
-            <div className="space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <Target className="h-4 w-4 text-[#9a3412]" aria-hidden="true" />
-                <h2 className="font-serif text-lg font-medium text-[#1c1917]">
-                  Target Score Split &amp; Selection Gatekeeper
-                </h2>
-                {activeGateRules?.shortlist_ratio && (
-                  <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-[#9a3412]">
-                    Shortlist Filter 1:{activeGateRules.shortlist_ratio}
-                  </span>
-                )}
-                {activeGateRules?.qualifying_min_percent !== null &&
-                  activeGateRules?.qualifying_min_percent !== undefined && (
-                    <span className="rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-[#0f766e]">
-                      Min Qualifying: {activeGateRules.qualifying_min_percent}%
-                    </span>
-                  )}
-                {activeGateRules && (
-                  <span className="rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-2 py-0.5 text-[10px] font-medium text-[#57534e]">
-                    {activeGateRules.counts_toward_merit
-                      ? "Counts Toward Final Merit"
-                      : "Qualifying Filter Only"}
-                  </span>
-                )}
-                <span className="rounded-full border border-[#d6cbbd] bg-[#faf8f5] px-2 py-0.5 text-[10px] font-semibold text-[#1c1917]">
-                  Target Total: {targetSplitSummary.sumTarget} /{" "}
-                  {targetSplitSummary.sumMax}
-                </span>
-                <span className="rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-[#0f766e]">
-                  Recent-5 Avg Total:{" "}
-                  {targetSplitSummary.recent5AvgTotal !== null
-                    ? `${targetSplitSummary.recent5AvgTotal} / ${targetSplitSummary.sumMax}`
-                    : "--"}
-                </span>
+          {/* Unified Section & Mastery Cards (merged from Linked Workspaces + Sections) */}
+          <section className="space-y-3">
+            {stages.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {stages.map((st, idx) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => setSelectedStageId(st.id)}
+                    className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                      activeStage?.id === st.id
+                        ? "border-[#9a3412] bg-[#fff7ed] text-[#9a3412]"
+                        : "border-[#e5dfd5] bg-white text-[#57534e] hover:bg-[#faf8f5]"
+                    }`}
+                  >
+                    {idx + 1}. {st.title}
+                  </button>
+                ))}
               </div>
-              <p className="text-xs text-[#57534e]">
-                Convert abstract rank targets into concrete per-section mark goals and track where your latest mock stands against each benchmark.
-                {(activeGateRules?.shortlist_ratio ||
-                  (activeGateRules?.qualifying_min_percent !== null &&
-                    activeGateRules?.qualifying_min_percent !== undefined)) && (
-                  <span className="ml-1 font-medium text-[#9a3412]">
-                    Percentile/qualifying rules act as eligibility floors while seat limits set the true competition target.
-                  </span>
-                )}
-              </p>
-            </div>
+            )}
 
-            <button
-              type="button"
-              disabled={busyId === "save-targets"}
-              onClick={() => void handleSaveTargetScores()}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#1c1917] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#292524] disabled:opacity-50"
-            >
-              {busyId === "save-targets" ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Save className="h-3.5 w-3.5" />
-              )}
-              Save Target Benchmarks
-            </button>
-          </div>
-
-          <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
-            {visibleSections
-              .filter((s) => !s.is_exempt)
-              .map((sec) => {
+            <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+              {visibleSections.map((sec) => {
                 const sr = parseScoring(sec.scoring_rules_json);
-                const maxMarks =
-                  sec.marks_weight && sec.marks_weight > 0
-                    ? sec.marks_weight
-                    : (sec.question_count || 10) * (sr.correct_marks || 1);
-                const targetVal = resolvedTargetScores[sec.id] ?? 0;
-                const latest = latestSectionScores.get(sec.id);
-                const latestScaled =
-                  latest && latest.maxScore > 0
-                    ? Math.round((latest.rawScore / latest.maxScore) * maxMarks * 10) /
-                      10
-                    : null;
-                const delta =
-                  latestScaled !== null
-                    ? Math.round((latestScaled - targetVal) * 10) / 10
-                    : null;
-                const inputId = `${baseId}-target-${sec.id}`;
+                const mods = parseModalities(sec.modalities_json);
+                const subj = sec.subject_id
+                  ? subjectById.get(sec.subject_id)
+                  : undefined;
+                const studyPct = subj?.study_percent ?? 0;
+                const verifiedPct = subj?.verified_percent ?? 0;
+                const extraStudyPct = Math.max(0, studyPct - verifiedPct);
+                const domain = subj
+                  ? DOMAIN_MAP[subj.domain_category] || DOMAIN_MAP.other
+                  : null;
+                const exemptCheckId = `${baseId}-exempt-${sec.id}`;
+                const sectionNodes = sec.subject_id
+                  ? syllabusLeafNodesBySubjectId.get(sec.subject_id) ?? []
+                  : [];
+                const topicsExpanded = Boolean(expandedSectionTopics[sec.id]);
+                const avgMaturityNum =
+                  sectionNodes.length > 0
+                    ? Math.round(
+                        (sectionNodes.reduce(
+                          (sum, n) => sum + (n.maturity_level ?? 0),
+                          0
+                        ) /
+                          sectionNodes.length) *
+                          10
+                      ) / 10
+                    : 0;
 
                 return (
-                  <div
+                  <article
                     key={sec.id}
-                    className="rounded-xl border border-[#e5dfd5] bg-[#faf8f5]/70 p-3.5 text-xs"
+                    className={`flex flex-col justify-between rounded-2xl border p-4 transition-colors ${
+                      sec.is_exempt
+                        ? "border-teal-200 bg-teal-50/30"
+                        : "border-[#e5dfd5] bg-white"
+                    }`}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <label
-                        htmlFor={inputId}
-                        className="font-semibold text-[#1c1917]"
-                      >
-                        {sec.title}
-                      </label>
-                      <span className="text-[11px] text-[#78716c]">
-                        Max {maxMarks}
-                      </span>
-                    </div>
-                    <div className="mt-2 flex items-center justify-between gap-2">
-                      <span className="text-[11px] text-[#57534e]">
-                        Target marks
-                      </span>
-                      <input
-                        id={inputId}
-                        type="number"
-                        min={0}
-                        max={Math.max(1000, maxMarks * 2)}
-                        step={0.5}
-                        value={targetVal}
-                        onChange={(e) => {
-                          const val = Math.max(0, Number(e.target.value) || 0);
-                          setTargetScoreDrafts((prev) => ({
-                            ...prev,
-                            [sec.id]: val,
-                          }));
-                        }}
-                        className="w-20 rounded-lg border border-[#d6cbbd] bg-white px-2 py-1 text-right font-mono text-xs font-semibold text-[#1c1917]"
-                      />
-                    </div>
-                    <div className="mt-2 flex items-center justify-between text-[11px]">
-                      <span className="text-[#57534e]">
-                        Latest mock scaled:
-                      </span>
-                      {latestScaled !== null ? (
-                        <span
-                          className={`font-semibold ${
-                            delta !== null && delta >= 0
-                              ? "text-[#0f766e]"
-                              : "text-[#9a3412]"
-                          }`}
-                        >
-                          {latestScaled}/{maxMarks} (
-                          {delta !== null && delta >= 0 ? `+${delta}` : delta})
-                        </span>
-                      ) : (
-                        <span className="text-[#78716c]">No attempt yet</span>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-          </div>
-        </section>
-      )}
-
-      {/* Scale-Aware Score Trends & Milestones Split Grid */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        {/* Score Trends */}
-        <section className="space-y-3 rounded-2xl border border-[#e5dfd5] bg-white p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <BarChart3
-                className="h-4 w-4 text-[#9a3412]"
-                aria-hidden="true"
-              />
-              <h2 className="font-serif text-lg font-medium text-[#1c1917]">
-                Scale-Aware Score Trends
-              </h2>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {trendSummary.bestPct !== null && (
-                <span className="rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-[#0f766e]">
-                  Best Score: {trendSummary.bestPct}%
-                </span>
-              )}
-              {trendSummary.last5AvgPct !== null && (
-                <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-[#9a3412]">
-                  Last-5 Avg: {trendSummary.last5AvgPct}%
-                </span>
-              )}
-              <span className="text-[11px] text-[#57534e]">
-                {attempts.length} recorded{" "}
-                {attempts.length === 1 ? "attempt" : "attempts"}
-              </span>
-            </div>
-          </div>
-
-          {trendEntries.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-[#d6cbbd] bg-[#faf8f5] p-6 text-center text-xs text-[#57534e]">
-              Run your first Stage Mock or Sectional Drill to chart raw &amp;
-              scaled score trajectories.
-            </div>
-          ) : (
-            <div className="space-y-4">
-              {/* SVG Trend Sparkline */}
-              <div className="rounded-xl border border-[#f3efe9] bg-[#faf8f5] p-3">
-                <svg
-                  viewBox="0 0 420 110"
-                  role="img"
-                  aria-label="Mock attempt score trajectory"
-                  className="h-28 w-full"
-                >
-                  <line
-                    x1="16"
-                    y1="92"
-                    x2="404"
-                    y2="92"
-                    stroke="#d6cbbd"
-                    strokeWidth="1"
-                  />
-                  <line
-                    x1="16"
-                    y1="20"
-                    x2="404"
-                    y2="20"
-                    stroke="#e5dfd5"
-                    strokeDasharray="3 3"
-                    strokeWidth="1"
-                  />
-                  {trendEntries.length > 1 && (
-                    <polyline
-                      fill="none"
-                      stroke="#9a3412"
-                      strokeWidth="2.5"
-                      points={trendEntries
-                        .map((pt, i) => {
-                          const x =
-                            16 +
-                            (i / Math.max(1, trendEntries.length - 1)) * 388;
-                          const y = 92 - (pt.normPercent / 100) * 72;
-                          return `${x},${y}`;
-                        })
-                        .join(" ")}
-                    />
-                  )}
-                  {trendEntries.map((pt, i) => {
-                    const x =
-                      trendEntries.length === 1
-                        ? 210
-                        : 16 + (i / (trendEntries.length - 1)) * 388;
-                    const y = 92 - (pt.normPercent / 100) * 72;
-                    return (
-                      <g key={pt.attempt.id}>
-                        <circle
-                          cx={x}
-                          cy={y}
-                          r="4.5"
-                          fill={
-                            pt.attempt.qualified === false
-                              ? "#be123c"
-                              : "#0f766e"
-                          }
-                          stroke="#ffffff"
-                          strokeWidth="1.5"
-                        />
-                        <text
-                          x={x}
-                          y={Math.max(12, y - 8)}
-                          textAnchor="middle"
-                          fontSize="9"
-                          fill="#1c1917"
-                          fontWeight="600"
-                        >
-                          {pt.displayScore}
-                        </text>
-                      </g>
-                    );
-                  })}
-                </svg>
-              </div>
-
-              <div className="space-y-2">
-                {attempts.slice(0, 6).map((att) => {
-                  const bd = parseAttemptBreakdown(att.section_breakdown_json);
-                  const stageSecs = att.stage_id
-                    ? (sectionsByStageId.get(att.stage_id) ?? [])
-                    : sections;
-                  const scale: ScaleTransform =
-                    bd.scaleTransform ||
-                    parseScoring(stageSecs[0]?.scoring_rules_json || "{}")
-                      .scale_transform ||
-                    "raw";
-                  const stageName =
-                    (att.stage_id ? stageById.get(att.stage_id)?.title : null) ||
-                    "Mock Attempt";
-
-                  return (
-                    <div
-                      key={att.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#e5dfd5] bg-[#faf8f5]/60 px-3 py-2 text-xs"
-                    >
-                      <div>
-                        <div className="font-semibold text-[#1c1917]">
-                          {stageName}{" "}
-                          <span className="font-normal text-[#78716c]">
-                            · {att.mode.replace(/_/g, " ")}
-                          </span>
+                    <div className="space-y-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <h3 className="text-sm font-semibold text-[#1c1917] sm:text-base">
+                              {sec.title}
+                            </h3>
+                            {sec.is_exempt && (
+                              <span className="rounded-full border border-teal-300 bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-[#0f766e]">
+                                Exempted
+                              </span>
+                            )}
+                            {sr.is_qualifying_only && (
+                              <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-[#9a3412]">
+                                Qualifying Only
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1 flex flex-wrap gap-1.5 text-[11px] text-[#57534e]">
+                            {sec.question_count && (
+                              <span>{sec.question_count} Qs</span>
+                            )}
+                            {sec.marks_weight && (
+                              <span>· {sec.marks_weight} Marks</span>
+                            )}
+                            {sec.section_duration_minutes && (
+                              <span>· {sec.section_duration_minutes}m lock</span>
+                            )}
+                            <span>· M{avgMaturityNum} avg</span>
+                          </div>
                         </div>
-                        <div className="text-[11px] text-[#57534e]">
-                          {att.created_at.slice(0, 10)} · Raw:{" "}
-                          <strong>{att.raw_score ?? 0}</strong>
-                          {att.max_score !== null ? ` / ${att.max_score}` : ""}
-                          {att.scaled_score !== null && (
-                            <>
-                              {" "}
-                              · {SCALE_LABELS[scale]}:{" "}
-                              <strong className="text-[#9a3412]">
-                                {att.scaled_score}
+
+                        <div className="flex shrink-0 items-center gap-1.5 rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-2 py-1">
+                          <input
+                            id={exemptCheckId}
+                            type="checkbox"
+                            checked={sec.is_exempt}
+                            disabled={busyId === `exempt-${sec.id}`}
+                            onChange={() => handleToggleExemption(sec)}
+                            className="h-3.5 w-3.5 accent-[#0f766e]"
+                          />
+                          <label
+                            htmlFor={exemptCheckId}
+                            className="cursor-pointer text-[11px] font-medium text-[#1c1917]"
+                          >
+                            Exempt
+                          </label>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5 text-[10px]">
+                        {mods.map((m) => (
+                          <span
+                            key={m}
+                            className="rounded border border-[#e5dfd5] bg-[#faf8f5] px-1.5 py-0.5 font-medium text-[#1c1917]"
+                          >
+                            {MODALITY_LABELS[m] || m}
+                          </span>
+                        ))}
+                        <span className="rounded border border-amber-200 bg-[#fff7ed] px-1.5 py-0.5 font-semibold text-[#9a3412]">
+                          +{sr.correct_marks} / -{sr.wrong_penalty}
+                          {sr.blank_penalty > 0
+                            ? ` / -${sr.blank_penalty} blank`
+                            : ""}
+                        </span>
+                        <span className="rounded border border-[#e5dfd5] bg-white px-1.5 py-0.5 text-[#57534e]">
+                          {SCALE_LABELS[sr.scale_transform || "raw"]}
+                        </span>
+                      </div>
+
+                      {subj ? (
+                        <div className="space-y-2 rounded-xl border border-[#f3efe9] bg-[#faf8f5] p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <BookOpen
+                                className="h-3.5 w-3.5 shrink-0 text-[#9a3412]"
+                                aria-hidden="true"
+                              />
+                              <span className="truncate text-xs font-semibold text-[#1c1917]">
+                                {subj.title}
+                              </span>
+                              {domain && (
+                                <span
+                                  className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] ${domain.badgeClass}`}
+                                >
+                                  {domain.label}
+                                </span>
+                              )}
+                            </div>
+                            <span className="shrink-0 text-[11px] font-medium text-[#57534e]">
+                              {studyPct}% studied ·{" "}
+                              <strong className="text-[#0f766e]">
+                                {verifiedPct}% verified
                               </strong>
-                            </>
+                            </span>
+                          </div>
+
+                          <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-[#e5dfd5]">
+                            {verifiedPct > 0 && (
+                              <div
+                                className="h-full bg-[#0f766e]"
+                                style={{ width: `${verifiedPct}%` }}
+                              />
+                            )}
+                            {extraStudyPct > 0 && (
+                              <div
+                                className="h-full bg-amber-500"
+                                style={{ width: `${extraStudyPct}%` }}
+                              />
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                            <span className="text-[11px] text-[#57534e]">
+                              {subj.total_chunks ?? 0} chunks ·{" "}
+                              {subj.needs_review_chunks ?? 0} review
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIngestTargetSubjectId(subj.id);
+                                  setIngestTargetNodeTitle(sec.title);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md border border-[#d6cbbd] bg-white px-2 py-1 text-[11px] font-medium text-[#1c1917] hover:bg-[#f3efe9]"
+                              >
+                                <Upload className="h-3 w-3 text-[#9a3412]" />
+                                + Upload Material
+                              </button>
+                              {subj.subject_mode === "current_affairs" && (
+                                <Link
+                                  href={`/subjects/${subj.id}`}
+                                  className="inline-flex items-center gap-1 rounded-md border border-teal-200 bg-teal-50 px-2 py-1 text-[11px] font-semibold text-[#0f766e] hover:bg-teal-100"
+                                >
+                                  <Calendar className="h-3 w-3" />
+                                  CA Calendar
+                                </Link>
+                              )}
+                              <Link
+                                href={`/subjects/${subj.id}`}
+                                className="inline-flex items-center gap-1 rounded-md bg-[#1c1917] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#292524]"
+                              >
+                                Open Subject
+                                <ArrowRight className="h-3 w-3" />
+                              </Link>
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="rounded-xl border border-dashed border-[#d6cbbd] bg-[#faf8f5]/60 px-3 py-2 text-xs text-[#57534e]">
+                          No subject workspace linked to this section yet.
+                        </div>
+                      )}
+
+                      {sectionNodes.length > 0 && (
+                        <div>
+                          <button
+                            type="button"
+                            aria-expanded={topicsExpanded}
+                            onClick={() =>
+                              setExpandedSectionTopics((prev) => ({
+                                ...prev,
+                                [sec.id]: !prev[sec.id],
+                              }))
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-2.5 py-1 text-[11px] font-medium text-[#1c1917] hover:border-[#d6cbbd] hover:bg-white"
+                          >
+                            {topicsExpanded ? (
+                              <ChevronUp className="h-3 w-3 text-[#9a3412]" />
+                            ) : (
+                              <ChevronDown className="h-3 w-3 text-[#9a3412]" />
+                            )}
+                            Expand Topics ({sectionNodes.length})
+                          </button>
+
+                          {topicsExpanded && (
+                            <ul className="mt-2 space-y-1.5 rounded-xl border border-[#e5dfd5] bg-[#faf8f5]/70 p-2.5">
+                              {sectionNodes.map((n) => (
+                                <li
+                                  key={n.id}
+                                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#e5dfd5] bg-white px-2.5 py-1.5 text-xs"
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className="font-medium text-[#1c1917]">
+                                        {n.title}
+                                      </span>
+                                      <span className="rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#57534e]">
+                                        M{n.maturity_level}
+                                      </span>
+                                      <span
+                                        className={`rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${
+                                          (n.source_count ?? 0) === 0
+                                            ? "border-amber-200 bg-amber-50 text-[#9a3412]"
+                                            : "border-teal-200 bg-teal-50 text-[#0f766e]"
+                                        }`}
+                                      >
+                                        {(n.source_count ?? 0) === 0
+                                          ? "0 sources · Supply Gap"
+                                          : `${n.source_count} sources`}
+                                      </span>
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const targetSubjId =
+                                        n.subject_id ||
+                                        sec.subject_id ||
+                                        subjects[0]?.id;
+                                      if (targetSubjId) {
+                                        setIngestTargetSubjectId(targetSubjId);
+                                        setIngestTargetNodeTitle(n.title);
+                                      }
+                                    }}
+                                    className="shrink-0 rounded border border-[#d6cbbd] bg-[#faf8f5] px-2 py-0.5 text-[10px] font-semibold text-[#1c1917] hover:bg-[#f3efe9]"
+                                  >
+                                    + Upload
+                                  </button>
+                                </li>
+                              ))}
+                            </ul>
                           )}
                         </div>
-                      </div>
-
-                      <div className="flex items-center gap-1.5">
-                        {bd.adaptiveRoute && (
-                          <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-[#9a3412]">
-                            Route: {bd.adaptiveRoute}
-                          </span>
-                        )}
-                        {att.qualified !== null && (
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                              att.qualified
-                                ? "border-teal-200 bg-teal-50 text-[#0f766e]"
-                                : "border-rose-200 bg-rose-50 text-rose-800"
-                            }`}
-                          >
-                            {att.qualified ? (
-                              <CheckCircle2 className="h-3 w-3" />
-                            ) : (
-                              <XCircle className="h-3 w-3" />
-                            )}
-                            {att.qualified ? "Qualified" : "Below Cutoff"}
-                          </span>
-                        )}
-                      </div>
+                      )}
                     </div>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Collapsible Official Syllabus Graph (collapsed by default) */}
+          <SyllabusSupplyGapTree
+            trackId={track.id}
+            stages={stages.map((s) => ({ id: s.id, title: s.title }))}
+            refreshNonce={syllabusRefreshNonce}
+            onSelectNodeForStudy={(node: SyllabusNodeWithRelations) => {
+              const targetSubjId = node.subject_id || subjects[0]?.id;
+              if (targetSubjId) {
+                router.push(`/subjects/${targetSubjId}`);
+              }
+            }}
+            onUploadForNode={(node: SyllabusNodeWithRelations) => {
+              const targetSubjId = node.subject_id || subjects[0]?.id;
+              if (targetSubjId) {
+                setIngestTargetSubjectId(targetSubjId);
+                setIngestTargetNodeTitle(node.title);
+              } else {
+                setBannerError("No study subject linked to this track yet.");
+              }
+            }}
+            onInspectNodeProvenance={(node, link) => {
+              void handleInspectNodeProvenance(node, link);
+            }}
+          />
+        </div>
+      )}
+
+      {/* TAB 3: PRACTICE & MOCKS */}
+      {activeTab === "practice" && (
+        <div
+          id="panel-practice"
+          role="tabpanel"
+          aria-labelledby="tab-practice"
+          className="space-y-4"
+        >
+          {/* Mock & Drill Launch Bar */}
+          <section className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#e5dfd5] bg-white p-4">
+            <div>
+              <h2 className="font-serif text-lg font-medium text-[#1c1917]">
+                Practice, Mocks &amp; Revision Studio
+              </h2>
+              <p className="text-xs text-[#57534e]">
+                Launch full timed stages, targeted sectional sets, or compile a 1-page rapid revision Red Sheet.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => triggerMock(activeStage?.id ?? null, "full_stage")}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#9a3412] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#7c2d12]"
+              >
+                <Play className="h-3.5 w-3.5" />
+                Launch Stage Mock
+              </button>
+              <button
+                type="button"
+                onClick={() => triggerMock(activeStage?.id ?? null, "sectional")}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#d6cbbd] bg-white px-3 py-1.5 text-xs font-semibold text-[#1c1917] hover:bg-[#faf8f5]"
+              >
+                <Layers className="h-3.5 w-3.5 text-[#9a3412]" />
+                Sectional Drill
+              </button>
+              {hasAdaptiveStage && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    triggerMock(activeStage?.id ?? null, "adaptive_sim")
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-[#9a3412] hover:bg-amber-100"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Adaptive Sim
+                </button>
+              )}
+              {caSubjects.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    triggerMock(activeStage?.id ?? null, "ca_date_range")
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-semibold text-[#0f766e] hover:bg-teal-100"
+                >
+                  <Calendar className="h-3.5 w-3.5" />
+                  CA Date-Range Mock
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setRedSheetModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-teal-300 bg-teal-50 px-3 py-1.5 text-xs font-semibold text-[#0f766e] hover:bg-teal-100"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
+                Red Sheet &amp; Audio Studio
+              </button>
+            </div>
+          </section>
+
+          {/* Unified Performance & Autopsy Card with Sub-Tabs */}
+          <section className="space-y-4 rounded-2xl border border-[#e5dfd5] bg-white p-4 sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#f3efe9] pb-3">
+              <div className="flex items-center gap-2">
+                <BarChart3
+                  className="h-4 w-4 text-[#9a3412]"
+                  aria-hidden="true"
+                />
+                <h2 className="font-serif text-lg font-medium text-[#1c1917]">
+                  Performance &amp; Autopsy
+                </h2>
+              </div>
+
+              <div
+                role="tablist"
+                aria-label="Performance and autopsy views"
+                className="flex flex-wrap gap-1.5"
+              >
+                {(
+                  [
+                    { key: "actions", label: "Corrective Actions" },
+                    { key: "autopsy", label: "Paper-Craft Autopsy" },
+                    {
+                      key: "trends",
+                      label: `Score Trends & Error Log (${allLoggedErrors.length})`,
+                    },
+                  ] as Array<{ key: PracticeSubTabKey; label: string }>
+                ).map((sub) => {
+                  const active = practiceSubTab === sub.key;
+                  return (
+                    <button
+                      key={sub.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setPracticeSubTab(sub.key)}
+                      className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                        active
+                          ? "border-[#1c1917] bg-[#1c1917] text-white"
+                          : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:bg-white hover:text-[#1c1917]"
+                      }`}
+                    >
+                      {sub.label}
+                    </button>
                   );
                 })}
               </div>
             </div>
-          )}
-        </section>
 
-        {/* Milestones Checklist */}
-        <section className="space-y-3 rounded-2xl border border-[#e5dfd5] bg-white p-5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Target
-                className="h-4 w-4 text-[#0f766e]"
-                aria-hidden="true"
+            {practiceSubTab === "actions" && (
+              <CorrectiveActionsBoard
+                trackId={track.id}
+                refreshNonce={phase67RefreshNonce}
+                onActionVerified={() => {
+                  setPhase66RefreshNonce((n) => n + 1);
+                  setPhase67RefreshNonce((n) => n + 1);
+                  setSyllabusRefreshNonce((n) => n + 1);
+                }}
               />
-              <h2 className="font-serif text-lg font-medium text-[#1c1917]">
-                Timeline Milestones &amp; Checkpoints
-              </h2>
-            </div>
-            <button
-              type="button"
-              aria-expanded={showAddMilestone}
-              aria-controls={addMsPanelId}
-              onClick={() => setShowAddMilestone((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-1 text-xs font-medium text-[#1c1917] hover:bg-[#faf8f5]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Add Milestone
-            </button>
-          </div>
+            )}
 
-          {showAddMilestone && (
-            <form
-              id={addMsPanelId}
-              onSubmit={handleAddMilestone}
-              className="grid grid-cols-1 gap-2 rounded-xl border border-[#e5dfd5] bg-[#faf8f5] p-3 sm:grid-cols-3"
-            >
-              <div className="sm:col-span-3">
-                <label
-                  htmlFor={`${baseId}-new-ms-title`}
-                  className="mb-1 block text-[11px] font-medium text-[#57534e]"
-                >
-                  Milestone Title
-                </label>
-                <input
-                  id={`${baseId}-new-ms-title`}
-                  type="text"
-                  required
-                  value={msTitle}
-                  onChange={(e) => setMsTitle(e.target.value)}
-                  placeholder="e.g., Complete full-length timed mock #3"
-                  className="w-full rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-1.5 text-xs"
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor={`${baseId}-new-ms-date`}
-                  className="mb-1 block text-[11px] font-medium text-[#57534e]"
-                >
-                  Date
-                </label>
-                <input
-                  id={`${baseId}-new-ms-date`}
-                  type="date"
-                  required
-                  value={msDate}
-                  onChange={(e) => setMsDate(e.target.value)}
-                  className="w-full rounded-lg border border-[#d6cbbd] bg-white px-2 py-1.5 text-xs"
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor={`${baseId}-new-ms-badge`}
-                  className="mb-1 block text-[11px] font-medium text-[#57534e]"
-                >
-                  Badge
-                </label>
-                <select
-                  id={`${baseId}-new-ms-badge`}
-                  value={msBadge}
-                  onChange={(e) =>
-                    setMsBadge(e.target.value as MilestoneBadgeType)
-                  }
-                  className="w-full rounded-lg border border-[#d6cbbd] bg-white px-2 py-1.5 text-xs"
-                >
-                  <option value="personal">Personal</option>
-                  <option value="milestone">Milestone</option>
-                  <option value="official">Official</option>
-                  <option value="expected">Expected</option>
-                </select>
-              </div>
-              <div className="flex items-end justify-end">
-                <button
-                  type="submit"
-                  disabled={busyId === "add-ms"}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1c1917] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#292524] disabled:opacity-50"
-                >
-                  {busyId === "add-ms" && (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  )}
-                  Save
-                </button>
-              </div>
-            </form>
-          )}
+            {practiceSubTab === "autopsy" && (
+              <PaperCraftAutopsyPanel
+                key={`craft-summary-${phase67RefreshNonce}`}
+                trackId={track.id}
+                compact
+              />
+            )}
 
-          {milestones.length === 0 ? (
-            <p className="text-xs text-[#57534e]">
-              No timeline milestones added yet.
-            </p>
-          ) : (
-            <ul className="space-y-2">
-              {milestones.map((m) => {
-                const checkId = `${baseId}-ms-check-${m.id}`;
-                return (
-                  <li
-                    key={m.id}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-[#e5dfd5] bg-[#faf8f5]/60 px-3 py-2"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <input
-                        id={checkId}
-                        type="checkbox"
-                        checked={m.is_completed}
-                        disabled={busyId === `ms-${m.id}`}
-                        onChange={() => handleToggleMilestone(m)}
-                        className="h-4 w-4 rounded border-[#d6cbbd] accent-[#0f766e]"
-                      />
-                      <label
-                        htmlFor={checkId}
-                        className={`cursor-pointer text-xs font-medium ${
-                          m.is_completed
-                            ? "text-[#78716c] line-through"
-                            : "text-[#1c1917]"
-                        }`}
-                      >
-                        {m.title}
-                      </label>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize ${
-                          BADGE_PILL_CLASSES[m.badge_type] ||
-                          BADGE_PILL_CLASSES.milestone
-                        }`}
-                      >
-                        {m.badge_type}
+            {practiceSubTab === "trends" && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {trendSummary.bestPct !== null && (
+                      <span className="rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-[#0f766e]">
+                        Best Score: {trendSummary.bestPct}%
                       </span>
-                      <span className="text-[11px] text-[#57534e]">
-                        {m.event_date}
+                    )}
+                    {trendSummary.last5AvgPct !== null && (
+                      <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-[#9a3412]">
+                        Last-5 Avg: {trendSummary.last5AvgPct}%
                       </span>
+                    )}
+                    <span className="text-[11px] text-[#57534e]">
+                      {attempts.length} recorded{" "}
+                      {attempts.length === 1 ? "attempt" : "attempts"}
+                    </span>
+                  </div>
+
+                  {allLoggedErrors.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 text-[11px]">
                       <button
                         type="button"
-                        aria-label={`Delete milestone ${m.title}`}
-                        onClick={() => handleDeleteMilestone(m.id)}
-                        className="rounded p-1 text-[#78716c] hover:bg-rose-50 hover:text-rose-700"
+                        onClick={() => setErrorCauseFilter("all")}
+                        className={`rounded-full border px-2.5 py-0.5 font-medium transition-colors ${
+                          errorCauseFilter === "all"
+                            ? "border-[#1c1917] bg-[#1c1917] text-white"
+                            : "border-[#d6cbbd] bg-white text-[#57534e] hover:bg-[#faf8f5]"
+                        }`}
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        All Errors ({allLoggedErrors.length})
                       </button>
+                      {(Object.keys(CAUSE_DISPLAY) as ErrorCauseTag[]).map(
+                        (causeKey) => {
+                          const count = allLoggedErrors.filter(
+                            (e) => e.cause === causeKey
+                          ).length;
+                          if (count === 0) return null;
+                          const active = errorCauseFilter === causeKey;
+                          return (
+                            <button
+                              key={causeKey}
+                              type="button"
+                              onClick={() => setErrorCauseFilter(causeKey)}
+                              className={`rounded-full border px-2.5 py-0.5 font-medium transition-colors ${
+                                active
+                                  ? "border-[#9a3412] bg-[#9a3412] text-white"
+                                  : "border-[#d6cbbd] bg-white text-[#57534e] hover:bg-[#faf8f5]"
+                              }`}
+                            >
+                              {CAUSE_DISPLAY[causeKey].label} ({count})
+                            </button>
+                          );
+                        }
+                      )}
                     </div>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </section>
-      </div>
+                  )}
+                </div>
 
-      {/* Post-Mock Error Log & Weak-Spot Review */}
-      <section className="space-y-3 rounded-2xl border border-[#e5dfd5] bg-white p-5">
-        <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <AlertTriangle
-                className="h-4 w-4 text-[#9a3412]"
-                aria-hidden="true"
-              />
-              <h2 className="font-serif text-lg font-medium text-[#1c1917]">
-                Post-Mock Error Log &amp; Weak-Spot Review ({allLoggedErrors.length})
-              </h2>
-            </div>
-            <p className="text-xs text-[#57534e]">
-              Every tagged mistake from mock results accumulates here; Conceptual Gaps and Rule Misreads sync directly into linked subject Knowledge Gaps.
-            </p>
-          </div>
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                  {/* Scale-Aware Score Trajectory */}
+                  <div className="space-y-3 rounded-xl border border-[#e5dfd5] bg-[#faf8f5]/50 p-3.5">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-[#57534e]">
+                      Scale-Aware Score Trends
+                    </h3>
+                    {trendEntries.length === 0 ? (
+                      <p className="py-4 text-center text-xs text-[#57534e]">
+                        Run your first Stage Mock or Sectional Drill to chart score trajectories.
+                      </p>
+                    ) : (
+                      <>
+                        <div className="rounded-lg border border-[#e5dfd5] bg-white p-2.5">
+                          <svg
+                            viewBox="0 0 420 110"
+                            role="img"
+                            aria-label="Mock attempt score trajectory"
+                            className="h-24 w-full"
+                          >
+                            <line
+                              x1="16"
+                              y1="92"
+                              x2="404"
+                              y2="92"
+                              stroke="#d6cbbd"
+                              strokeWidth="1"
+                            />
+                            <line
+                              x1="16"
+                              y1="20"
+                              x2="404"
+                              y2="20"
+                              stroke="#e5dfd5"
+                              strokeDasharray="3 3"
+                              strokeWidth="1"
+                            />
+                            {trendEntries.length > 1 && (
+                              <polyline
+                                fill="none"
+                                stroke="#9a3412"
+                                strokeWidth="2.5"
+                                points={trendEntries
+                                  .map((pt, i) => {
+                                    const x =
+                                      16 +
+                                      (i / Math.max(1, trendEntries.length - 1)) *
+                                        388;
+                                    const y = 92 - (pt.normPercent / 100) * 72;
+                                    return `${x},${y}`;
+                                  })
+                                  .join(" ")}
+                              />
+                            )}
+                            {trendEntries.map((pt, i) => {
+                              const x =
+                                trendEntries.length === 1
+                                  ? 210
+                                  : 16 + (i / (trendEntries.length - 1)) * 388;
+                              const y = 92 - (pt.normPercent / 100) * 72;
+                              return (
+                                <g key={pt.attempt.id}>
+                                  <circle
+                                    cx={x}
+                                    cy={y}
+                                    r="4.5"
+                                    fill={
+                                      pt.attempt.qualified === false
+                                        ? "#be123c"
+                                        : "#0f766e"
+                                    }
+                                    stroke="#ffffff"
+                                    strokeWidth="1.5"
+                                  />
+                                  <text
+                                    x={x}
+                                    y={Math.max(12, y - 8)}
+                                    textAnchor="middle"
+                                    fontSize="9"
+                                    fill="#1c1917"
+                                    fontWeight="600"
+                                  >
+                                    {pt.displayScore}
+                                  </text>
+                                </g>
+                              );
+                            })}
+                          </svg>
+                        </div>
 
-          {allLoggedErrors.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setErrorCauseFilter("all")}
-                className={`rounded-full border px-2.5 py-1 font-medium transition-colors ${
-                  errorCauseFilter === "all"
-                    ? "border-[#1c1917] bg-[#1c1917] text-white"
-                    : "border-[#d6cbbd] bg-white text-[#57534e] hover:bg-[#faf8f5]"
-                }`}
-              >
-                All ({allLoggedErrors.length})
-              </button>
-              {(Object.keys(CAUSE_DISPLAY) as ErrorCauseTag[]).map((causeKey) => {
-                const count = allLoggedErrors.filter(
-                  (e) => e.cause === causeKey
-                ).length;
-                if (count === 0) return null;
-                const active = errorCauseFilter === causeKey;
-                return (
-                  <button
-                    key={causeKey}
-                    type="button"
-                    onClick={() => setErrorCauseFilter(causeKey)}
-                    className={`rounded-full border px-2.5 py-1 font-medium transition-colors ${
-                      active
-                        ? "border-[#9a3412] bg-[#9a3412] text-white"
-                        : "border-[#d6cbbd] bg-white text-[#57534e] hover:bg-[#faf8f5]"
-                    }`}
-                  >
-                    {CAUSE_DISPLAY[causeKey].label} ({count})
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                        <div className="space-y-1.5">
+                          {attempts.slice(0, 5).map((att) => {
+                            const bd = parseAttemptBreakdown(
+                              att.section_breakdown_json
+                            );
+                            const stageSecs = att.stage_id
+                              ? (sectionsByStageId.get(att.stage_id) ?? [])
+                              : sections;
+                            const scale: ScaleTransform =
+                              bd.scaleTransform ||
+                              parseScoring(
+                                stageSecs[0]?.scoring_rules_json || "{}"
+                              ).scale_transform ||
+                              "raw";
+                            const stageName =
+                              (att.stage_id
+                                ? stageById.get(att.stage_id)?.title
+                                : null) || "Mock Attempt";
 
-        {allLoggedErrors.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-[#d6cbbd] bg-[#faf8f5] p-5 text-xs text-[#57534e]">
-            No post-mock error logs recorded yet. After submitting any mock in the simulator, tag missed or blank items (&quot;Conceptual Gap&quot;, &quot;Misread Rule / Passage&quot;, &quot;Time Pressure&quot;, &quot;Left Blank&quot;) to track recurring leaks here.
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-            {allLoggedErrors
-              .filter(
-                (entry) =>
-                  errorCauseFilter === "all" || entry.cause === errorCauseFilter
-              )
-              .slice(0, 12)
-              .map((entry) => {
-                const meta = CAUSE_DISPLAY[entry.cause];
-                return (
-                  <div
-                    key={`${entry.attemptId}-${entry.sectionId}-${entry.questionId}`}
-                    className="rounded-xl border border-[#e5dfd5] bg-[#faf8f5]/70 p-3 text-xs"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-semibold text-[#1c1917]">
-                        {entry.sectionTitle}
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${meta.badgeClass}`}
-                        >
-                          {meta.label}
-                        </span>
-                        <span className="text-[10px] text-[#78716c]">
-                          {entry.attemptCreatedAt.slice(0, 10)}
-                        </span>
+                            return (
+                              <div
+                                key={att.id}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#e5dfd5] bg-white px-2.5 py-1.5 text-xs"
+                              >
+                                <div>
+                                  <span className="font-semibold text-[#1c1917]">
+                                    {stageName}
+                                  </span>
+                                  <span className="ml-1.5 text-[11px] text-[#57534e]">
+                                    {att.created_at.slice(0, 10)} ·{" "}
+                                    {att.raw_score ?? 0}
+                                    {att.max_score !== null
+                                      ? `/${att.max_score}`
+                                      : ""}
+                                    {att.scaled_score !== null
+                                      ? ` (${SCALE_LABELS[scale]}: ${att.scaled_score})`
+                                      : ""}
+                                  </span>
+                                </div>
+                                {att.qualified !== null && (
+                                  <span
+                                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                      att.qualified
+                                        ? "border-teal-200 bg-teal-50 text-[#0f766e]"
+                                        : "border-rose-200 bg-rose-50 text-rose-800"
+                                    }`}
+                                  >
+                                    {att.qualified ? (
+                                      <CheckCircle2 className="h-3 w-3" />
+                                    ) : (
+                                      <XCircle className="h-3 w-3" />
+                                    )}
+                                    {att.qualified ? "Qualified" : "Below Cutoff"}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Post-Mock Error Log */}
+                  <div className="space-y-3 rounded-xl border border-[#e5dfd5] bg-[#faf8f5]/50 p-3.5">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-[#57534e]">
+                      Post-Mock Error Log ({allLoggedErrors.length})
+                    </h3>
+                    {allLoggedErrors.length === 0 ? (
+                      <p className="py-4 text-center text-xs text-[#57534e]">
+                        Tag missed or blank items after any mock (&quot;Conceptual Gap&quot;, &quot;Misread Rule&quot;, &quot;Time Pressure&quot;, &quot;Left Blank&quot;) to review weak spots here.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {allLoggedErrors
+                          .filter(
+                            (entry) =>
+                              errorCauseFilter === "all" ||
+                              entry.cause === errorCauseFilter
+                          )
+                          .slice(0, 10)
+                          .map((entry) => {
+                            const meta = CAUSE_DISPLAY[entry.cause];
+                            return (
+                              <div
+                                key={`${entry.attemptId}-${entry.sectionId}-${entry.questionId}`}
+                                className="rounded-lg border border-[#e5dfd5] bg-white p-2.5 text-xs"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-semibold text-[#1c1917]">
+                                    {entry.sectionTitle}
+                                  </span>
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${meta.badgeClass}`}
+                                    >
+                                      {meta.label}
+                                    </span>
+                                    <span className="text-[10px] text-[#78716c]">
+                                      {entry.attemptCreatedAt.slice(0, 10)}
+                                    </span>
+                                  </div>
+                                </div>
+                                {entry.promptExcerpt && (
+                                  <p className="mt-1 text-[11px] italic text-[#57534e]">
+                                    {entry.promptExcerpt}
+                                  </p>
+                                )}
+                                {entry.note && (
+                                  <p className="mt-1 font-medium text-[#1c1917]">
+                                    Fix / Rule: {entry.note}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })}
                       </div>
-                    </div>
-                    {entry.promptExcerpt && (
-                      <p className="mt-1.5 text-[11px] italic text-[#57534e]">
-                        {entry.promptExcerpt}
-                      </p>
-                    )}
-                    {entry.note && (
-                      <p className="mt-1 font-medium text-[#1c1917]">
-                        Fix / Rule: {entry.note}
-                      </p>
                     )}
                   </div>
-                );
-              })}
-          </div>
-        )}
-      </section>
+                </div>
+              </div>
+            )}
+          </section>
 
-      {/* All Linked Track Subjects Overview */}
-      {subjectLinks.length > 0 && (
-        <section className="space-y-3 rounded-2xl border border-[#e5dfd5] bg-white p-5">
-          <div className="flex items-center gap-2">
-            <ShieldCheck
-              className="h-4 w-4 text-[#0f766e]"
-              aria-hidden="true"
+          {/* Compact 2x3 Coaching Skills Grid */}
+          <CoachingSkillsDock
+            trackId={track.id}
+            refreshNonce={phase67RefreshNonce}
+          />
+        </div>
+      )}
+
+      {/* TAB 4: PLAN & SETTINGS */}
+      {activeTab === "plan" && (
+        <div
+          id="panel-plan"
+          role="tabpanel"
+          aria-labelledby="tab-plan"
+          className="space-y-5"
+        >
+          {/* Backward Prep Cycle & Stage Pipeline */}
+          <div className="space-y-4">
+            <PrepPhaseTimeline
+              trackId={track.id}
+              refreshNonce={phase66RefreshNonce}
             />
-            <h2 className="font-serif text-lg font-medium text-[#1c1917]">
-              Linked Study Workspaces ({subjectLinks.length})
-            </h2>
+            <ExamTimelineStrip
+              stages={stages}
+              milestones={milestones}
+              targetDate={track.target_date}
+              selectedStageId={activeStage?.id ?? null}
+              onSelectStage={(sid) => setSelectedStageId(sid)}
+            />
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {subjectLinks.map((link) => {
-              const subj = subjectById.get(link.subject_id);
-              const studyPct =
-                subj?.study_percent ?? link.study_percent ?? 0;
-              const verifiedPct =
-                subj?.verified_percent ?? link.verified_percent ?? 0;
-              const mode = subj?.subject_mode ?? link.subject_mode ?? "standard";
+          {/* Objective Accountability Tree */}
+          <ObjectiveHierarchyPanel
+            trackId={track.id}
+            refreshNonce={phase66RefreshNonce}
+            onOpenPivot={() => setPivotModalOpen(true)}
+          />
 
-              return (
-                <Link
-                  key={link.id}
-                  href={`/subjects/${link.subject_id}`}
-                  className="group flex flex-col justify-between rounded-xl border border-[#e5dfd5] bg-[#faf8f5]/60 p-3.5 transition-colors hover:border-[#9a3412]/50 hover:bg-white"
-                >
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[10px] font-semibold uppercase tracking-wide text-[#9a3412]">
-                        {link.role_label}
+          {/* Target Score Split & Selection Gatekeeper */}
+          {visibleSections.some((s) => !s.is_exempt) && (
+            <section className="rounded-2xl border border-[#e5dfd5] bg-white p-5">
+              <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Target
+                      className="h-4 w-4 text-[#9a3412]"
+                      aria-hidden="true"
+                    />
+                    <h2 className="font-serif text-lg font-medium text-[#1c1917]">
+                      Target Score Split &amp; Selection Gatekeeper
+                    </h2>
+                    {activeGateRules?.shortlist_ratio && (
+                      <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-[#9a3412]">
+                        {formatShortlistLabel(activeGateRules.shortlist_ratio)}
                       </span>
-                      {mode === "current_affairs" && (
-                        <span className="rounded-full border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[10px] font-semibold text-[#0f766e]">
-                          CA Calendar
+                    )}
+                    {activeGateRules?.qualifying_min_percent !== null &&
+                      activeGateRules?.qualifying_min_percent !== undefined && (
+                        <span className="rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-[#0f766e]">
+                          Min Qualifying: {activeGateRules.qualifying_min_percent}%
                         </span>
                       )}
-                    </div>
-                    <div className="mt-1 text-sm font-semibold text-[#1c1917] group-hover:text-[#9a3412]">
-                      {subj?.title || link.subject_title || "Linked Subject"}
-                    </div>
-                  </div>
-                  <div className="mt-3 space-y-1">
-                    <div className="flex justify-between text-[11px] text-[#57534e]">
-                      <span>{studyPct}% studied</span>
-                      <span className="font-semibold text-[#0f766e]">
-                        {verifiedPct}% verified
+                    {activeGateRules && (
+                      <span className="rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-2 py-0.5 text-[10px] font-medium text-[#57534e]">
+                        {activeGateRules.counts_toward_merit
+                          ? "Counts Toward Final Merit"
+                          : "Qualifying Filter Only"}
                       </span>
-                    </div>
-                    <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-[#e5dfd5]">
-                      <div
-                        className="h-full bg-[#0f766e]"
-                        style={{ width: `${verifiedPct}%` }}
-                      />
-                      {studyPct > verifiedPct && (
-                        <div
-                          className="h-full bg-amber-500"
-                          style={{ width: `${studyPct - verifiedPct}%` }}
-                        />
-                      )}
-                    </div>
+                    )}
+                    <span className="rounded-full border border-[#d6cbbd] bg-[#faf8f5] px-2 py-0.5 text-[10px] font-semibold text-[#1c1917]">
+                      Target Total: {targetSplitSummary.sumTarget} /{" "}
+                      {targetSplitSummary.sumMax}
+                    </span>
+                    <span className="rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-[#0f766e]">
+                      Recent-5 Avg:{" "}
+                      {targetSplitSummary.recent5AvgTotal !== null
+                        ? `${targetSplitSummary.recent5AvgTotal} / ${targetSplitSummary.sumMax}`
+                        : "--"}
+                    </span>
                   </div>
-                </Link>
-              );
-            })}
+                  <p className="text-xs text-[#57534e]">
+                    Set per-section mark targets and track where recent mocks land against each benchmark.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={busyId === "save-targets"}
+                  onClick={() => void handleSaveTargetScores()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#1c1917] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#292524] disabled:opacity-50"
+                >
+                  {busyId === "save-targets" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Save className="h-3.5 w-3.5" />
+                  )}
+                  Save Target Benchmarks
+                </button>
+              </div>
+
+              <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+                {visibleSections
+                  .filter((s) => !s.is_exempt)
+                  .map((sec) => {
+                    const sr = parseScoring(sec.scoring_rules_json);
+                    const maxMarks =
+                      sec.marks_weight && sec.marks_weight > 0
+                        ? sec.marks_weight
+                        : (sec.question_count || 10) * (sr.correct_marks || 1);
+                    const targetVal = resolvedTargetScores[sec.id] ?? 0;
+                    const latest = latestSectionScores.get(sec.id);
+                    const latestScaled =
+                      latest && latest.maxScore > 0
+                        ? Math.round(
+                            (latest.rawScore / latest.maxScore) * maxMarks * 10
+                          ) / 10
+                        : null;
+                    const delta =
+                      latestScaled !== null
+                        ? Math.round((latestScaled - targetVal) * 10) / 10
+                        : null;
+                    const inputId = `${baseId}-target-${sec.id}`;
+
+                    return (
+                      <div
+                        key={sec.id}
+                        className="rounded-xl border border-[#e5dfd5] bg-[#faf8f5]/70 p-3.5 text-xs"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <label
+                            htmlFor={inputId}
+                            className="font-semibold text-[#1c1917]"
+                          >
+                            {sec.title}
+                          </label>
+                          <span className="text-[11px] text-[#78716c]">
+                            Max {maxMarks}
+                          </span>
+                        </div>
+                        <div className="mt-2 flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-[#57534e]">
+                            Target marks
+                          </span>
+                          <input
+                            id={inputId}
+                            type="number"
+                            min={0}
+                            max={Math.max(1000, maxMarks * 2)}
+                            step={0.5}
+                            value={targetVal}
+                            onChange={(e) => {
+                              const val = Math.max(
+                                0,
+                                Number(e.target.value) || 0
+                              );
+                              setTargetScoreDrafts((prev) => ({
+                                ...prev,
+                                [sec.id]: val,
+                              }));
+                            }}
+                            className="w-20 rounded-lg border border-[#d6cbbd] bg-white px-2 py-1 text-right font-mono text-xs font-semibold text-[#1c1917]"
+                          />
+                        </div>
+                        <div className="mt-2 flex items-center justify-between text-[11px]">
+                          <span className="text-[#57534e]">
+                            Latest mock scaled:
+                          </span>
+                          {latestScaled !== null ? (
+                            <span
+                              className={`font-semibold ${
+                                delta !== null && delta >= 0
+                                  ? "text-[#0f766e]"
+                                  : "text-[#9a3412]"
+                              }`}
+                            >
+                              {latestScaled}/{maxMarks} (
+                              {delta !== null && delta >= 0
+                                ? `+${delta}`
+                                : delta}
+                              )
+                            </span>
+                          ) : (
+                            <span className="text-[#78716c]">No attempt yet</span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+            </section>
+          )}
+
+          {/* Multi-Session Attempt Windows & Timeline Milestones */}
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+            <AttemptWindowsManager
+              trackId={track.id}
+              stages={stages.map((s) => ({ id: s.id, title: s.title }))}
+              refreshNonce={phase66RefreshNonce}
+              onUpdated={() => {
+                setPhase66RefreshNonce((n) => n + 1);
+                void onTrackUpdated?.();
+              }}
+            />
+
+            <section className="space-y-3 rounded-2xl border border-[#e5dfd5] bg-white p-5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Target
+                    className="h-4 w-4 text-[#0f766e]"
+                    aria-hidden="true"
+                  />
+                  <h2 className="font-serif text-lg font-medium text-[#1c1917]">
+                    Timeline Milestones &amp; Checkpoints
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  aria-expanded={showAddMilestone}
+                  aria-controls={addMsPanelId}
+                  onClick={() => setShowAddMilestone((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-1 text-xs font-medium text-[#1c1917] hover:bg-[#faf8f5]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Add Milestone
+                </button>
+              </div>
+
+              {showAddMilestone && (
+                <form
+                  id={addMsPanelId}
+                  onSubmit={handleAddMilestone}
+                  className="grid grid-cols-1 gap-2 rounded-xl border border-[#e5dfd5] bg-[#faf8f5] p-3 sm:grid-cols-3"
+                >
+                  <div className="sm:col-span-3">
+                    <label
+                      htmlFor={`${baseId}-new-ms-title`}
+                      className="mb-1 block text-[11px] font-medium text-[#57534e]"
+                    >
+                      Milestone Title
+                    </label>
+                    <input
+                      id={`${baseId}-new-ms-title`}
+                      type="text"
+                      required
+                      value={msTitle}
+                      onChange={(e) => setMsTitle(e.target.value)}
+                      placeholder="e.g., Complete full-length timed mock #3"
+                      className="w-full rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor={`${baseId}-new-ms-date`}
+                      className="mb-1 block text-[11px] font-medium text-[#57534e]"
+                    >
+                      Date
+                    </label>
+                    <input
+                      id={`${baseId}-new-ms-date`}
+                      type="date"
+                      required
+                      value={msDate}
+                      onChange={(e) => setMsDate(e.target.value)}
+                      className="w-full rounded-lg border border-[#d6cbbd] bg-white px-2 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor={`${baseId}-new-ms-badge`}
+                      className="mb-1 block text-[11px] font-medium text-[#57534e]"
+                    >
+                      Badge
+                    </label>
+                    <select
+                      id={`${baseId}-new-ms-badge`}
+                      value={msBadge}
+                      onChange={(e) =>
+                        setMsBadge(e.target.value as MilestoneBadgeType)
+                      }
+                      className="w-full rounded-lg border border-[#d6cbbd] bg-white px-2 py-1.5 text-xs"
+                    >
+                      <option value="personal">Personal</option>
+                      <option value="milestone">Milestone</option>
+                      <option value="official">Official</option>
+                      <option value="expected">Expected</option>
+                    </select>
+                  </div>
+                  <div className="flex items-end justify-end">
+                    <button
+                      type="submit"
+                      disabled={busyId === "add-ms"}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#1c1917] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#292524] disabled:opacity-50"
+                    >
+                      {busyId === "add-ms" && (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      )}
+                      Save
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {milestones.length === 0 ? (
+                <p className="text-xs text-[#57534e]">
+                  No timeline milestones added yet.
+                </p>
+              ) : (
+                <ul className="space-y-2">
+                  {milestones.map((m) => {
+                    const checkId = `${baseId}-ms-check-${m.id}`;
+                    return (
+                      <li
+                        key={m.id}
+                        className="flex items-center justify-between gap-2 rounded-xl border border-[#e5dfd5] bg-[#faf8f5]/60 px-3 py-2"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                          <input
+                            id={checkId}
+                            type="checkbox"
+                            checked={m.is_completed}
+                            disabled={busyId === `ms-${m.id}`}
+                            onChange={() => handleToggleMilestone(m)}
+                            className="h-4 w-4 shrink-0 rounded border-[#d6cbbd] accent-[#0f766e]"
+                          />
+                          <label
+                            htmlFor={checkId}
+                            className={`cursor-pointer truncate text-xs font-medium ${
+                              m.is_completed
+                                ? "text-[#78716c] line-through"
+                                : "text-[#1c1917]"
+                            }`}
+                          >
+                            {m.title}
+                          </label>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize ${
+                              BADGE_PILL_CLASSES[m.badge_type] ||
+                              BADGE_PILL_CLASSES.milestone
+                            }`}
+                          >
+                            {m.badge_type}
+                          </span>
+                          <span className="text-[11px] text-[#57534e]">
+                            {m.event_date}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={`Delete milestone ${m.title}`}
+                            onClick={() => handleDeleteMilestone(m.id)}
+                            className="rounded p-1 text-[#78716c] hover:bg-rose-50 hover:text-rose-700"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
           </div>
-        </section>
+        </div>
       )}
 
       {/* Built-in Fallback Quick Mock Modal (used when onLaunchMock prop is omitted) */}
@@ -2025,16 +3325,72 @@ export function ExamDashboardView({
         open={fallbackMockOpen}
         onClose={() => setFallbackMockOpen(false)}
         title={`Mock Simulation — ${fallbackMockMode.replace(/_/g, " ")}`}
-        subtitle="Quick interactive mock runner backed by /api/tracks/[id]/mock."
-        maxWidthClass="max-w-2xl"
+        subtitle="Pass 1/2/3 pacing, Confidence calibration, Origin provenance & instant Paper-Craft Autopsy."
+        maxWidthClass="max-w-3xl"
       >
         {fallbackLoading ? (
           <div className="flex items-center justify-center gap-2 py-10 text-xs text-[#57534e]">
             <Loader2 className="h-4 w-4 animate-spin text-[#9a3412]" />
             Generating stage questions from linked study materials…
           </div>
+        ) : fallbackResultAttempt && fallbackPaperCraftSession ? (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-200 bg-teal-50/70 px-4 py-3 text-xs">
+              <div>
+                <div className="font-semibold text-[#0f766e]">
+                  Mock Scored: {fallbackResultAttempt.raw_score ?? 0}
+                  {fallbackResultAttempt.max_score
+                    ? ` / ${fallbackResultAttempt.max_score}`
+                    : ""}
+                </div>
+                <p className="text-[11px] text-[#57534e]">
+                  Paper-craft telemetry saved and Dangerous Misconceptions synced to Corrective Actions.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFallbackMockOpen(false)}
+                className="rounded-lg bg-[#1c1917] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#292524]"
+              >
+                Done &amp; Return to Dashboard
+              </button>
+            </div>
+            <PaperCraftAutopsyPanel
+              trackId={track.id}
+              session={fallbackPaperCraftSession}
+            />
+          </div>
         ) : (
           <div className="space-y-4">
+            {/* Pass 1 / Pass 2 / Pass 3 Pacing Switcher */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#e5dfd5] bg-[#faf8f5] px-3 py-2 text-xs">
+              <span className="font-semibold text-[#57534e]">
+                Pass Pacing Mode:
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { pass: 1 as const, label: "Pass 1: Sure-Shot Sweep" },
+                    { pass: 2 as const, label: "Pass 2: 50-50 Elimination" },
+                    { pass: 3 as const, label: "Pass 3: Final Verification" },
+                  ]
+                ).map((item) => (
+                  <button
+                    key={item.pass}
+                    type="button"
+                    onClick={() => switchFallbackPass(item.pass)}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      fallbackActivePass === item.pass
+                        ? "border-[#9a3412] bg-[#9a3412] text-white"
+                        : "border-[#e5dfd5] bg-white text-[#57534e] hover:text-[#1c1917]"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {Object.entries(fallbackQuestionsBySec).map(([secId, qs]) => {
               const secTitle =
                 sections.find((s) => s.id === secId)?.title || "Section";
@@ -2048,85 +3404,131 @@ export function ExamDashboardView({
                       Section exempted or no questions generated.
                     </p>
                   ) : (
-                    qs.map((q, qIdx) => (
-                      <div
-                        key={q.id}
-                        className="space-y-2 rounded-xl border border-[#e5dfd5] bg-[#faf8f5] p-3 text-xs"
-                      >
-                        {q.passageMarkdown && (
-                          <div className="rounded-lg border border-[#e5dfd5] bg-white p-2 text-[11px] text-[#57534e]">
-                            {q.passageMarkdown}
+                    qs.map((q, qIdx) => {
+                      const qOrigin: QuestionOriginBadge =
+                        q.questionOrigin ?? "ai_generated";
+                      const originMeta = ORIGIN_BADGE_DISPLAY[qOrigin];
+                      const chosenConf = fallbackConfidenceMap[q.id];
+                      return (
+                        <div
+                          key={q.id}
+                          className="space-y-2 rounded-xl border border-[#e5dfd5] bg-[#faf8f5] p-3 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-mono text-[11px] font-bold text-[#9a3412]">
+                              Q{qIdx + 1} · {MODALITY_LABELS[q.modality] ?? q.modality}
+                            </span>
+                            <span
+                              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${originMeta.className}`}
+                            >
+                              {originMeta.label}
+                            </span>
                           </div>
-                        )}
-                        <div className="font-medium text-[#1c1917]">
-                          {qIdx + 1}. {q.promptMarkdown}
-                        </div>
-                        {Array.isArray(q.options) && q.options.length > 0 ? (
-                          <div className="space-y-1">
-                            {q.options.map((opt, oIdx) => {
-                              const optId = `${baseId}-fq-${q.id}-${oIdx}`;
-                              return (
-                                <div
-                                  key={optId}
-                                  className="flex items-center gap-2"
-                                >
-                                  <input
-                                    id={optId}
-                                    type="radio"
-                                    name={`fq-${q.id}`}
-                                    value={opt}
-                                    checked={
-                                      fallbackAnswers[secId]?.[q.id] === opt
-                                    }
-                                    onChange={() =>
-                                      setFallbackAnswers((prev) => ({
-                                        ...prev,
-                                        [secId]: {
-                                          ...(prev[secId] ?? {}),
-                                          [q.id]: opt,
-                                        },
-                                      }))
-                                    }
-                                    className="h-3.5 w-3.5 accent-[#9a3412]"
-                                  />
-                                  <label
-                                    htmlFor={optId}
-                                    className="text-xs text-[#1c1917]"
+                          {q.passageMarkdown && (
+                            <div className="rounded-lg border border-[#e5dfd5] bg-white p-2 text-[11px] text-[#57534e]">
+                              {q.passageMarkdown}
+                            </div>
+                          )}
+                          <div className="font-medium text-[#1c1917]">
+                            {qIdx + 1}. {q.promptMarkdown}
+                          </div>
+                          {Array.isArray(q.options) && q.options.length > 0 ? (
+                            <div className="space-y-1">
+                              {q.options.map((opt, oIdx) => {
+                                const optId = `${baseId}-fq-${q.id}-${oIdx}`;
+                                return (
+                                  <div
+                                    key={optId}
+                                    className="flex items-center gap-2"
                                   >
-                                    {opt}
-                                  </label>
-                                </div>
+                                    <input
+                                      id={optId}
+                                      type="radio"
+                                      name={`fq-${q.id}`}
+                                      value={opt}
+                                      checked={
+                                        fallbackAnswers[secId]?.[q.id] === opt
+                                      }
+                                      onChange={() =>
+                                        setFallbackAnswers((prev) => ({
+                                          ...prev,
+                                          [secId]: {
+                                            ...(prev[secId] ?? {}),
+                                            [q.id]: opt,
+                                          },
+                                        }))
+                                      }
+                                      className="h-3.5 w-3.5 accent-[#9a3412]"
+                                    />
+                                    <label
+                                      htmlFor={optId}
+                                      className="text-xs text-[#1c1917]"
+                                    >
+                                      {opt}
+                                    </label>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <div>
+                              <label
+                                htmlFor={`${baseId}-fq-txt-${q.id}`}
+                                className="sr-only"
+                              >
+                                Response for question {qIdx + 1}
+                              </label>
+                              <textarea
+                                id={`${baseId}-fq-txt-${q.id}`}
+                                rows={2}
+                                value={fallbackAnswers[secId]?.[q.id] ?? ""}
+                                onChange={(e) =>
+                                  setFallbackAnswers((prev) => ({
+                                    ...prev,
+                                    [secId]: {
+                                      ...(prev[secId] ?? {}),
+                                      [q.id]: e.target.value,
+                                    },
+                                  }))
+                                }
+                                placeholder="Type your response..."
+                                className="w-full rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-1.5 text-xs"
+                              />
+                            </div>
+                          )}
+
+                          {/* 1-Tap Confidence Selector */}
+                          <div className="flex flex-wrap items-center gap-1.5 border-t border-[#e5dfd5] pt-2">
+                            <span className="text-[11px] font-medium text-[#57534e]">
+                              Confidence:
+                            </span>
+                            {CONFIDENCE_TIER_OPTIONS.map((opt) => {
+                              const active = chosenConf === opt.value;
+                              return (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  aria-pressed={active}
+                                  onClick={() =>
+                                    setFallbackConfidenceMap((prev) => ({
+                                      ...prev,
+                                      [q.id]: opt.value,
+                                    }))
+                                  }
+                                  className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                                    active
+                                      ? opt.activeClass
+                                      : "border-[#e5dfd5] bg-white text-[#57534e] hover:text-[#1c1917]"
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
                               );
                             })}
                           </div>
-                        ) : (
-                          <div>
-                            <label
-                              htmlFor={`${baseId}-fq-txt-${q.id}`}
-                              className="sr-only"
-                            >
-                              Response for question {qIdx + 1}
-                            </label>
-                            <textarea
-                              id={`${baseId}-fq-txt-${q.id}`}
-                              rows={2}
-                              value={fallbackAnswers[secId]?.[q.id] ?? ""}
-                              onChange={(e) =>
-                                setFallbackAnswers((prev) => ({
-                                  ...prev,
-                                  [secId]: {
-                                    ...(prev[secId] ?? {}),
-                                    [q.id]: e.target.value,
-                                  },
-                                }))
-                              }
-                              placeholder="Type your response..."
-                              className="w-full rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-1.5 text-xs"
-                            />
-                          </div>
-                        )}
-                      </div>
-                    ))
+                        </div>
+                      );
+                    })
                   )}
                 </div>
               );
@@ -2155,6 +3557,69 @@ export function ExamDashboardView({
           </div>
         )}
       </ModalDialog>
+
+      {ingestTargetSubjectId && (
+        <IngestModal
+          open={Boolean(ingestTargetSubjectId)}
+          onClose={() => {
+            setIngestTargetSubjectId(null);
+            setIngestTargetNodeTitle(null);
+          }}
+          subjectId={ingestTargetSubjectId}
+          onIngested={() => {
+            const subId = ingestTargetSubjectId;
+            setIngestTargetSubjectId(null);
+            setIngestTargetNodeTitle(null);
+            // Non-blocking auto-mapping of newly ingested material to official syllabus_nodes
+            void handleMapSourcesToSyllabus(subId ? [subId] : undefined);
+            void onTrackUpdated?.();
+          }}
+          onMissingApiKey={() => {
+            setBannerError(
+              ingestTargetNodeTitle
+                ? `Add an AI key in Settings if using Vision OCR for "${ingestTargetNodeTitle}" (manual/text/standard PDF works offline).`
+                : "Add an AI key in Settings to use AI ingestion tools."
+            );
+          }}
+        />
+      )}
+
+      <ProvenanceDiffDrawer
+        open={provenanceDrawer.open}
+        onClose={() =>
+          setProvenanceDrawer((prev) => ({ ...prev, open: false }))
+        }
+        title={provenanceDrawer.title}
+        rawText={provenanceDrawer.rawText}
+        cleanedText={provenanceDrawer.cleanedText}
+        sourcePageRef={provenanceDrawer.sourcePageRef}
+        provenanceLayer={provenanceDrawer.provenanceLayer}
+        provenanceType={provenanceDrawer.provenanceType}
+        isVerified={provenanceDrawer.isVerified}
+      />
+
+      <DynamicPivotModal
+        open={pivotModalOpen}
+        onClose={() => setPivotModalOpen(false)}
+        trackId={track.id}
+        onApplied={() => {
+          setPhase66RefreshNonce((n) => n + 1);
+          setPhase67RefreshNonce((n) => n + 1);
+          setSyllabusRefreshNonce((n) => n + 1);
+          setBannerNotice(
+            "Dynamic pivot revision applied — new objective version created non-destructively."
+          );
+          void onTrackUpdated?.();
+        }}
+      />
+
+      <RedSheetStudioModal
+        open={redSheetModalOpen}
+        onClose={() => setRedSheetModalOpen(false)}
+        trackId={track.id}
+        trackTitle={track.title}
+        initialNodeId={activeFocusNodeId}
+      />
     </div>
   );
 }

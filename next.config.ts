@@ -1,6 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  allowedDevOrigins: ["*.trycloudflare.com", "192.168.1.14"],
   cacheComponents: true,
   partialPrefetching: true,
   serverExternalPackages: [
@@ -9,6 +10,7 @@ const nextConfig: NextConfig = {
     "jsdom",
     "@mozilla/readability",
     "pdfjs-dist",
+    "@napi-rs/canvas",
     "tesseract.js",
   ],
   images: {

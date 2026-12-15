@@ -4,7 +4,6 @@ import { useState } from "react";
 import {
   CheckCircle2,
   Cpu,
-  HardDrive,
   KeyRound,
   Loader2,
   Server,
@@ -22,13 +21,6 @@ import {
   type AIProviderId,
 } from "@/lib/ai/models";
 import { LANGUAGE_MODES } from "@/lib/domains";
-import {
-  clearDriveTokenCache,
-  fetchDriveUserEmail,
-  getEffectiveGoogleClientId,
-  hasValidCachedDriveToken,
-  requestDriveAccessToken,
-} from "@/lib/google-drive";
 import type { AppSettings, LanguageMode } from "@/lib/types";
 
 interface SettingsModalProps {
@@ -68,16 +60,6 @@ function SettingsForm({
   const [defaultLanguage, setDefaultLanguage] = useState<LanguageMode>(
     settings.defaultLanguage || "english"
   );
-  const effectiveDriveClientId = getEffectiveGoogleClientId(
-    settings.googleOauthClientId
-  );
-  const [driveConnectedEmail, setDriveConnectedEmail] = useState(
-    settings.driveConnectedEmail || ""
-  );
-  const [hasDriveSessionToken, setHasDriveSessionToken] = useState(() =>
-    hasValidCachedDriveToken(effectiveDriveClientId)
-  );
-  const [connectingDrive, setConnectingDrive] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{
@@ -177,54 +159,6 @@ function SettingsForm({
       setError(err instanceof Error ? err.message : "Failed to clear key.");
     } finally {
       setSaving(false);
-    }
-  }
-
-  async function handleConnectDrive() {
-    setConnectingDrive(true);
-    setError(null);
-    try {
-      const token = await requestDriveAccessToken(
-        effectiveDriveClientId,
-        "consent"
-      );
-      const email = await fetchDriveUserEmail(token);
-      const res = await fetch("/api/settings", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          driveConnectedEmail: email || "Connected",
-        }),
-      });
-      const data = (await res.json()) as AppSettings;
-      if (res.ok) {
-        setDriveConnectedEmail(data.driveConnectedEmail);
-        setHasDriveSessionToken(
-          hasValidCachedDriveToken(effectiveDriveClientId)
-        );
-        onSaved(data);
-      }
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Google Drive connection failed."
-      );
-    } finally {
-      setConnectingDrive(false);
-    }
-  }
-
-  async function handleDisconnectDrive() {
-    clearDriveTokenCache();
-    const res = await fetch("/api/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clearDriveConnection: true }),
-    });
-    const data = (await res.json()) as AppSettings;
-    if (res.ok) {
-      setDriveConnectedEmail("");
-      setHasDriveSessionToken(false);
-      onSaved(data);
     }
   }
 
@@ -490,82 +424,6 @@ function SettingsForm({
         </div>
       )}
 
-      {/* Google Drive Integration */}
-      <div className="space-y-2.5 rounded-xl border border-[#e5dfd5] bg-[#faf8f5] p-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-sm font-semibold text-[#1c1917]">
-            <HardDrive className="h-4 w-4 shrink-0 text-[#0f766e]" />
-            <span>
-              Google Drive Video Storage (<code>drive.file</code>)
-            </span>
-          </div>
-          {driveConnectedEmail && hasDriveSessionToken && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 px-2.5 py-0.5 text-[11px] font-medium text-teal-800">
-              <CheckCircle2 className="h-3 w-3" />
-              Connected to Google Drive
-              {driveConnectedEmail !== "Connected"
-                ? ` (${driveConnectedEmail})`
-                : ""}
-            </span>
-          )}
-          {driveConnectedEmail && !hasDriveSessionToken && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-900">
-              <ShieldAlert className="h-3 w-3" />
-              Session expired
-              {driveConnectedEmail !== "Connected"
-                ? ` (${driveConnectedEmail})`
-                : ""}
-            </span>
-          )}
-        </div>
-
-        {!effectiveDriveClientId ? (
-          <p className="text-xs text-[#57534e]">
-            Add <code>NEXT_PUBLIC_GOOGLE_CLIENT_ID</code> to{" "}
-            <code>.env.local</code> to enable 1-click Google Drive uploads.
-          </p>
-        ) : (
-          <div className="flex flex-wrap items-center gap-2">
-            {driveConnectedEmail && !hasDriveSessionToken && (
-              <button
-                type="button"
-                onClick={handleConnectDrive}
-                disabled={connectingDrive}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-950 shadow-2xs hover:bg-amber-100 disabled:opacity-50"
-              >
-                {connectingDrive && (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                )}
-                Re-sign in with Google Drive
-              </button>
-            )}
-            {driveConnectedEmail ? (
-              <button
-                type="button"
-                onClick={handleDisconnectDrive}
-                className="rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50"
-              >
-                Disconnect
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleConnectDrive}
-                disabled={connectingDrive}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#d6cbbd] bg-white px-3 py-1.5 text-xs font-semibold text-[#1c1917] shadow-2xs hover:bg-[#f3efe9] disabled:opacity-50"
-              >
-                {connectingDrive && (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                )}
-                Sign in with Google Drive
-              </button>
-            )}
-            <span className="text-[11px] text-[#78716c]">
-              Uses least-privilege <code>drive.file</code> scope only.
-            </span>
-          </div>
-        )}
-      </div>
       </div>
 
       <div className="shrink-0 space-y-3 border-t border-[#e5dfd5] bg-white px-6 py-4">

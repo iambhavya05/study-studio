@@ -8,22 +8,26 @@ import {
 } from "@/lib/db";
 import { aiProvider } from "@/lib/ai/provider";
 import { errorResponse } from "@/lib/api-helpers";
+import { assertLiveSessionOwnership, withUserScope } from "@/lib/auth/guards";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  await connection();
-  const { id } = await context.params;
-  const data = getLiveSessionWithTurns(id);
-  if (!data) {
-    return NextResponse.json(
-      { error: "Live session not found." },
-      { status: 404 }
-    );
-  }
+  try {
+    await connection();
+    const { id } = await context.params;
+    return await withUserScope(req, ({ scope }) => {
+      assertLiveSessionOwnership(id, scope);
+      const data = getLiveSessionWithTurns(id);
+      if (!data) {
+        return NextResponse.json(
+          { error: "Live session not found." },
+          { status: 404 }
+        );
+      }
 
-  const subject = getSubject(data.session.subject_id);
+      const subject = getSubject(data.session.subject_id, scope);
   let systemPrompt = "";
   if (subject) {
     const allChunks = listChunksBySubject(subject.id);
@@ -44,7 +48,11 @@ export async function GET(
     });
   }
 
-  return NextResponse.json({ ...data, systemPrompt });
+      return NextResponse.json({ ...data, systemPrompt });
+    });
+  } catch (err) {
+    return errorResponse(err, 401);
+  }
 }
 
 export async function PATCH(
@@ -53,7 +61,9 @@ export async function PATCH(
 ) {
   try {
     const { id } = await context.params;
-    const body = (await req.json()) as {
+    return await withUserScope(req, async ({ scope }) => {
+      assertLiveSessionOwnership(id, scope);
+      const body = (await req.json()) as {
       actual_duration_sec?: number;
       drive_file_id?: string | null;
       drive_web_view_link?: string | null;
@@ -119,6 +129,7 @@ export async function PATCH(
       );
     }
     return NextResponse.json({ session: updated });
+    });
   } catch (err) {
     return errorResponse(err, 400);
   }

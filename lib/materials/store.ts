@@ -2,6 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import type Database from "better-sqlite3";
 import { AUDIO_DIR, getDb, newId, nowIso, UPLOAD_DIR } from "@/lib/db";
+import { extractYoutubeVideoId, formatTimestamp } from "@/lib/youtube";
+import {
+  getVideoWatchState,
+  listVideoWatchStatesBySubject,
+} from "@/lib/youtube-store";
+import { resolveSafeMediaPath } from "@/lib/media/store";
+import { recomputeIssueThreadStats } from "@/lib/current-affairs/calendar";
 import type { Chunk, Source, SourceType } from "@/lib/types";
 import type {
   EncodingStatus,
@@ -10,6 +17,7 @@ import type {
   StudyMaterial,
   StudyMaterialRow,
 } from "@/types/study-studio-v4";
+import type { VideoWatchState } from "@/types/study-studio-v5";
 
 const VALID_LANGUAGE_MODES = new Set<LanguageMode>([
   "bilingual",
@@ -67,10 +75,12 @@ export function normalizeEncodingStatus(value: unknown): EncodingStatus {
 
 interface StudyMaterialQueryRow extends StudyMaterialRow {
   live_chunk_count?: number;
+  source_ref?: string | null;
 }
 
 export function mapStudyMaterialRow(
-  row: StudyMaterialQueryRow
+  row: StudyMaterialQueryRow,
+  videoProgress?: VideoWatchState | null
 ): StudyMaterial {
   const chunkCount =
     typeof row.live_chunk_count === "number"
@@ -83,6 +93,8 @@ export function mapStudyMaterialRow(
     title: row.title,
     source_type: row.source_type,
     file_name: row.file_name ?? null,
+    source_ref: row.source_ref ?? row.file_name ?? null,
+    video_progress: videoProgress ?? null,
     chunk_count: chunkCount,
     is_active: Boolean(row.is_active),
     language_mode: normalizeLanguageMode(row.language_mode),
@@ -96,31 +108,49 @@ export function listMaterialsBySubject(subjectId: string): StudyMaterial[] {
   const rows = getDb()
     .prepare(
       `SELECT sm.*,
+         s.original_ref AS source_ref,
          (SELECT COUNT(*)
           FROM chunks c
           WHERE c.material_id = sm.id
              OR (c.material_id IS NULL AND c.source_id = sm.id)) AS live_chunk_count
        FROM study_materials sm
+       LEFT JOIN sources s ON s.id = sm.id
        WHERE sm.subject_id = ?
        ORDER BY sm.created_at ASC, sm.rowid ASC`
     )
     .all(subjectId) as StudyMaterialQueryRow[];
-  return rows.map(mapStudyMaterialRow);
+
+  const hasYoutube = rows.some((r) => r.source_type === "youtube");
+  const videoMap = new Map<string, VideoWatchState>();
+  if (hasYoutube) {
+    for (const vs of listVideoWatchStatesBySubject(subjectId)) {
+      videoMap.set(vs.material_id, vs);
+    }
+  }
+
+  return rows.map((row) =>
+    mapStudyMaterialRow(row, videoMap.get(row.id) ?? null)
+  );
 }
 
 export function getMaterial(id: string): StudyMaterial | null {
   const row = getDb()
     .prepare(
       `SELECT sm.*,
+         s.original_ref AS source_ref,
          (SELECT COUNT(*)
           FROM chunks c
           WHERE c.material_id = sm.id
              OR (c.material_id IS NULL AND c.source_id = sm.id)) AS live_chunk_count
        FROM study_materials sm
+       LEFT JOIN sources s ON s.id = sm.id
        WHERE sm.id = ?`
     )
     .get(id) as StudyMaterialQueryRow | undefined;
-  return row ? mapStudyMaterialRow(row) : null;
+  if (!row) return null;
+  const videoProgress =
+    row.source_type === "youtube" ? getVideoWatchState(row.id) : null;
+  return mapStudyMaterialRow(row, videoProgress);
 }
 
 export const INACTIVE_MATERIAL_AI_ERROR =
@@ -253,6 +283,51 @@ export interface ReplacementChunkInput {
   chapter_title: string;
   topic_title: string;
   content_markdown: string;
+  media_start_sec?: number | null;
+  media_end_sec?: number | null;
+}
+
+function handleVideoBookmarksBeforeDelete(
+  db: Database.Database,
+  params: {
+    subjectId: string;
+    materialId: string;
+    materialTitle: string;
+    keepUserAnnotations: boolean;
+    ts: string;
+  }
+) {
+  const { subjectId, materialId, materialTitle, keepUserAnnotations, ts } = params;
+  if (keepUserAnnotations) {
+    const bookmarks = db
+      .prepare(
+        `SELECT timestamp_sec, label, note_markdown
+         FROM video_bookmarks
+         WHERE material_id = ?
+         ORDER BY timestamp_sec ASC, created_at ASC`
+      )
+      .all(materialId) as {
+      timestamp_sec: number;
+      label: string;
+      note_markdown: string;
+    }[];
+
+    if (bookmarks.length > 0) {
+      const lines = bookmarks.map((b) => {
+        const stamp = formatTimestamp(b.timestamp_sec);
+        const note = b.note_markdown ? ` — ${b.note_markdown}` : "";
+        return `- **[${stamp}] ${b.label}**${note}`;
+      });
+      const body = `### Preserved Video Bookmarks (${materialTitle})\n\n${lines.join("\n")}`;
+      db.prepare(
+        `INSERT INTO notes (id, subject_id, chunk_id, note_type, content_markdown, image_path, created_at, updated_at)
+         VALUES (?, ?, NULL, 'manual', ?, NULL, ?, ?)`
+      ).run(newId(), subjectId, body, ts, ts);
+    }
+  }
+  db.prepare("DELETE FROM video_bookmarks WHERE material_id = ?").run(
+    materialId
+  );
 }
 
 function handleAnnotationsBeforeChunkDelete(
@@ -511,10 +586,13 @@ export interface ReplaceMaterialInput {
   languageMode: LanguageMode;
   encodingStatus: EncodingStatus;
   keepUserAnnotations: boolean;
+  durationSec?: number;
   chunks: {
     chapter_title: string;
     topic_title: string;
     content_markdown: string;
+    media_start_sec?: number | null;
+    media_end_sec?: number | null;
   }[];
 }
 
@@ -536,6 +614,8 @@ export function replaceMaterialContent(input: ReplaceMaterialInput): {
     chapter_title: c.chapter_title,
     topic_title: c.topic_title,
     content_markdown: c.content_markdown,
+    media_start_sec: c.media_start_sec ?? null,
+    media_end_sec: c.media_end_sec ?? null,
   }));
 
   let oldChunkIds: string[] = [];
@@ -598,6 +678,24 @@ export function replaceMaterialContent(input: ReplaceMaterialInput): {
     });
     orphanedNoteImages = annotationRes.orphanedNoteImages;
 
+    const oldVideoId =
+      existing.source_type === "youtube"
+        ? extractYoutubeVideoId(oldOriginalRef || "")
+        : null;
+    const newVideoId =
+      input.sourceType === "youtube"
+        ? extractYoutubeVideoId(input.originalRef || "")
+        : null;
+    if (input.sourceType !== "youtube" || oldVideoId !== newVideoId) {
+      handleVideoBookmarksBeforeDelete(db, {
+        subjectId: existing.subject_id,
+        materialId: input.materialId,
+        materialTitle: existing.title,
+        keepUserAnnotations: input.keepUserAnnotations,
+        ts,
+      });
+    }
+
     // Delete old chunks belonging to this material
     db.prepare(
       `DELETE FROM chunks
@@ -630,8 +728,9 @@ export function replaceMaterialContent(input: ReplaceMaterialInput): {
     const insertChunk = db.prepare(
       `INSERT INTO chunks (
          id, subject_id, source_id, material_id, chapter_title, topic_title,
-         order_index, content_markdown, status, scroll_progress, last_read_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unopened', 0, NULL)`
+         order_index, content_markdown, status, scroll_progress, last_read_at,
+         media_start_sec, media_end_sec
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unopened', 0, NULL, ?, ?)`
     );
 
     let orderIdx = startOrder;
@@ -644,7 +743,49 @@ export function replaceMaterialContent(input: ReplaceMaterialInput): {
         ch.chapter_title,
         ch.topic_title,
         orderIdx++,
-        ch.content_markdown
+        ch.content_markdown,
+        ch.media_start_sec ?? null,
+        ch.media_end_sec ?? null
+      );
+    }
+
+    if (input.sourceType === "youtube") {
+      const vid = newVideoId || "";
+      const dur =
+        typeof input.durationSec === "number" &&
+        Number.isFinite(input.durationSec) &&
+        input.durationSec > 0
+          ? input.durationSec
+          : 0;
+      if (oldVideoId && vid && oldVideoId === vid) {
+        db.prepare(
+          `UPDATE video_watch_states
+           SET video_url = ?, duration_sec = CASE WHEN duration_sec <= 0 THEN ? ELSE duration_sec END, updated_at = ?
+           WHERE material_id = ?`
+        ).run(input.originalRef, dur, ts, input.materialId);
+      } else {
+        db.prepare("DELETE FROM video_watch_states WHERE material_id = ?").run(
+          input.materialId
+        );
+        db.prepare(
+          `INSERT INTO video_watch_states (
+            material_id, subject_id, video_id, video_url, duration_sec,
+            last_position_sec, max_position_sec, watched_ranges_json,
+            watched_seconds, watch_percent, completed, playback_rate,
+            last_watched_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, 0, 0, '[]', 0, 0, 0, 1.0, NULL, ?)`
+        ).run(
+          input.materialId,
+          existing.subject_id,
+          vid,
+          input.originalRef,
+          dur,
+          ts
+        );
+      }
+    } else {
+      db.prepare("DELETE FROM video_watch_states WHERE material_id = ?").run(
+        input.materialId
       );
     }
 
@@ -714,6 +855,8 @@ export function deleteMaterial(
 
   let chunkIds: string[] = [];
   let orphanedNoteImages: string[] = [];
+  let orphanedMediaPaths: string[] = [];
+  let affectedCaThreadIds: string[] = [];
 
   const tx = db.transaction(() => {
     const chunkRows = db
@@ -726,6 +869,44 @@ export function deleteMaterial(
     chunkIds = chunkRows.map((c) => c.id);
     const chunkSet = new Set(chunkIds);
 
+    const caSourceRows = db
+      .prepare("SELECT id FROM ca_sources WHERE material_id = ?")
+      .all(id) as { id: string }[];
+    const caSourceIds = caSourceRows.map((r) => r.id);
+
+    const threadIdSet = new Set<string>();
+    if (caSourceIds.length > 0) {
+      const ph = caSourceIds.map(() => "?").join(",");
+      const tRows = db
+        .prepare(
+          `SELECT DISTINCT issue_thread_id FROM ca_entries WHERE ca_source_id IN (${ph}) AND issue_thread_id IS NOT NULL`
+        )
+        .all(...caSourceIds) as { issue_thread_id: string }[];
+      for (const r of tRows) threadIdSet.add(r.issue_thread_id);
+      db.prepare(`DELETE FROM ca_entries WHERE ca_source_id IN (${ph})`).run(
+        ...caSourceIds
+      );
+      db.prepare("DELETE FROM ca_sources WHERE material_id = ?").run(id);
+    }
+    if (chunkIds.length > 0) {
+      const phChunks = chunkIds.map(() => "?").join(",");
+      const tRows2 = db
+        .prepare(
+          `SELECT DISTINCT issue_thread_id FROM ca_entries WHERE chunk_id IN (${phChunks}) AND issue_thread_id IS NOT NULL`
+        )
+        .all(...chunkIds) as { issue_thread_id: string }[];
+      for (const r of tRows2) threadIdSet.add(r.issue_thread_id);
+      db.prepare(`DELETE FROM ca_entries WHERE chunk_id IN (${phChunks})`).run(
+        ...chunkIds
+      );
+    }
+    affectedCaThreadIds = Array.from(threadIdSet);
+
+    const mediaRows = db
+      .prepare("SELECT file_path FROM media_assets WHERE material_id = ?")
+      .all(id) as { file_path: string }[];
+    orphanedMediaPaths = mediaRows.map((r) => r.file_path);
+
     const annotationRes = handleAnnotationsBeforeChunkDelete(db, {
       subjectId: existing.subject_id,
       materialId: id,
@@ -733,6 +914,20 @@ export function deleteMaterial(
       keepUserAnnotations,
     });
     orphanedNoteImages = annotationRes.orphanedNoteImages;
+
+    handleVideoBookmarksBeforeDelete(db, {
+      subjectId: existing.subject_id,
+      materialId: id,
+      materialTitle: existing.title,
+      keepUserAnnotations,
+      ts,
+    });
+    db.prepare("DELETE FROM media_assets WHERE material_id = ?").run(id);
+    db.prepare(
+      "DELETE FROM notebook_source_links WHERE entity_type = 'material' AND entity_id = ?"
+    ).run(id);
+    db.prepare("DELETE FROM video_watch_states WHERE material_id = ?").run(id);
+    db.prepare("DELETE FROM objective_items WHERE material_id = ?").run(id);
 
     const subj = db
       .prepare("SELECT active_chunk_id FROM subjects WHERE id = ?")
@@ -770,11 +965,32 @@ export function deleteMaterial(
 
   tx();
 
+  for (const tid of affectedCaThreadIds) {
+    try {
+      recomputeIssueThreadStats(tid);
+      db.prepare(
+        "DELETE FROM ca_issue_threads WHERE id = ? AND entry_count <= 0"
+      ).run(tid);
+    } catch {
+      // Ignore thread stats cleanup failures
+    }
+  }
+
   // Post-commit filesystem cleanup
   cleanupAudioFilesForChunks(chunkIds);
   cleanupUploadFileIfUnused(existingSource?.original_ref);
   if (!keepUserAnnotations) {
     cleanupNoteImages(orphanedNoteImages);
+  }
+  for (const relPath of orphanedMediaPaths) {
+    const absPath = resolveSafeMediaPath(relPath);
+    if (absPath) {
+      try {
+        fs.rmSync(absPath, { force: true });
+      } catch {
+        // Ignore individual media cleanup failures
+      }
+    }
   }
 
   return { deleted: true, deletedChunkIds: chunkIds };

@@ -7,33 +7,53 @@ import {
   listChunksBySubject,
   listNotesBySubject,
   listSourcesBySubject,
+  LOCAL_GUEST_USER_ID,
   updateSubject,
 } from "@/lib/db";
 import { listMaterialsBySubject } from "@/lib/materials/store";
 import { listHighlights } from "@/lib/highlights/store";
+import {
+  listVideoBookmarksBySubject,
+  listVideoWatchStatesBySubject,
+} from "@/lib/youtube-store";
+import {
+  listObjectivesWithMetrics,
+  seedObjectivesFromSyllabus,
+} from "@/lib/objectives-store";
+import { listLinkedTracksForSubject } from "@/lib/tracks/queries";
 import { isValidDomain } from "@/lib/domains";
 import { errorResponse } from "@/lib/api-helpers";
+import { withSubjectAccess } from "@/lib/auth/guards";
+import { parseSyllabusText } from "@/lib/syllabus-parser";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  await connection();
-  const { id } = await context.params;
-  const subject = getSubject(id);
-  if (!subject) {
-    return NextResponse.json({ error: "Subject not found." }, { status: 404 });
+  try {
+    await connection();
+    const { id } = await context.params;
+    return await withSubjectAccess(req, id, ({ subject, scope }) =>
+      NextResponse.json({
+        subject,
+        sources: listSourcesBySubject(id),
+        chunks: listChunksBySubject(id),
+        anomalies: listAnomaliesBySubject(id),
+        notes: listNotesBySubject(id),
+        materials: listMaterialsBySubject(id),
+        highlights: listHighlights({ subjectId: id }),
+        videoStates: listVideoWatchStatesBySubject(id),
+        videoBookmarks: listVideoBookmarksBySubject(id),
+        objectives: listObjectivesWithMetrics(id),
+        linkedTracks: listLinkedTracksForSubject(
+          id,
+          scope ?? LOCAL_GUEST_USER_ID
+        ),
+      })
+    );
+  } catch (err) {
+    return errorResponse(err, 400);
   }
-
-  return NextResponse.json({
-    subject,
-    sources: listSourcesBySubject(id),
-    chunks: listChunksBySubject(id),
-    anomalies: listAnomaliesBySubject(id),
-    notes: listNotesBySubject(id),
-    materials: listMaterialsBySubject(id),
-    highlights: listHighlights({ subjectId: id }),
-  });
 }
 
 export async function PATCH(
@@ -42,46 +62,102 @@ export async function PATCH(
 ) {
   try {
     const { id } = await context.params;
-    const body = (await req.json()) as {
-      title?: string;
-      objective?: string;
-      domain_category?: string;
-      active_chunk_id?: string | null;
-    };
+    return await withSubjectAccess(req, id, async ({ subject, scope }) => {
+      const body = (await req.json()) as {
+        title?: string;
+        objective?: string;
+        domain_category?: string;
+        syllabus_text?: string | null;
+        autoBreakdownSyllabus?: boolean;
+        replaceExistingObjectives?: boolean;
+        useAi?: boolean;
+        active_chunk_id?: string | null;
+        active_objective_id?: string | null;
+      };
 
-    if (
-      body.domain_category !== undefined &&
-      !isValidDomain(body.domain_category)
-    ) {
-      return NextResponse.json(
-        { error: "Invalid domain category." },
-        { status: 400 }
-      );
-    }
+      if (
+        body.domain_category !== undefined &&
+        !isValidDomain(body.domain_category)
+      ) {
+        return NextResponse.json(
+          { error: "Invalid domain category." },
+          { status: 400 }
+        );
+      }
 
-    const updated = updateSubject(id, {
-      title: body.title,
-      objective: body.objective,
-      domain_category: body.domain_category,
-      active_chunk_id: body.active_chunk_id,
+      let nextSyllabusMetaJson: string | null | undefined = undefined;
+      let parsedBlueprint = null;
+      if (body.syllabus_text !== undefined) {
+        const trimmedSyllabus =
+          typeof body.syllabus_text === "string"
+            ? body.syllabus_text.trim()
+            : "";
+        if (!trimmedSyllabus) {
+          nextSyllabusMetaJson = null;
+        } else {
+          parsedBlueprint = await parseSyllabusText(trimmedSyllabus, {
+            subjectTitle: body.title ?? subject.title,
+            subjectObjective: body.objective ?? subject.objective,
+            domain: isValidDomain(body.domain_category)
+              ? body.domain_category
+              : subject.domain_category,
+            useAi: body.useAi === true,
+          });
+          nextSyllabusMetaJson = JSON.stringify(parsedBlueprint);
+        }
+      }
+
+      const updated = updateSubject(id, {
+        title: body.title,
+        objective: body.objective,
+        domain_category: body.domain_category,
+        syllabus_text: body.syllabus_text,
+        ...(nextSyllabusMetaJson !== undefined
+          ? { syllabus_meta_json: nextSyllabusMetaJson }
+          : {}),
+        active_chunk_id: body.active_chunk_id,
+        active_objective_id: body.active_objective_id,
+      });
+      if (!updated) {
+        return NextResponse.json({ error: "Subject not found." }, { status: 404 });
+      }
+
+      if (
+        parsedBlueprint &&
+        parsedBlueprint.parts.length > 0 &&
+        body.autoBreakdownSyllabus === true
+      ) {
+        seedObjectivesFromSyllabus(id, parsedBlueprint, {
+          replaceExisting: body.replaceExistingObjectives === true,
+        });
+      }
+
+      const freshSubject = getSubject(id, scope) ?? updated;
+      return NextResponse.json({
+        subject: freshSubject,
+        objectives: listObjectivesWithMetrics(id),
+        syllabusBlueprint: parsedBlueprint,
+      });
     });
-    if (!updated) {
-      return NextResponse.json({ error: "Subject not found." }, { status: 404 });
-    }
-    return NextResponse.json({ subject: updated });
   } catch (err) {
     return errorResponse(err, 400);
   }
 }
 
 export async function DELETE(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const { id } = await context.params;
-  const ok = deleteSubject(id);
-  if (!ok) {
-    return NextResponse.json({ error: "Subject not found." }, { status: 404 });
+  try {
+    const { id } = await context.params;
+    return await withSubjectAccess(req, id, () => {
+      const ok = deleteSubject(id);
+      if (!ok) {
+        return NextResponse.json({ error: "Subject not found." }, { status: 404 });
+      }
+      return NextResponse.json({ ok: true });
+    });
+  } catch (err) {
+    return errorResponse(err, 400);
   }
-  return NextResponse.json({ ok: true });
 }

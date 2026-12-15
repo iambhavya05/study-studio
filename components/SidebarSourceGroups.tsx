@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   Circle,
+  Film,
   Search,
   ShieldAlert,
   SlidersHorizontal,
@@ -14,6 +15,7 @@ import {
 } from "lucide-react";
 import type { Chunk, ChunkStatus } from "@/lib/types";
 import type { EncodingStatus, StudyMaterial } from "@/types/study-studio-v4";
+import type { MaterialProgressSummary } from "@/types/study-studio-v5";
 
 export type SidebarChunk = Chunk & { material_id?: string | null };
 
@@ -24,6 +26,7 @@ export interface SidebarSourceGroupsProps {
   onSelectChunk: (chunkId: string) => void;
   onOpenMaterialManager: () => void;
   isReaderView?: boolean;
+  materialProgressMap?: Record<string, MaterialProgressSummary>;
 }
 
 const STATUS_META: Record<
@@ -109,6 +112,7 @@ export function SidebarSourceGroups({
   onSelectChunk,
   onOpenMaterialManager,
   isReaderView = true,
+  materialProgressMap,
 }: SidebarSourceGroupsProps) {
   const [filterQuery, setFilterQuery] = useState("");
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(
@@ -279,6 +283,8 @@ export function SidebarSourceGroups({
               const containsActive = group.chapters.some((ch) =>
                 ch.items.some((item) => item.id === activeChunkId)
               );
+              const matProgress = materialProgressMap?.[group.id];
+              const isYoutube = group.material?.source_type === "youtube";
 
               return (
                 <section
@@ -312,14 +318,26 @@ export function SidebarSourceGroups({
                         group.isActiveMaterial ? "bg-[#0f766e]" : "bg-[#a8a29e]"
                       }`}
                     />
+                    {isYoutube && (
+                      <Film
+                        className="h-3 w-3 shrink-0 text-[#9a3412]"
+                        aria-hidden="true"
+                      />
+                    )}
                     <span className="min-w-0 flex-1 truncate text-xs font-semibold text-[#1c1917]">
                       {group.title}
                     </span>
-                    <span
-                      className={`shrink-0 rounded border px-1 py-0.2 text-[9px] font-medium ${encodingMeta.className}`}
-                    >
-                      {encodingMeta.label}
-                    </span>
+                    {isYoutube && matProgress && matProgress.videoDurationSec > 0 ? (
+                      <span className="shrink-0 rounded border border-amber-200 bg-amber-50 px-1 py-0.2 text-[9px] font-medium tabular-nums text-amber-900">
+                        {matProgress.videoWatchPercent}% watched
+                      </span>
+                    ) : (
+                      <span
+                        className={`shrink-0 rounded border px-1 py-0.2 text-[9px] font-medium ${encodingMeta.className}`}
+                      >
+                        {encodingMeta.label}
+                      </span>
+                    )}
                     <span className="shrink-0 rounded bg-[#e5dfd5]/70 px-1.5 py-0.2 text-[10px] font-medium text-[#44403c]">
                       {normalizedQuery ? group.filteredCount : group.totalCount}
                     </span>

@@ -9,14 +9,22 @@ import {
 import { isValidAIProvider } from "@/lib/ai/models";
 import { isValidLanguageMode } from "@/lib/domains";
 import { errorResponse } from "@/lib/api-helpers";
+import { withUserScope } from "@/lib/auth/guards";
 
-export async function GET() {
-  await connection();
-  return NextResponse.json(getPublicSettings());
+export async function GET(req: NextRequest) {
+  try {
+    await connection();
+    return await withUserScope(req, ({ scope }) =>
+      NextResponse.json(getPublicSettings(scope))
+    );
+  } catch (err) {
+    return errorResponse(err, 401);
+  }
 }
 
 export async function PUT(req: NextRequest) {
   try {
+    return await withUserScope(req, async ({ scope }) => {
     const body = (await req.json()) as {
       aiProvider?: string;
       apiKey?: string;
@@ -25,9 +33,6 @@ export async function PUT(req: NextRequest) {
       aiModel?: string;
       localBaseUrl?: string;
       defaultLanguage?: string;
-      googleOauthClientId?: string;
-      driveConnectedEmail?: string;
-      clearDriveConnection?: boolean;
     };
 
     const targetProvider = isValidAIProvider(body.aiProvider)
@@ -41,28 +46,32 @@ export async function PUT(req: NextRequest) {
           { status: 400 }
         );
       }
-      setSetting("ai_provider", targetProvider);
+      setSetting("ai_provider", targetProvider, scope);
     }
 
-    const activeProv = targetProvider || getPublicSettings().aiProvider;
+    const activeProv = targetProvider || getPublicSettings(scope).aiProvider;
 
     if (body.clearProviderKey && isValidAIProvider(body.clearProviderKey)) {
-      deleteSetting(getProviderKeySettingName(body.clearProviderKey));
+      deleteSetting(getProviderKeySettingName(body.clearProviderKey), scope);
     } else if (body.clearApiKey) {
-      deleteSetting(getProviderKeySettingName(activeProv));
+      deleteSetting(getProviderKeySettingName(activeProv), scope);
     } else if (
       typeof body.apiKey === "string" &&
       body.apiKey.trim().length > 0
     ) {
-      setSetting(getProviderKeySettingName(activeProv), body.apiKey.trim());
+      setSetting(
+        getProviderKeySettingName(activeProv),
+        body.apiKey.trim(),
+        scope
+      );
     }
 
     if (typeof body.localBaseUrl === "string") {
-      setSetting("local_base_url", body.localBaseUrl.trim());
+      setSetting("local_base_url", body.localBaseUrl.trim(), scope);
     }
 
     if (typeof body.aiModel === "string" && body.aiModel.trim().length > 0) {
-      setSetting("ai_model", body.aiModel.trim());
+      setSetting("ai_model", body.aiModel.trim(), scope);
     }
 
     if (body.defaultLanguage !== undefined) {
@@ -72,20 +81,11 @@ export async function PUT(req: NextRequest) {
           { status: 400 }
         );
       }
-      setSetting("default_language", body.defaultLanguage);
+      setSetting("default_language", body.defaultLanguage, scope);
     }
 
-    if (typeof body.googleOauthClientId === "string") {
-      setSetting("google_oauth_client_id", body.googleOauthClientId.trim());
-    }
-
-    if (body.clearDriveConnection) {
-      deleteSetting("drive_connected_email");
-    } else if (typeof body.driveConnectedEmail === "string") {
-      setSetting("drive_connected_email", body.driveConnectedEmail.trim());
-    }
-
-    return NextResponse.json(getPublicSettings());
+    return NextResponse.json(getPublicSettings(scope));
+    });
   } catch (err) {
     return errorResponse(err, 400);
   }

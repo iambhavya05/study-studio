@@ -7,21 +7,26 @@ import {
   useRef,
   useState,
 } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
+  ArrowLeft,
   BarChart3,
   BookOpen,
+  CalendarDays,
   Camera,
   Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Compass,
   Edit3,
   FilePlus2,
   FileText,
   GraduationCap,
   Highlighter,
+  Image as ImageIcon,
   Layers,
   Lightbulb,
   Loader2,
@@ -30,12 +35,15 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Radio,
   RotateCcw,
   Scale,
   ScanText,
   Send,
+  Settings2,
   SlidersHorizontal,
   Sparkles,
+  Target,
   Trash2,
 } from "lucide-react";
 import { TopBar } from "./TopBar";
@@ -52,6 +60,16 @@ import { LiveVoiceDrawer } from "./LiveVoiceDrawer";
 import { InterviewSimulator } from "./InterviewSimulator";
 import { SidebarSourceGroups } from "./SidebarSourceGroups";
 import { StudyMaterialManagerDrawer } from "./StudyMaterialManagerDrawer";
+import { YouTubeStudyPlayer } from "./YouTubeStudyPlayer";
+import { JourneyPlannerView } from "./JourneyPlannerView";
+import { MediaGalleryPanel } from "./MediaGalleryPanel";
+import { StudioContentManager } from "./StudioContentManager";
+import { ChunkDwellTracker } from "./ChunkDwellTracker";
+import { SocraticTutorDrawer } from "./SocraticTutorDrawer";
+import { LiveLectureRecorder } from "./LiveLectureRecorder";
+import { CurrentAffairsCalendarView } from "./CurrentAffairsCalendarView";
+import { CaTestGeneratorModal } from "./CaTestGeneratorModal";
+import { computeSubjectProgress } from "@/lib/progress";
 import {
   VisualizeSplitButton,
   type VisualizeRunParams,
@@ -60,6 +78,26 @@ import { VisualRegenerateBar } from "./VisualRegenerateBar";
 import { VibgyorHighlightToolbar } from "./VibgyorHighlightToolbar";
 import { HighlightPopover } from "./HighlightPopover";
 import { HighlightsBrowser } from "./HighlightsBrowser";
+import { ExamSidebar } from "./exam/ExamSidebar";
+import { ProvenanceReader } from "./exam/ProvenanceReader";
+import { RightExamTools } from "./exam/RightExamTools";
+import { NextBestActionBar } from "./exam/NextBestActionBar";
+import { NlsatMockRunner } from "./exam/NlsatMockRunner";
+import { ExamAnalyticsDashboard } from "./exam/ExamAnalyticsDashboard";
+import { BlueprintSetupModal } from "./exam/BlueprintSetupModal";
+import { useActiveTimeTracker } from "@/hooks/useActiveTimeTracker";
+import type {
+  ConfidenceLevel,
+  ErrorCategory,
+  ExamProfile,
+  LearningNode,
+  NextBestAction,
+  NextBestActionItem,
+  NodeEdge,
+  ProvenanceBlock,
+  TimeActivityType,
+  VerifiedMCQDraft,
+} from "@/lib/exam/types";
 import {
   applyHighlightsToDom,
   createHighlightAnchorFromRange,
@@ -69,6 +107,7 @@ import { DOMAIN_MAP, LANGUAGE_MODES, LANGUAGE_MODE_MAP } from "@/lib/domains";
 import type {
   Anomaly,
   AppSettings,
+  BloomLevel,
   Chunk,
   ChunkStatus,
   DoubtMessage,
@@ -87,15 +126,31 @@ import type {
   VibgyorColor,
   VisualizePreset,
 } from "@/types/study-studio-v4";
+import type { LinkedTrackBreadcrumb } from "@/lib/tracks/queries";
+import type {
+  KnowledgeGap,
+  ObjectiveWithMetrics,
+  UserProfile,
+  VideoBookmark,
+  VideoWatchState,
+} from "@/types/study-studio-v5";
+import type { CaTestFilter } from "@/types/study-studio-v6";
 
 type CompanionTab =
   | "explanations"
   | "visuals"
+  | "media"
   | "doubts"
   | "notes"
   | "anomalies";
 type MainView =
   | "reader"
+  | "mock_simulator"
+  | "mistake_notebook"
+  | "analytics_time"
+  | "calendar"
+  | "journey"
+  | "studio"
   | "evaluate"
   | "dashboard"
   | "subject_anomalies"
@@ -114,7 +169,13 @@ interface StudyWorkspaceProps {
   initialSettings: AppSettings;
   initialMaterials?: StudyMaterial[];
   initialHighlights?: HighlightRecord[];
+  initialVideoStates?: VideoWatchState[];
+  initialVideoBookmarks?: VideoBookmark[];
+  initialObjectives?: ObjectiveWithMetrics[];
+  initialLinkedTracks?: LinkedTrackBreadcrumb[];
   requestedChunkId?: string;
+  initialUser?: UserProfile | null;
+  userCount?: number;
 }
 
 export function StudyWorkspace({
@@ -128,7 +189,13 @@ export function StudyWorkspace({
   initialSettings,
   initialMaterials = [],
   initialHighlights = [],
+  initialVideoStates = [],
+  initialVideoBookmarks = [],
+  initialObjectives = [],
+  initialLinkedTracks = [],
   requestedChunkId,
+  initialUser,
+  userCount,
 }: StudyWorkspaceProps) {
   const router = useRouter();
 
@@ -139,6 +206,33 @@ export function StudyWorkspace({
     useState<StudyMaterial[]>(initialMaterials);
   const [highlights, setHighlights] =
     useState<HighlightRecord[]>(initialHighlights);
+  const [videoStates, setVideoStates] =
+    useState<VideoWatchState[]>(initialVideoStates);
+  const [videoBookmarks, setVideoBookmarks] =
+    useState<VideoBookmark[]>(initialVideoBookmarks);
+  const [objectives, setObjectives] =
+    useState<ObjectiveWithMetrics[]>(initialObjectives);
+  const [linkedTracks, setLinkedTracks] =
+    useState<LinkedTrackBreadcrumb[]>(initialLinkedTracks);
+  const [videoSeekRequest, setVideoSeekRequest] = useState<{
+    seconds: number;
+    nonce: number;
+  } | null>(null);
+  const [videoPlayerCollapsed, setVideoPlayerCollapsed] = useState(false);
+  const [videoSuggestedChunkId, setVideoSuggestedChunkId] = useState<
+    string | null
+  >(null);
+  const [evaluatePrefill, setEvaluatePrefill] = useState<{
+    chunkIds: string[];
+    bloomLevels: BloomLevel[];
+    title?: string;
+    nonce: number;
+  } | null>(null);
+  const [interviewPrefill, setInterviewPrefill] = useState<{
+    chunkIds: string[];
+    bloomLevels: BloomLevel[];
+    nonce: number;
+  } | null>(null);
   const [subjectAnomalies, setSubjectAnomalies] =
     useState<Anomaly[]>(initialAnomalies);
   const [subjectNotes, setSubjectNotes] = useState<Note[]>(initialNotes);
@@ -158,6 +252,15 @@ export function StudyWorkspace({
   const [liveVoiceOpen, setLiveVoiceOpen] = useState(false);
   const [activeTtsParaIdx, setActiveTtsParaIdx] = useState<number | null>(null);
   const [settings, setSettings] = useState<AppSettings>(initialSettings);
+  const [mediaRefreshNonce, setMediaRefreshNonce] = useState(0);
+  const [companionRefreshNonce, setCompanionRefreshNonce] = useState(0);
+  const [showDwellHeatmap, setShowDwellHeatmap] = useState(true);
+  const [tutorOpen, setTutorOpen] = useState(false);
+  const [tutorInitialPrompt, setTutorInitialPrompt] = useState<string | null>(
+    null
+  );
+  const [lectureRecorderOpen, setLectureRecorderOpen] = useState(false);
+  const [gapRefreshNonce, setGapRefreshNonce] = useState(0);
 
   // Active chunk selection
   const initialActiveId = useMemo(() => {
@@ -190,7 +293,15 @@ export function StudyWorkspace({
 
   // Layout & modals
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [mainView, setMainView] = useState<MainView>("reader");
+  const [mainView, setMainView] = useState<MainView>(
+    !requestedChunkId && initialSubject.subject_mode === "current_affairs"
+      ? "calendar"
+      : "reader"
+  );
+  const [caCalendarNonce, setCaCalendarNonce] = useState(0);
+  const [caTestOpen, setCaTestOpen] = useState(false);
+  const [caTestPrefill, setCaTestPrefill] =
+    useState<Partial<CaTestFilter> | null>(null);
   const [companionTab, setCompanionTab] =
     useState<CompanionTab>("explanations");
   const [mobilePane, setMobilePane] = useState<MobilePane>("reader");
@@ -231,6 +342,39 @@ export function StudyWorkspace({
     initialSettings.defaultLanguage || "english"
   );
 
+  // Objective-First Exam OS state
+  const [examProfile, setExamProfile] = useState<ExamProfile | null>(null);
+  const [examNodes, setExamNodes] = useState<LearningNode[]>([]);
+  const [examEdges, setExamEdges] = useState<NodeEdge[]>([]);
+  const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
+  const [nodeProvenanceBlocks, setNodeProvenanceBlocks] = useState<ProvenanceBlock[]>([]);
+  const [nextBestPlan, setNextBestPlan] = useState<NextBestAction | null>(null);
+  const [timeByNode, setTimeByNode] = useState<Record<string, number>>({});
+  const [blueprintSetupOpen, setBlueprintSetupOpen] = useState(false);
+  const [showNodeProvenance, setShowNodeProvenance] = useState(false);
+  const [voicePreset, setVoicePreset] = useState<"standard" | "teach_to_master">(
+    "standard"
+  );
+  const [testOutLoadingNode, setTestOutLoadingNode] = useState<LearningNode | null>(
+    null
+  );
+  const [testOutSession, setTestOutSession] = useState<{
+    evaluationId: string;
+    node: LearningNode;
+    questions: Array<VerifiedMCQDraft & { questionId: string }>;
+    selectedOptions: Record<string, number>;
+    confidenceByQ: Record<string, ConfidenceLevel>;
+    errorByQ: Record<string, ErrorCategory>;
+    questionStartedMs: number;
+    submitting: boolean;
+    result: null | {
+      passedTestOut: boolean;
+      scorePct: number;
+      dangerousMisconceptions: number;
+      fsrsState: string;
+    };
+  } | null>(null);
+
   // Sync state when server props update under Next.js <Activity>
   const [prevInitialProps, setPrevInitialProps] = useState({
     initialSubject,
@@ -243,6 +387,9 @@ export function StudyWorkspace({
     initialSettings,
     initialMaterials,
     initialHighlights,
+    initialVideoStates,
+    initialVideoBookmarks,
+    initialObjectives,
     requestedChunkId,
   });
 
@@ -257,6 +404,9 @@ export function StudyWorkspace({
     prevInitialProps.initialSettings !== initialSettings ||
     prevInitialProps.initialMaterials !== initialMaterials ||
     prevInitialProps.initialHighlights !== initialHighlights ||
+    prevInitialProps.initialVideoStates !== initialVideoStates ||
+    prevInitialProps.initialVideoBookmarks !== initialVideoBookmarks ||
+    prevInitialProps.initialObjectives !== initialObjectives ||
     prevInitialProps.requestedChunkId !== requestedChunkId
   ) {
     setPrevInitialProps({
@@ -270,6 +420,9 @@ export function StudyWorkspace({
       initialSettings,
       initialMaterials,
       initialHighlights,
+      initialVideoStates,
+      initialVideoBookmarks,
+      initialObjectives,
       requestedChunkId,
     });
     if (prevInitialProps.initialSubject !== initialSubject) {
@@ -283,6 +436,15 @@ export function StudyWorkspace({
     }
     if (prevInitialProps.initialHighlights !== initialHighlights) {
       setHighlights(initialHighlights);
+    }
+    if (prevInitialProps.initialVideoStates !== initialVideoStates) {
+      setVideoStates(initialVideoStates);
+    }
+    if (prevInitialProps.initialVideoBookmarks !== initialVideoBookmarks) {
+      setVideoBookmarks(initialVideoBookmarks);
+    }
+    if (prevInitialProps.initialObjectives !== initialObjectives) {
+      setObjectives(initialObjectives);
     }
     if (prevInitialProps.initialChunks !== initialChunks) {
       setChunks(initialChunks);
@@ -392,6 +554,53 @@ export function StudyWorkspace({
     return matId ? materialMap[matId] : undefined;
   }, [activeChunk, materialMap]);
 
+  const videoStateMap = useMemo(() => {
+    const map: Record<string, VideoWatchState> = {};
+    for (const vs of videoStates) {
+      map[vs.material_id] = vs;
+    }
+    return map;
+  }, [videoStates]);
+
+  const activeVideoMaterialId = useMemo(() => {
+    if (!activeChunk || activeChunk.source_type !== "youtube") return null;
+    return activeChunk.material_id || activeChunk.source_id;
+  }, [activeChunk]);
+
+  const activeVideoState = useMemo(() => {
+    if (!activeVideoMaterialId) return null;
+    return (
+      videoStateMap[activeVideoMaterialId] ||
+      activeChunkMaterial?.video_progress ||
+      null
+    );
+  }, [activeVideoMaterialId, videoStateMap, activeChunkMaterial]);
+
+  const activeVideoUrl = useMemo(() => {
+    if (!activeChunk || activeChunk.source_type !== "youtube") return "";
+    const src = sources.find((s) => s.id === activeChunk.source_id);
+    return (
+      activeVideoState?.video_url ||
+      activeChunkMaterial?.source_ref ||
+      src?.original_ref ||
+      ""
+    );
+  }, [activeChunk, activeVideoState, activeChunkMaterial, sources]);
+
+  const activeVideoBookmarks = useMemo(() => {
+    if (!activeVideoMaterialId) return [];
+    return videoBookmarks.filter(
+      (bm) => bm.material_id === activeVideoMaterialId
+    );
+  }, [videoBookmarks, activeVideoMaterialId]);
+
+  const videoSuggestedChunk = useMemo(() => {
+    if (!videoSuggestedChunkId || videoSuggestedChunkId === activeChunkId) {
+      return null;
+    }
+    return chunks.find((c) => c.id === videoSuggestedChunkId) || null;
+  }, [videoSuggestedChunkId, activeChunkId, chunks]);
+
   const isActiveChunkMaterialEnabled = activeChunkMaterial
     ? activeChunkMaterial.is_active
     : true;
@@ -412,15 +621,20 @@ export function StudyWorkspace({
     );
   }, [highlights, selectedHighlightPopover]);
 
+  const subjectProgress = useMemo(
+    () => computeSubjectProgress(chunks, materials, videoStates),
+    [chunks, materials, videoStates]
+  );
+
   const progressStats = useMemo(() => {
-    const total = chunks.length;
-    const consumed = chunks.filter(
-      (c) => c.status === "supposedly_consumed" || c.status === "verified"
-    ).length;
-    const verified = chunks.filter((c) => c.status === "verified").length;
-    const pct = total > 0 ? Math.round((consumed / total) * 100) : 0;
-    return { total, consumed, verified, pct };
-  }, [chunks]);
+    return {
+      total: subjectProgress.totalChunks,
+      consumed:
+        subjectProgress.consumedChunks + subjectProgress.verifiedChunks,
+      verified: subjectProgress.verifiedChunks,
+      pct: subjectProgress.studyPercent,
+    };
+  }, [subjectProgress]);
 
   const domain = DOMAIN_MAP[subject.domain_category] || DOMAIN_MAP.other;
 
@@ -483,6 +697,10 @@ export function StudyWorkspace({
         notes: Note[];
         materials?: StudyMaterial[];
         highlights?: HighlightRecord[];
+        videoStates?: VideoWatchState[];
+        videoBookmarks?: VideoBookmark[];
+        objectives?: ObjectiveWithMetrics[];
+        linkedTracks?: LinkedTrackBreadcrumb[];
       };
       setSubject(data.subject);
       setSources(data.sources);
@@ -491,6 +709,10 @@ export function StudyWorkspace({
       setSubjectNotes(data.notes);
       if (data.materials) setMaterials(data.materials);
       if (data.highlights) setHighlights(data.highlights);
+      if (data.videoStates) setVideoStates(data.videoStates);
+      if (data.videoBookmarks) setVideoBookmarks(data.videoBookmarks);
+      if (data.objectives) setObjectives(data.objectives);
+      if (data.linkedTracks) setLinkedTracks(data.linkedTracks);
       setActiveChunkId((curr) => {
         if (curr && data.chunks.some((c) => c.id === curr)) return curr;
         return data.subject.active_chunk_id || data.chunks[0]?.id || null;
@@ -546,7 +768,7 @@ export function StudyWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [activeChunkId]);
+  }, [activeChunkId, companionRefreshNonce]);
 
   // Sync active TTS paragraph highlight inside reader
   useEffect(() => {
@@ -643,6 +865,166 @@ export function StudyWorkspace({
       });
     },
     [chunks]
+  );
+
+  const handleVideoStateUpdated = useCallback((next: VideoWatchState) => {
+    setVideoStates((prev) => {
+      const idx = prev.findIndex((v) => v.material_id === next.material_id);
+      if (idx === -1) return [next, ...prev];
+      const copy = [...prev];
+      copy[idx] = next;
+      return copy;
+    });
+    setMaterials((prev) =>
+      prev.map((m) =>
+        m.id === next.material_id ? { ...m, video_progress: next } : m
+      )
+    );
+  }, []);
+
+  const handleVideoTimeTick = useCallback(
+    (currentSec: number) => {
+      if (!activeVideoMaterialId) return;
+      const matchingChunk = chunks.find((c) => {
+        const matId = c.material_id || c.source_id;
+        if (matId !== activeVideoMaterialId) return false;
+        if (
+          typeof c.media_start_sec === "number" &&
+          typeof c.media_end_sec === "number" &&
+          c.media_end_sec > c.media_start_sec
+        ) {
+          return (
+            currentSec >= c.media_start_sec && currentSec < c.media_end_sec
+          );
+        }
+        return false;
+      });
+      if (matchingChunk && matchingChunk.id !== activeChunkId) {
+        setVideoSuggestedChunkId(matchingChunk.id);
+      } else {
+        setVideoSuggestedChunkId(null);
+      }
+    },
+    [activeVideoMaterialId, chunks, activeChunkId]
+  );
+
+  const handleSetActiveObjective = useCallback(
+    async (objectiveId: string | null) => {
+      setSubject((prev) => ({ ...prev, active_objective_id: objectiveId }));
+      const res = await fetch(`/api/subjects/${subject.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ active_objective_id: objectiveId }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { subject: Subject };
+        setSubject(data.subject);
+      }
+    },
+    [subject.id]
+  );
+
+  const handleTestObjective = useCallback(
+    (chunkIds: string[], bloomLevel: BloomLevel, title: string) => {
+      setEvaluatePrefill({
+        chunkIds,
+        bloomLevels: [bloomLevel],
+        title: `${title} — Assessment`,
+        nonce: Date.now(),
+      });
+      setEvaluateSubMode("written");
+      setSelectedEvaluationId(null);
+      switchMainView("evaluate", "reader");
+    },
+    [switchMainView]
+  );
+
+  const handleSimulateObjective = useCallback(
+    (chunkIds: string[], bloomLevel: BloomLevel) => {
+      setInterviewPrefill({
+        chunkIds,
+        bloomLevels: [bloomLevel],
+        nonce: Date.now(),
+      });
+      setEvaluateSubMode("interview");
+      setSelectedSessionId(null);
+      switchMainView("evaluate", "reader");
+    },
+    [switchMainView]
+  );
+
+  const jumpToChunkAndSeek = useCallback(
+    (chunkId: string, seekSec?: number) => {
+      setVideoSuggestedChunkId(null);
+      void selectChunk(chunkId);
+      if (typeof seekSec === "number" && Number.isFinite(seekSec) && seekSec >= 0) {
+        setVideoSeekRequest({ seconds: seekSec, nonce: Date.now() });
+      }
+    },
+    [selectChunk]
+  );
+
+  const handleLaunchTutorForGap = useCallback(
+    (gap: KnowledgeGap) => {
+      if (gap.chunk_id) {
+        void selectChunk(gap.chunk_id);
+      }
+      setTutorInitialPrompt(
+        `Let's practice and diagnose this knowledge gap: ${gap.concept_label}`
+      );
+      setTutorOpen(true);
+    },
+    [selectChunk]
+  );
+
+  const handleMiniQuizForGap = useCallback(
+    (gap: KnowledgeGap) => {
+      const targetIds = gap.chunk_id
+        ? [gap.chunk_id]
+        : chunks.slice(0, 3).map((c) => c.id);
+      if (targetIds.length === 0) {
+        showError("Ingest or enable a chunk before launching a mini-quiz.");
+        return;
+      }
+      handleTestObjective(targetIds, "apply", gap.concept_label);
+    },
+    [chunks, handleTestObjective, showError]
+  );
+
+  const handleExplainGap = useCallback(
+    (gap: KnowledgeGap) => {
+      const cid = gap.chunk_id || activeChunkId;
+      if (!cid) {
+        showError("No chunk linked to this knowledge gap.");
+        return;
+      }
+      void selectChunk(cid);
+      void fetch(`/api/chunks/${cid}/explain`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          selected_text: gap.concept_label,
+          language_mode: explainLang,
+        }),
+      })
+        .then(async (res) => {
+          const data = await res.json();
+          if (!res.ok) {
+            if (data.code === "MISSING_API_KEY") {
+              setSettingsOpen(true);
+              return;
+            }
+            throw new Error(data.error || "Failed to explain gap.");
+          }
+          setCompanionRefreshNonce((n) => n + 1);
+          setCompanionTab("explanations");
+          setMobilePane("companion");
+        })
+        .catch((err) => {
+          showError(err instanceof Error ? err.message : "Failed to explain gap.");
+        });
+    },
+    [activeChunkId, explainLang, selectChunk, showError]
   );
 
   // Continuous debounced scroll progress autosave
@@ -900,7 +1282,12 @@ export function StudyWorkspace({
   }
 
   // Highlight -> Explain Simply
-  async function handleExplainText(chunkId: string, selectedText: string) {
+  async function handleExplainText(
+    chunkId: string,
+    selectedText: string,
+    overrideLang?: LanguageMode,
+    customPrompt?: string
+  ) {
     setExplaining(true);
     try {
       const res = await fetch(`/api/chunks/${chunkId}/explain`, {
@@ -908,7 +1295,8 @@ export function StudyWorkspace({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           selected_text: selectedText,
-          language_mode: explainLang,
+          language_mode: overrideLang || explainLang,
+          ...(customPrompt ? { custom_prompt: customPrompt } : {}),
         }),
       });
       const data = await res.json();
@@ -989,6 +1377,315 @@ export function StudyWorkspace({
     } finally {
       setVisualizing(false);
     }
+  }
+
+  const activeExamNode = useMemo(
+    () => examNodes.find((n) => n.id === activeNodeId) ?? null,
+    [examNodes, activeNodeId]
+  );
+
+  const loadProvenanceBlocks = useCallback(async (nodeId: string | null) => {
+    if (!nodeId) {
+      setNodeProvenanceBlocks([]);
+      return;
+    }
+    try {
+      const res = await fetch(
+        `/api/exam/ingest-map?nodeId=${encodeURIComponent(nodeId)}`,
+        { cache: "no-store" }
+      );
+      if (res.ok) {
+        const data = (await res.json()) as { blocks?: ProvenanceBlock[] };
+        setNodeProvenanceBlocks(data.blocks ?? []);
+      }
+    } catch {
+      // ignore non-critical provenance fetch error
+    }
+  }, []);
+
+  const refreshExamData = useCallback(
+    async (profileIdOverride?: string) => {
+      try {
+        const bpRes = await fetch("/api/exam/blueprint", { cache: "no-store" });
+        if (!bpRes.ok) return;
+        const bpData = (await bpRes.json()) as {
+          activeProfile?: ExamProfile | null;
+          profiles?: ExamProfile[];
+        };
+        const chosenProfile =
+          (profileIdOverride
+            ? bpData.profiles?.find((p) => p.id === profileIdOverride)
+            : null) ||
+          bpData.activeProfile ||
+          bpData.profiles?.[0] ||
+          null;
+        if (!chosenProfile) return;
+        setExamProfile(chosenProfile);
+
+        const [nodesRes, plannerRes, timeRes] = await Promise.all([
+          fetch(
+            `/api/exam/nodes?examProfileId=${encodeURIComponent(chosenProfile.id)}`,
+            { cache: "no-store" }
+          ),
+          fetch(
+            `/api/exam/planner?examProfileId=${encodeURIComponent(chosenProfile.id)}`,
+            { cache: "no-store" }
+          ),
+          fetch(
+            `/api/exam/time?examProfileId=${encodeURIComponent(chosenProfile.id)}`,
+            { cache: "no-store" }
+          ),
+        ]);
+
+        let nextNodes: LearningNode[] = [];
+        if (nodesRes.ok) {
+          const nData = (await nodesRes.json()) as {
+            nodes?: LearningNode[];
+            edges?: NodeEdge[];
+          };
+          nextNodes = nData.nodes ?? [];
+          setExamNodes(nextNodes);
+          setExamEdges(nData.edges ?? []);
+        }
+
+        let suggestedNodeId: string | null = null;
+        if (plannerRes.ok) {
+          const pData = (await plannerRes.json()) as NextBestAction;
+          setNextBestPlan(pData);
+          suggestedNodeId = pData.primary_action?.node?.id ?? null;
+        }
+
+        if (timeRes.ok) {
+          const tData = (await timeRes.json()) as {
+            by_node_minutes?: Record<string, number>;
+            byNodeMinutes?: Record<string, number>;
+          };
+          const nodeMins = tData.by_node_minutes ?? tData.byNodeMinutes;
+          if (nodeMins) {
+            setTimeByNode(nodeMins);
+          }
+        }
+
+        const resolvedActiveId =
+          activeNodeId && nextNodes.some((n) => n.id === activeNodeId)
+            ? activeNodeId
+            : suggestedNodeId && nextNodes.some((n) => n.id === suggestedNodeId)
+              ? suggestedNodeId
+              : nextNodes[0]?.id ?? null;
+
+        if (resolvedActiveId && resolvedActiveId !== activeNodeId) {
+          setActiveNodeId(resolvedActiveId);
+        }
+        await loadProvenanceBlocks(resolvedActiveId);
+      } catch {
+        // non-blocking bootstrap
+      }
+    },
+    [activeNodeId, loadProvenanceBlocks]
+  );
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void refreshExamData();
+    }, 0);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subject.id]);
+
+  const trackedActivity: TimeActivityType =
+    liveVoiceOpen || (mainView === "evaluate" && evaluateSubMode === "interview")
+      ? "voice"
+      : mainView === "evaluate" ||
+          mainView === "mock_simulator" ||
+          testOutSession !== null
+        ? "test"
+        : explaining || visualizing || tutorOpen
+          ? "ai_assist"
+          : mainView === "mistake_notebook" ||
+              mainView === "subject_highlights" ||
+              mainView === "dashboard"
+            ? "revise"
+            : "read";
+
+  const activeTime = useActiveTimeTracker({
+    examProfileId: examProfile?.id ?? null,
+    nodeId: activeNodeId,
+    activityType: trackedActivity,
+    enabled: Boolean(examProfile?.id),
+  });
+
+  async function handleSelectExamNode(nodeId: string) {
+    setActiveNodeId(nodeId);
+    setTestOutSession(null);
+    setShowNodeProvenance(true);
+    switchMainView("reader", "reader");
+    await loadProvenanceBlocks(nodeId);
+  }
+
+  async function handleStartTestOut(node: LearningNode) {
+    if (!examProfile) return;
+    setActiveNodeId(node.id);
+    setTestOutSession(null);
+    setTestOutLoadingNode(node);
+    switchMainView("reader", "reader");
+    try {
+      const res = await fetch("/api/exam/test-out", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "start",
+          examProfileId: examProfile.id,
+          nodeId: node.id,
+          count: 4,
+        }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        evaluationId: string;
+        node: LearningNode;
+        questions: Array<VerifiedMCQDraft & { questionId: string }>;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || "Unable to generate Test-Out diagnostic.");
+      }
+      const initConf: Record<string, ConfidenceLevel> = {};
+      for (const q of data.questions) {
+        initConf[q.questionId] = "medium";
+      }
+      setTestOutSession({
+        evaluationId: data.evaluationId,
+        node: data.node,
+        questions: data.questions,
+        selectedOptions: {},
+        confidenceByQ: initConf,
+        errorByQ: {},
+        questionStartedMs: Date.now(),
+        submitting: false,
+        result: null,
+      });
+    } catch (err) {
+      showError(
+        err instanceof Error ? err.message : "Failed to start Test-Out diagnostic."
+      );
+    } finally {
+      setTestOutLoadingNode(null);
+    }
+  }
+
+  async function handleSubmitTestOut() {
+    if (!testOutSession || !examProfile || testOutSession.submitting) return;
+    setTestOutSession((prev) => (prev ? { ...prev, submitting: true } : prev));
+    const perQMs = Math.max(
+      1000,
+      Math.round(
+        (Date.now() - testOutSession.questionStartedMs) /
+          Math.max(1, testOutSession.questions.length)
+      )
+    );
+    try {
+      const res = await fetch("/api/exam/test-out", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "submit",
+          evaluationId: testOutSession.evaluationId,
+          examProfileId: examProfile.id,
+          nodeId: testOutSession.node.id,
+          responses: testOutSession.questions.map((q) => ({
+            questionId: q.questionId,
+            stem: q.question_stem,
+            passage: q.passage,
+            options: q.options,
+            selectedIndex:
+              testOutSession.selectedOptions[q.questionId] ?? null,
+            correctIndex: q.correct_index,
+            questionOrigin: q.question_origin,
+            verificationStatus: q.verification_status,
+            confidenceLevel: testOutSession.confidenceByQ[q.questionId] ?? "medium",
+            errorCategory: testOutSession.errorByQ[q.questionId] ?? null,
+            timeSpentMs: perQMs,
+          })),
+        }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        passedTestOut: boolean;
+        scorePct: number;
+        dangerousMisconceptions: number;
+        fsrsState: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to grade Test-Out diagnostic.");
+      }
+      setTestOutSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              submitting: false,
+              result: {
+                passedTestOut: data.passedTestOut,
+                scorePct: data.scorePct,
+                dangerousMisconceptions: data.dangerousMisconceptions,
+                fsrsState: data.fsrsState,
+              },
+            }
+          : prev
+      );
+      await refreshExamData();
+    } catch (err) {
+      setTestOutSession((prev) =>
+        prev ? { ...prev, submitting: false } : prev
+      );
+      showError(
+        err instanceof Error ? err.message : "Failed to submit Test-Out."
+      );
+    }
+  }
+
+  async function handleExamAwareExplain(
+    langMode: LanguageMode,
+    customPrompt?: string
+  ) {
+    setExplainLang(langMode);
+    const targetChunk =
+      activeChunk ||
+      (nodeProvenanceBlocks[0]
+        ? chunks.find((c) => c.id === nodeProvenanceBlocks[0].chunk_id) ?? null
+        : null) ||
+      chunks[0] ||
+      null;
+    if (!targetChunk) {
+      showError("Ingest or select at least one study chunk to generate explanations.");
+      return;
+    }
+    const targetText =
+      selectionState?.text?.trim() ||
+      activeExamNode?.title ||
+      targetChunk.topic_title;
+    await handleExplainText(targetChunk.id, targetText, langMode, customPrompt);
+  }
+
+  async function handleWhyMattersExam(node: LearningNode) {
+    const promptText = `Explain specifically why "${node.title}" matters for ${examProfile?.name || "this target exam"} (Section: ${node.section_key}, Weightage: ${node.exam_weightage}%, Required Bloom Level: ${node.required_bloom_level}). Include common exam traps, scoring relevance, and how examiners frame questions on it.`;
+    await handleExamAwareExplain(explainLang, promptText);
+  }
+
+  async function handleExecuteNextBestAction(item: NextBestActionItem) {
+    if (
+      item.recommended_activity === "remediate_prerequisite" &&
+      item.prerequisite_node
+    ) {
+      await handleSelectExamNode(item.prerequisite_node.id);
+      return;
+    }
+    if (
+      item.recommended_activity === "test_out" ||
+      item.recommended_activity === "quick_drill"
+    ) {
+      await handleStartTestOut(item.node);
+      return;
+    }
+    await handleSelectExamNode(item.node.id);
   }
 
   // Highlight -> Ask Doubt
@@ -1294,14 +1991,107 @@ export function StudyWorkspace({
     <div className="flex h-screen flex-col overflow-hidden bg-[#faf8f5]">
       <TopBar
         settings={settings}
+        initialUser={initialUser}
+        userCount={userCount}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenSearch={() => setSearchOpen(true)}
+        onBulkLinksCommitted={() => {
+          void refreshSubjectWorkspace();
+        }}
         breadcrumb={{
           subjectTitle: subject.title,
           domainLabel: domain.label,
           domainBadgeClass: domain.badgeClass,
         }}
       />
+
+      {/* Primary Exam OS Mode Switcher & Next-Best-Action Bar */}
+      <div className="border-b border-[#e5dfd5] bg-white px-4 py-2 sm:px-6">
+        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2">
+          <nav
+            aria-label="Exam OS primary navigation"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            <button
+              type="button"
+              onClick={() => switchMainView("reader", "reader")}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                mainView === "reader"
+                  ? "border-[#1c1917] bg-[#1c1917] text-white"
+                  : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              Workspace (3-Pane)
+            </button>
+            <button
+              type="button"
+              onClick={() => switchMainView("mock_simulator", "reader")}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                mainView === "mock_simulator"
+                  ? "border-[#9a3412] bg-[#9a3412] text-white"
+                  : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+              }`}
+            >
+              <GraduationCap className="h-3.5 w-3.5" />
+              Mock Simulator
+            </button>
+            <button
+              type="button"
+              onClick={() => switchMainView("mistake_notebook", "reader")}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                mainView === "mistake_notebook"
+                  ? "border-[#9a3412] bg-[#9a3412] text-white"
+                  : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+              }`}
+            >
+              <AlertTriangle className="h-3.5 w-3.5" />
+              Mistake Notebook
+            </button>
+            <button
+              type="button"
+              onClick={() => switchMainView("analytics_time", "reader")}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                mainView === "analytics_time"
+                  ? "border-[#0f766e] bg-[#0f766e] text-white"
+                  : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+              }`}
+            >
+              <BarChart3 className="h-3.5 w-3.5" />
+              Analytics &amp; Time
+            </button>
+          </nav>
+
+          <button
+            type="button"
+            onClick={() => setBlueprintSetupOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#d6cbbd] bg-[#faf8f5] px-2.5 py-1.5 text-xs font-medium text-[#1c1917] transition-colors hover:bg-[#f3efe9]"
+          >
+            <Settings2 className="h-3.5 w-3.5 text-[#9a3412]" />
+            Exam Blueprint Setup
+          </button>
+        </div>
+      </div>
+
+      {examProfile && (
+        <NextBestActionBar
+          plan={nextBestPlan}
+          activeSessionSeconds={activeTime.activeSeconds}
+          isPaused={activeTime.isPaused}
+          pauseReason={activeTime.pauseReason}
+          onExecuteAction={(item) => void handleExecuteNextBestAction(item)}
+          onLaunchLeisureChallenge={(challenge) => {
+            const targetNode =
+              examNodes.find((n) => n.id === challenge.recommended_node_id) ||
+              activeExamNode ||
+              examNodes[0];
+            if (targetNode) {
+              void handleStartTestOut(targetNode);
+            }
+          }}
+          onRefresh={() => void refreshExamData()}
+        />
+      )}
 
       {toastError && (
         <div
@@ -1347,13 +2137,13 @@ export function StudyWorkspace({
         <aside
           className={`${
             mobilePane === "outline" ? "flex" : "hidden"
-          } w-full flex-col border-r border-[#e5dfd5] bg-[#f3efe9]/65 xl:flex ${
+          } min-h-0 w-full flex-col overflow-y-auto border-r border-[#e5dfd5] bg-[#f3efe9]/65 xl:flex ${
             sidebarOpen
               ? "xl:w-72 2xl:w-80"
               : "xl:w-0 xl:overflow-hidden xl:border-r-0"
           } shrink-0 transition-all`}
         >
-          <div className="flex items-start justify-between gap-2 border-b border-[#e5dfd5] p-4">
+          <div className="flex shrink-0 items-start justify-between gap-2 border-b border-[#e5dfd5] px-3.5 py-3">
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
                 <span
@@ -1383,23 +2173,15 @@ export function StudyWorkspace({
             </button>
           </div>
 
-          {/* Progress & Ingest CTA */}
-          <div className="space-y-3 border-b border-[#e5dfd5] px-4 py-3">
-            <div>
-              <div className="flex items-center justify-between text-[11px] text-[#57534e]">
-                <span>
-                  {progressStats.consumed}/{progressStats.total} consumed
-                </span>
-                <span className="font-semibold text-[#1c1917]">
-                  {progressStats.pct}%
-                </span>
-              </div>
-              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[#e5dfd5]">
-                <div
-                  className="h-full rounded-full bg-[#9a3412] transition-all"
-                  style={{ width: `${progressStats.pct}%` }}
-                />
-              </div>
+          {/* Mastery Stats & Ingest CTA */}
+          <div className="shrink-0 space-y-2.5 border-b border-[#e5dfd5] px-3.5 py-2.5">
+            <div className="flex items-center justify-between text-[11px] text-[#57534e]">
+              <span>
+                {progressStats.verified}/{progressStats.total} verified units
+              </span>
+              <span className="rounded bg-[#f3efe9] px-1.5 py-0.5 font-medium text-[#1c1917]">
+                {chunks.filter((c) => c.status === "needs_review").length} due
+              </span>
             </div>
 
             <div className="flex flex-col gap-1.5">
@@ -1422,7 +2204,21 @@ export function StudyWorkspace({
               </button>
             </div>
 
-            <div className="grid grid-cols-3 gap-1.5">
+            <div className="grid grid-cols-2 gap-1.5">
+              {subject.subject_mode === "current_affairs" && (
+                <button
+                  type="button"
+                  onClick={() => switchMainView("calendar", "reader")}
+                  className={`col-span-2 inline-flex items-center justify-center gap-1.5 rounded-md border px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                    mainView === "calendar"
+                      ? "border-[#9a3412] bg-[#9a3412] text-white"
+                      : "border-orange-200 bg-[#fff7ed] text-[#9a3412] hover:bg-[#ffedd5]"
+                  }`}
+                >
+                  <CalendarDays className="h-3.5 w-3.5" />
+                  Current Affairs Calendar
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => switchMainView("reader", "reader")}
@@ -1434,6 +2230,18 @@ export function StudyWorkspace({
               >
                 <BookOpen className="h-3 w-3" />
                 Study
+              </button>
+              <button
+                type="button"
+                onClick={() => switchMainView("journey", "reader")}
+                className={`inline-flex items-center justify-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                  mainView === "journey"
+                    ? "border-[#9a3412] bg-[#fff7ed] text-[#9a3412]"
+                    : "border-[#e5dfd5] bg-white text-[#57534e] hover:bg-[#faf8f5]"
+                }`}
+              >
+                <Compass className="h-3 w-3" />
+                Journey ({objectives.length})
               </button>
               <button
                 type="button"
@@ -1458,6 +2266,18 @@ export function StudyWorkspace({
               >
                 <BarChart3 className="h-3 w-3" />
                 Mastery
+              </button>
+              <button
+                type="button"
+                onClick={() => switchMainView("studio", "reader")}
+                className={`inline-flex items-center justify-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                  mainView === "studio"
+                    ? "border-[#9a3412] bg-[#fff7ed] text-[#9a3412]"
+                    : "border-[#e5dfd5] bg-white text-[#57534e] hover:bg-[#faf8f5]"
+                }`}
+              >
+                <Sparkles className="h-3 w-3" />
+                AI Studio
               </button>
             </div>
 
@@ -1501,15 +2321,34 @@ export function StudyWorkspace({
             </div>
           </div>
 
-          {/* Material-Grouped Outline */}
-          <SidebarSourceGroups
-            materials={materials}
-            chunks={chunks}
-            activeChunkId={activeChunkId}
-            onSelectChunk={(cid) => void selectChunk(cid)}
-            onOpenMaterialManager={() => setMaterialManagerOpen(true)}
-            isReaderView={mainView === "reader"}
-          />
+          {/* Exam Competency & Material Sidebar */}
+          <div className="min-h-[480px] flex-1">
+            <ExamSidebar
+              profile={examProfile}
+              nodes={examNodes}
+              edges={examEdges}
+              activeNodeId={activeNodeId}
+              onSelectNode={(nid) => void handleSelectExamNode(nid)}
+              onStartTestOut={(node) => void handleStartTestOut(node)}
+              timeByNode={timeByNode}
+              onOpenBlueprintSetup={() => setBlueprintSetupOpen(true)}
+              sourcesSlot={
+                <SidebarSourceGroups
+                  materials={materials}
+                  chunks={chunks}
+                  activeChunkId={activeChunkId}
+                  onSelectChunk={(cid) => {
+                    setShowNodeProvenance(false);
+                    setTestOutSession(null);
+                    void selectChunk(cid);
+                  }}
+                  onOpenMaterialManager={() => setMaterialManagerOpen(true)}
+                  isReaderView={mainView === "reader"}
+                  materialProgressMap={subjectProgress.perMaterial}
+                />
+              }
+            />
+          </div>
         </aside>
 
         {/* CENTER READER / SUBJECT VIEWS */}
@@ -1532,22 +2371,77 @@ export function StudyWorkspace({
                 </button>
               )}
 
-              {mainView === "reader" ? (
-                activeChunk ? (
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 text-[11px] text-[#78716c]">
-                      <span className="truncate">{activeChunk.chapter_title}</span>
-                      <span>·</span>
-                      <span className="uppercase">{activeChunk.source_type}</span>
-                      {!isActiveChunkMaterialEnabled && (
-                        <span className="rounded border border-stone-200 bg-stone-100 px-1.5 py-0.2 text-[10px] font-medium text-stone-600">
-                          Inactive in AI context
+              {mainView === "mock_simulator" ? (
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#1c1917]">
+                  <GraduationCap className="h-4 w-4 text-[#9a3412]" />
+                  {examProfile?.name || "NLSAT-LLB"} Mock Simulator (Part A &amp; B)
+                </div>
+              ) : mainView === "mistake_notebook" ? (
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#1c1917]">
+                  <AlertTriangle className="h-4 w-4 text-[#9a3412]" />
+                  Mistake Notebook &amp; Confidence Matrix
+                </div>
+              ) : mainView === "analytics_time" ? (
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#1c1917]">
+                  <BarChart3 className="h-4 w-4 text-[#0f766e]" />
+                  Exam Analytics &amp; Active Time Reports
+                </div>
+              ) : mainView === "calendar" ? (
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#1c1917]">
+                  <CalendarDays className="h-4 w-4 text-[#9a3412]" />
+                  Current Affairs Calendar
+                </div>
+              ) : mainView === "reader" ? (
+                activeExamNode && showNodeProvenance ? (
+                  <div className="flex min-w-0 items-center gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-[11px] text-[#78716c]">
+                        <span className="truncate uppercase">
+                          {activeExamNode.section_key}
                         </span>
-                      )}
+                        <span>·</span>
+                        <span>{Math.round(activeExamNode.exam_weightage)}% Weightage</span>
+                      </div>
+                      <div className="truncate text-sm font-semibold text-[#1c1917]">
+                        {activeExamNode.title}
+                      </div>
                     </div>
-                    <div className="truncate text-sm font-semibold text-[#1c1917]">
-                      {activeChunk.topic_title}
+                    {activeChunk && (
+                      <button
+                        type="button"
+                        onClick={() => setShowNodeProvenance(false)}
+                        className="shrink-0 rounded-md border border-[#d6cbbd] bg-white px-2 py-1 text-[11px] font-medium text-[#57534e] hover:text-[#1c1917]"
+                      >
+                        Chunk Reader
+                      </button>
+                    )}
+                  </div>
+                ) : activeChunk ? (
+                  <div className="flex min-w-0 items-center gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-[11px] text-[#78716c]">
+                        <span className="truncate">{activeChunk.chapter_title}</span>
+                        <span>·</span>
+                        <span className="uppercase">{activeChunk.source_type}</span>
+                        {!isActiveChunkMaterialEnabled && (
+                          <span className="rounded border border-stone-200 bg-stone-100 px-1.5 py-0.2 text-[10px] font-medium text-stone-600">
+                            Inactive in AI context
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate text-sm font-semibold text-[#1c1917]">
+                        {activeChunk.topic_title}
+                      </div>
                     </div>
+                    {activeExamNode && (
+                      <button
+                        type="button"
+                        onClick={() => setShowNodeProvenance(true)}
+                        className="shrink-0 rounded-md border border-[#d6cbbd] bg-white px-2 py-1 text-[11px] font-medium text-[#9a3412] hover:bg-[#fff7ed]"
+                      >
+                        Node Provenance ({nodeProvenanceBlocks.length})
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div className="flex items-center gap-2 text-sm font-semibold text-[#1c1917]">
@@ -1555,6 +2449,16 @@ export function StudyWorkspace({
                     Study Reader
                   </div>
                 )
+              ) : mainView === "journey" ? (
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#1c1917]">
+                  <Compass className="h-4 w-4 text-[#9a3412]" />
+                  Knowledge Journey &amp; Objectives
+                </div>
+              ) : mainView === "studio" ? (
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#1c1917]">
+                  <Sparkles className="h-4 w-4 text-[#9a3412]" />
+                  AI Studio &amp; Saved Content
+                </div>
               ) : mainView === "evaluate" ? (
                 <div className="flex items-center gap-2 text-sm font-semibold text-[#1c1917]">
                   <GraduationCap className="h-4 w-4 text-[#9a3412]" />
@@ -1581,11 +2485,47 @@ export function StudyWorkspace({
                   All Subject Notes
                 </div>
               )}
+
+              {linkedTracks.length > 0 && (
+                <div className="hidden flex-wrap items-center gap-1.5 sm:flex">
+                  {linkedTracks.map((tr) => (
+                    <Link
+                      key={tr.id}
+                      href={`/tracks/${tr.id}`}
+                      className="inline-flex items-center gap-1 rounded-full border border-[#d6cbbd] bg-white px-2.5 py-1 text-[11px] font-medium text-[#1c1917] transition-colors hover:bg-[#f3efe9]"
+                    >
+                      <ArrowLeft className="h-3 w-3 text-[#9a3412]" />
+                      <span className="max-w-[180px] truncate">{tr.title}</span>
+                    </Link>
+                  ))}
+                </div>
+              )}
             </div>
 
             {mainView === "reader" ? (
               activeChunk ? (
                 <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTutorInitialPrompt(null);
+                      setTutorOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-[#fff7ed] px-2.5 py-1.5 text-xs font-medium text-[#9a3412] hover:bg-[#ffedd5]"
+                  >
+                    <GraduationCap className="h-3.5 w-3.5" />
+                    Socratic Tutor
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setLectureRecorderOpen(true)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-1.5 text-xs font-medium text-[#1c1917] hover:bg-[#f3efe9]"
+                  >
+                    <Radio className="h-3.5 w-3.5 text-rose-700" />
+                    Record Lecture
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => setLiveVoiceOpen(true)}
@@ -1683,7 +2623,91 @@ export function StudyWorkspace({
             onScroll={handleReaderScroll}
             className="flex-1 overflow-y-auto px-5 py-8 sm:px-10"
           >
-            {mainView === "evaluate" ? (
+            {mainView === "mock_simulator" ? (
+              examProfile ? (
+                <NlsatMockRunner
+                  profile={examProfile}
+                  nodes={examNodes}
+                  subjectId={subject.id}
+                  onAttemptCompleted={() => void refreshExamData()}
+                  onOpenSettings={() => setSettingsOpen(true)}
+                />
+              ) : (
+                <div className="flex items-center justify-center p-12 text-xs text-[#57534e]">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  Loading exam profile…
+                </div>
+              )
+            ) : mainView === "mistake_notebook" ? (
+              examProfile ? (
+                <ExamAnalyticsDashboard
+                  key={`mistakes-${examProfile.id}`}
+                  examProfileId={examProfile.id}
+                  examName={examProfile.name}
+                  initialTab="performance"
+                />
+              ) : (
+                <div className="flex items-center justify-center p-12 text-xs text-[#57534e]">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  Loading Mistake Notebook…
+                </div>
+              )
+            ) : mainView === "analytics_time" ? (
+              examProfile ? (
+                <ExamAnalyticsDashboard
+                  key={`analytics-${examProfile.id}`}
+                  examProfileId={examProfile.id}
+                  examName={examProfile.name}
+                  initialTab="knowledge"
+                />
+              ) : (
+                <div className="flex items-center justify-center p-12 text-xs text-[#57534e]">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  Loading Exam Analytics…
+                </div>
+              )
+            ) : mainView === "calendar" ? (
+              <CurrentAffairsCalendarView
+                key={`${subject.id}-${caCalendarNonce}`}
+                subject={subject}
+                onJumpToChunk={(cid) => void selectChunk(cid)}
+                onOpenTestGenerator={(prefill) => {
+                  setCaTestPrefill(prefill || null);
+                  setCaTestOpen(true);
+                }}
+                onError={showError}
+              />
+            ) : mainView === "journey" ? (
+              <JourneyPlannerView
+                subject={subject}
+                objectives={objectives}
+                materials={materials}
+                chunks={chunks}
+                videoStates={videoStates}
+                onObjectivesChanged={setObjectives}
+                onJumpToChunk={jumpToChunkAndSeek}
+                gapRefreshNonce={gapRefreshNonce}
+                onSetActiveObjective={handleSetActiveObjective}
+                onTestObjective={handleTestObjective}
+                onSimulateObjective={handleSimulateObjective}
+                onExplainGap={handleExplainGap}
+                onLaunchTutor={handleLaunchTutorForGap}
+                onLaunchMiniQuiz={handleMiniQuizForGap}
+                onError={showError}
+              />
+            ) : mainView === "studio" ? (
+              <StudioContentManager
+                subjectId={subject.id}
+                activeChunkId={activeChunkId}
+                activeChunkTitle={activeChunk?.topic_title ?? null}
+                hasAiKey={settings.hasApiKey}
+                onContentChanged={() => {
+                  setCompanionRefreshNonce((n) => n + 1);
+                  void refreshSubjectWorkspace();
+                }}
+                onJumpToChunk={(cid) => void selectChunk(cid)}
+              />
+            ) : mainView === "evaluate" ? (
               <div className="space-y-6">
                 <div className="mx-auto flex max-w-3xl gap-2 border-b border-[#e5dfd5] pb-3">
                   <button
@@ -1724,6 +2748,7 @@ export function StudyWorkspace({
                     onJumpToChunk={(cid) => selectChunk(cid)}
                     onMissingApiKey={() => setSettingsOpen(true)}
                     onError={showError}
+                    prefill={evaluatePrefill}
                   />
                 ) : (
                   <InterviewSimulator
@@ -1740,15 +2765,25 @@ export function StudyWorkspace({
                     onMissingApiKey={() => setSettingsOpen(true)}
                     onOpenSettings={() => setSettingsOpen(true)}
                     onError={showError}
+                    prefill={interviewPrefill}
                   />
                 )}
               </div>
             ) : mainView === "dashboard" ? (
               <SubjectDashboard
+                subjectId={subject.id}
                 subjectTitle={subject.title}
+                syllabusMetaJson={subject.syllabus_meta_json}
                 dashboard={liveDashboard}
-                onJumpToChunk={(cid) => selectChunk(cid)}
+                objectives={objectives}
+                gapRefreshNonce={gapRefreshNonce}
+                onJumpToChunk={jumpToChunkAndSeek}
                 onOpenAnomalies={() => switchMainView("subject_anomalies")}
+                onOpenJourney={() => switchMainView("journey")}
+                onTestObjective={handleTestObjective}
+                onExplainGap={handleExplainGap}
+                onLaunchTutor={handleLaunchTutorForGap}
+                onLaunchMiniQuiz={handleMiniQuizForGap}
                 onOpenEvaluation={(evId) => {
                   setEvaluateSubMode("written");
                   setSelectedEvaluationId(evId);
@@ -1929,6 +2964,209 @@ export function StudyWorkspace({
                 }
                 onDeleteHighlight={(id) => handleDeleteHighlight(id)}
               />
+            ) : testOutLoadingNode ? (
+              <div className="mx-auto max-w-2xl rounded-2xl border border-[#e5dfd5] bg-[#faf8f5] p-6 text-center space-y-3">
+                <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-full bg-amber-100 text-[#9a3412]">
+                  <Loader2 className="h-5 w-5 animate-spin" />
+                </div>
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[10px] font-semibold uppercase text-[#9a3412]">
+                  Preparing Test-Out Diagnostic · {testOutLoadingNode.required_bloom_level}
+                </span>
+                <h2 className="font-serif text-xl font-medium text-[#1c1917]">
+                  {testOutLoadingNode.title}
+                </h2>
+                <p className="text-xs text-[#57534e]">
+                  Running 2-pass adversarial MCQ generation and blind verification. This usually takes 20–45 seconds.
+                </p>
+              </div>
+            ) : testOutSession ? (
+              <div className="mx-auto max-w-3xl space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5dfd5] pb-3">
+                  <div>
+                    <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold uppercase text-[#9a3412]">
+                      <Target className="h-3 w-3" />
+                      Test-Out Bypass Diagnostic · {testOutSession.node.required_bloom_level}
+                    </span>
+                    <h2 className="mt-1 font-serif text-xl font-medium text-[#1c1917]">
+                      {testOutSession.node.title}
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setTestOutSession(null)}
+                    className="rounded-lg border border-[#d6cbbd] bg-white px-3 py-1.5 text-xs font-medium text-[#57534e] hover:text-[#1c1917]"
+                  >
+                    Close Diagnostic
+                  </button>
+                </div>
+
+                {testOutSession.result && (
+                  <div
+                    className={`rounded-xl border p-4 text-xs ${
+                      testOutSession.result.passedTestOut
+                        ? "border-teal-200 bg-teal-50 text-[#0f766e]"
+                        : "border-amber-200 bg-amber-50 text-[#9a3412]"
+                    }`}
+                  >
+                    <p className="text-sm font-semibold">
+                      {testOutSession.result.passedTestOut
+                        ? `Passed (${testOutSession.result.scorePct}%) — Node promoted to Exam-Ready!`
+                        : `Score ${testOutSession.result.scorePct}% (${testOutSession.result.dangerousMisconceptions} dangerous misconceptions) — Node set to ${testOutSession.result.fsrsState}.`}
+                    </p>
+                  </div>
+                )}
+
+                <div className="space-y-4">
+                  {testOutSession.questions.map((q, qIdx) => {
+                    const selectedIdx =
+                      testOutSession.selectedOptions[q.questionId] ?? null;
+                    const conf =
+                      testOutSession.confidenceByQ[q.questionId] ?? "medium";
+                    const isGraded = Boolean(testOutSession.result);
+                    return (
+                      <div
+                        key={q.questionId}
+                        className="rounded-xl border border-[#e5dfd5] bg-[#faf8f5] p-4 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className="font-semibold text-[#1c1917]">
+                            Question {qIdx + 1} of {testOutSession.questions.length}
+                          </span>
+                          <span className="rounded-full border border-[#e5dfd5] bg-white px-2 py-0.5 text-[10px] font-medium text-[#57534e]">
+                            {q.question_origin} · {q.verification_status}
+                          </span>
+                        </div>
+                        {q.passage && (
+                          <div className="rounded-lg border border-[#e5dfd5] bg-white p-3 text-xs leading-relaxed text-[#57534e]">
+                            {q.passage}
+                          </div>
+                        )}
+                        <p className="text-sm font-medium text-[#1c1917]">
+                          {q.question_stem}
+                        </p>
+                        <div className="space-y-1.5">
+                          {q.options.map((opt, optIdx) => {
+                            const picked = selectedIdx === optIdx;
+                            const isCorrectOpt = q.correct_index === optIdx;
+                            return (
+                              <button
+                                key={optIdx}
+                                type="button"
+                                disabled={isGraded}
+                                onClick={() =>
+                                  setTestOutSession((prev) =>
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          selectedOptions: {
+                                            ...prev.selectedOptions,
+                                            [q.questionId]: optIdx,
+                                          },
+                                        }
+                                      : prev
+                                  )
+                                }
+                                className={`w-full rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                                  isGraded && isCorrectOpt
+                                    ? "border-teal-400 bg-teal-50 text-[#0f766e] font-semibold"
+                                    : isGraded && picked && !isCorrectOpt
+                                      ? "border-rose-300 bg-rose-50 text-rose-900"
+                                      : picked
+                                        ? "border-[#1c1917] bg-[#1c1917] text-white"
+                                        : "border-[#e5dfd5] bg-white text-[#1c1917] hover:bg-[#f3efe9]"
+                                }`}
+                              >
+                                <span className="mr-2 font-mono font-semibold">
+                                  {String.fromCharCode(65 + optIdx)}.
+                                </span>
+                                {opt}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
+                          <span className="font-medium text-[#57534e]">Confidence:</span>
+                          {(["low", "medium", "high"] as ConfidenceLevel[]).map(
+                            (level) => (
+                              <button
+                                key={level}
+                                type="button"
+                                disabled={isGraded}
+                                onClick={() =>
+                                  setTestOutSession((prev) =>
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          confidenceByQ: {
+                                            ...prev.confidenceByQ,
+                                            [q.questionId]: level,
+                                          },
+                                        }
+                                      : prev
+                                  )
+                                }
+                                className={`rounded-full border px-2 py-0.5 capitalize ${
+                                  conf === level
+                                    ? "border-[#9a3412] bg-[#9a3412] text-white"
+                                    : "border-[#d6cbbd] bg-white text-[#57534e]"
+                                }`}
+                              >
+                                {level}
+                              </button>
+                            )
+                          )}
+                        </div>
+                        {isGraded && (
+                          <div className="rounded-lg border border-[#e5dfd5] bg-white p-2.5 text-xs text-[#57534e]">
+                            <strong className="text-[#1c1917]">Rationale:</strong>{" "}
+                            {q.rationale}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {!testOutSession.result && (
+                  <div className="flex justify-end pt-2">
+                    <button
+                      type="button"
+                      disabled={testOutSession.submitting}
+                      onClick={() => void handleSubmitTestOut()}
+                      className="inline-flex items-center gap-2 rounded-lg bg-[#0f766e] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0d5f59] disabled:opacity-50"
+                    >
+                      {testOutSession.submitting && (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      )}
+                      Submit Diagnostic &amp; Update FSRS Mastery
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : activeExamNode && showNodeProvenance ? (
+              <ProvenanceReader
+                node={activeExamNode}
+                blocks={nodeProvenanceBlocks}
+                conflictCount={activeExamNode.conflict_count}
+                onResolvedConflict={() => void refreshExamData()}
+                highlights={highlights}
+                subjectId={subject.id}
+                fallbackReaderSlot={
+                  activeChunk ? (
+                    <div className="mx-auto w-full min-w-0 max-w-[65ch]">
+                      <h2 className="font-serif text-xl font-medium text-[#1c1917]">
+                        {activeChunk.topic_title}
+                      </h2>
+                      <div className="mt-4">
+                        <MarkdownView
+                          content={activeChunk.content_markdown}
+                          variant="editorial"
+                        />
+                      </div>
+                    </div>
+                  ) : null
+                }
+              />
             ) : !activeChunk ? (
               <div className="mx-auto max-w-lg py-16 text-center">
                 <BookOpen className="mx-auto h-10 w-10 text-[#a8a29e]" />
@@ -2039,6 +3277,66 @@ export function StudyWorkspace({
                   </p>
                 </div>
 
+                {activeChunk.source_type === "youtube" && activeVideoMaterialId && (
+                  <div className="mb-5 space-y-2">
+                    <YouTubeStudyPlayer
+                      materialId={activeVideoMaterialId}
+                      materialTitle={
+                        activeChunkMaterial?.title ||
+                        activeChunk.source_title ||
+                        activeChunk.topic_title
+                      }
+                      videoUrl={activeVideoUrl}
+                      initialWatchState={activeVideoState}
+                      initialBookmarks={activeVideoBookmarks}
+                      activeChunkId={activeChunk.id}
+                      seekRequest={videoSeekRequest}
+                      collapsed={videoPlayerCollapsed}
+                      onToggleCollapse={() =>
+                        setVideoPlayerCollapsed((prev) => !prev)
+                      }
+                      onTimeTick={handleVideoTimeTick}
+                      onWatchStateUpdated={handleVideoStateUpdated}
+                      onChunkStatusUpdated={(cid, nextStatus) => {
+                        setChunks((prev) =>
+                          prev.map((c) =>
+                            c.id === cid ? { ...c, status: nextStatus } : c
+                          )
+                        );
+                      }}
+                      onBookmarksUpdated={(matId, nextList) => {
+                        setVideoBookmarks((prev) => [
+                          ...prev.filter((b) => b.material_id !== matId),
+                          ...nextList,
+                        ]);
+                      }}
+                      onFrameCaptured={() => {
+                        setMediaRefreshNonce((n) => n + 1);
+                        setCompanionTab("media");
+                      }}
+                    />
+                    {videoSuggestedChunk && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-[#fff7ed] px-3 py-1.5 text-xs text-[#9a3412]">
+                        <span className="truncate">
+                          Video reached section:{" "}
+                          <strong>{videoSuggestedChunk.topic_title}</strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const cid = videoSuggestedChunk.id;
+                            setVideoSuggestedChunkId(null);
+                            void selectChunk(cid);
+                          }}
+                          className="shrink-0 font-semibold underline-offset-2 hover:underline"
+                        >
+                          Switch Chunk →
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <ChunkAudioBar
                   key={activeChunk.id}
                   chunkId={activeChunk.id}
@@ -2046,6 +3344,17 @@ export function StudyWorkspace({
                   contentMarkdown={activeChunk.content_markdown}
                   onActiveParagraphChange={setActiveTtsParaIdx}
                 />
+
+                <div className="mb-3">
+                  <ChunkDwellTracker
+                    chunkId={activeChunk.id}
+                    containerRef={readerProseRef}
+                    contentKey={activeChunk.content_markdown}
+                    showHeatmap={showDwellHeatmap}
+                    onToggleHeatmap={() => setShowDwellHeatmap((v) => !v)}
+                    onDwellFlushed={() => setGapRefreshNonce((n) => n + 1)}
+                  />
+                </div>
 
                 <div
                   ref={readerProseRef}
@@ -2057,6 +3366,15 @@ export function StudyWorkspace({
                   <MarkdownView
                     content={activeChunk.content_markdown}
                     variant="editorial"
+                    onSeekTimestamp={
+                      activeChunk.source_type === "youtube"
+                        ? (sec) =>
+                            setVideoSeekRequest({
+                              seconds: sec,
+                              nonce: Date.now(),
+                            })
+                        : undefined
+                    }
                   />
                 </div>
               </div>
@@ -2096,13 +3414,67 @@ export function StudyWorkspace({
         {/* RIGHT COMPANION PANEL */}
         <aside
           className={`${
-            mainView === "evaluate" || mainView === "dashboard"
+            mainView === "mock_simulator" ||
+            mainView === "mistake_notebook" ||
+            mainView === "analytics_time" ||
+            mainView === "calendar" ||
+            mainView === "evaluate" ||
+            mainView === "dashboard" ||
+            mainView === "journey" ||
+            mainView === "studio"
               ? "hidden"
               : mobilePane === "companion"
                 ? "flex xl:flex"
                 : "hidden xl:flex"
           } w-full shrink-0 flex-col border-l border-[#e5dfd5] bg-[#faf8f5] xl:w-[420px]`}
         >
+          <RightExamTools
+            activeNode={activeExamNode}
+            examProfile={examProfile}
+            selectedText={selectionState?.text}
+            hasApiKey={settings.hasApiKey}
+            isExplaining={explaining}
+            onExplain={(mode, customPrompt) =>
+              void handleExamAwareExplain(mode, customPrompt)
+            }
+            onGenerateVisual={(presetOrCustom) => {
+              const trimmed = (presetOrCustom || "").trim();
+              const isPreset =
+                trimmed === "step_flowchart" ||
+                trimmed === "comparison_table" ||
+                trimmed === "mind_map" ||
+                trimmed === "storyboard_frames";
+              void handleRunVisualize(
+                {
+                  mode: isPreset || !trimmed ? "preset" : "custom",
+                  preset: isPreset ? trimmed : "auto_best_fit",
+                  customPrompt: !isPreset && trimmed ? trimmed : undefined,
+                },
+                selectionState?.text || activeExamNode?.title
+              );
+            }}
+            onGenerateTargetedDrills={(node) => void handleStartTestOut(node)}
+            onWhyMattersExam={(node) => void handleWhyMattersExam(node)}
+            existingCompanionSlot={
+              <div className="flex flex-col border-t border-[#e5dfd5]">
+                {activeChunk && (
+                  <div className="flex items-center justify-between border-b border-[#e5dfd5] bg-white/80 px-3 py-2">
+                    <span className="text-[11px] font-medium text-[#57534e]">
+                      Live Voice Defense
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVoicePreset("teach_to_master");
+                        setLiveVoiceOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-[#0f766e]/40 bg-teal-50 px-2.5 py-1 text-[11px] font-semibold text-[#0f766e] hover:bg-teal-100"
+                    >
+                      <Mic className="h-3 w-3" />
+                      Teach-to-Master (2m)
+                    </button>
+                  </div>
+                )}
           <div
             role="tablist"
             aria-label="Study companion tools"
@@ -2119,6 +3491,11 @@ export function StudyWorkspace({
                   id: "visuals",
                   label: `Visuals (${visuals.length})`,
                   Icon: Layers,
+                },
+                {
+                  id: "media",
+                  label: "Media",
+                  Icon: ImageIcon,
                 },
                 {
                   id: "doubts",
@@ -2157,7 +3534,30 @@ export function StudyWorkspace({
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto">
-            {!activeChunk ? (
+            {companionTab === "media" ? (
+              <div
+                role="tabpanel"
+                aria-labelledby="companion-tab-media"
+                className="p-3"
+              >
+                <MediaGalleryPanel
+                  subjectId={subject.id}
+                  activeChunkId={activeChunkId}
+                  refreshTrigger={mediaRefreshNonce}
+                  onInsertMarkdown={(md) => {
+                    if (!activeChunkId) {
+                      showError("Select a chunk first to insert an image into its note.");
+                      return;
+                    }
+                    handleManualNoteChange(
+                      manualNoteDraft ? `${manualNoteDraft}\n\n${md}` : md
+                    );
+                    setCompanionTab("notes");
+                    setMobilePane("companion");
+                  }}
+                />
+              </div>
+            ) : !activeChunk ? (
               <div className="p-6 text-center text-xs text-[#78716c]">
                 Select or ingest a study chunk to view explanations, doubts,
                 notes, and anomalies.
@@ -2194,10 +3594,8 @@ export function StudyWorkspace({
                                 exp.language_mode}
                             </span>
                             <span className="text-[10px] text-[#a8a29e]">
-                              {new Date(exp.created_at).toLocaleTimeString([], {
-                                hour: "2-digit",
-                                minute: "2-digit",
-                              })}
+                              {String(exp.created_at || "").slice(11, 16) ||
+                                String(exp.created_at || "").slice(0, 10)}
                             </span>
                           </div>
                           <blockquote className="mt-2 border-l-2 border-[#9a3412]/50 pl-2.5 text-xs italic text-[#57534e]">
@@ -2261,6 +3659,16 @@ export function StudyWorkspace({
                         <VisualPlayer key={v.id} visual={v} />
                       ))
                     )}
+
+                    <div className="flex justify-end pt-1">
+                      <button
+                        type="button"
+                        onClick={() => switchMainView("studio", "reader")}
+                        className="text-xs font-medium text-[#9a3412] hover:underline"
+                      >
+                        Manage &amp; Create in AI Studio →
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -2555,7 +3963,7 @@ export function StudyWorkspace({
                               {a.status === "open" ? "Open · Resolve" : "Resolved"}
                             </button>
                             <span className="text-[10px] text-[#a8a29e]">
-                              {new Date(a.created_at).toLocaleDateString()}
+                              {String(a.created_at || "").slice(0, 10)}
                             </span>
                           </div>
                           <blockquote className="mt-2 border-l-2 border-amber-400 pl-2.5 text-xs italic text-[#57534e]">
@@ -2572,6 +3980,9 @@ export function StudyWorkspace({
               </>
             )}
           </div>
+              </div>
+            }
+          />
         </aside>
       </div>
 
@@ -2786,6 +4197,7 @@ export function StudyWorkspace({
         initialSubject={subject}
         onSaved={(updated) => {
           setSubject(updated);
+          void refreshSubjectWorkspace();
           router.refresh();
         }}
       />
@@ -2801,16 +4213,69 @@ export function StudyWorkspace({
       {liveVoiceOpen && activeChunk && (
         <LiveVoiceDrawer
           open={liveVoiceOpen}
-          onClose={() => setLiveVoiceOpen(false)}
+          onClose={() => {
+            setLiveVoiceOpen(false);
+            setVoicePreset("standard");
+          }}
           subjectId={subject.id}
           chunk={activeChunk}
           defaultLanguage={settings.defaultLanguage}
+          activeNode={activeExamNode}
+          examName={examProfile?.name}
+          initialPreset={voicePreset}
+          onTeachToMasterEvaluated={() => void refreshExamData()}
           onMissingApiKey={() => {
             setLiveVoiceOpen(false);
             setSettingsOpen(true);
           }}
         />
       )}
+
+      <BlueprintSetupModal
+        open={blueprintSetupOpen}
+        onClose={() => setBlueprintSetupOpen(false)}
+        activeProfile={examProfile}
+        onSaved={(savedProfile) => {
+          setExamProfile(savedProfile);
+          setBlueprintSetupOpen(false);
+          void refreshExamData(savedProfile.id);
+        }}
+      />
+
+      <SocraticTutorDrawer
+        open={tutorOpen}
+        onClose={() => setTutorOpen(false)}
+        subjectId={subject.id}
+        activeChunkId={activeChunkId}
+        activeChunkTitle={activeChunk?.topic_title ?? null}
+        initialConceptPrompt={tutorInitialPrompt}
+        hasAiKey={settings.hasApiKey}
+        onGapLogged={() => setGapRefreshNonce((n) => n + 1)}
+        onArtifactSaved={() => setCompanionRefreshNonce((n) => n + 1)}
+      />
+
+      <LiveLectureRecorder
+        open={lectureRecorderOpen}
+        onClose={() => setLectureRecorderOpen(false)}
+        subjectId={subject.id}
+        defaultLanguage={settings.defaultLanguage}
+        onLectureIngested={() => {
+          setCompanionRefreshNonce((n) => n + 1);
+          void refreshSubjectWorkspace();
+        }}
+      />
+
+      <CaTestGeneratorModal
+        subjectId={subject.id}
+        subjectTitle={subject.title}
+        open={caTestOpen}
+        onClose={() => setCaTestOpen(false)}
+        initialFilter={caTestPrefill || undefined}
+        onEntriesUpdated={() => {
+          setCaCalendarNonce((n) => n + 1);
+          void refreshSubjectWorkspace();
+        }}
+      />
     </div>
   );
 }

@@ -3,7 +3,6 @@ import { NextRequest, NextResponse } from "next/server";
 import { connection } from "next/server";
 import {
   createNote,
-  getChunk,
   getSubject,
   listNotesByChunk,
 } from "@/lib/db";
@@ -15,18 +14,22 @@ import {
   validateImageUpload,
 } from "@/lib/ingestion/extractors";
 import { errorResponse } from "@/lib/api-helpers";
+import { assertChunkOwnership, withUserScope } from "@/lib/auth/guards";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  await connection();
-  const { id } = await context.params;
-  const chunk = getChunk(id);
-  if (!chunk) {
-    return NextResponse.json({ error: "Chunk not found." }, { status: 404 });
+  try {
+    await connection();
+    const { id } = await context.params;
+    return await withUserScope(req, ({ scope }) => {
+      assertChunkOwnership(id, scope);
+      return NextResponse.json({ notes: listNotesByChunk(id) });
+    });
+  } catch (err) {
+    return errorResponse(err, 401);
   }
-  return NextResponse.json({ notes: listNotesByChunk(id) });
 }
 
 export async function POST(
@@ -35,14 +38,12 @@ export async function POST(
 ) {
   try {
     const { id } = await context.params;
-    const chunk = getChunk(id);
-    if (!chunk) {
-      return NextResponse.json({ error: "Chunk not found." }, { status: 404 });
-    }
-    const subject = getSubject(chunk.subject_id);
-    if (!subject) {
-      return NextResponse.json({ error: "Subject not found." }, { status: 404 });
-    }
+    return await withUserScope(req, async ({ scope }) => {
+      const chunk = assertChunkOwnership(id, scope);
+      const subject = getSubject(chunk.subject_id, scope);
+      if (!subject) {
+        return NextResponse.json({ error: "Subject not found." }, { status: 404 });
+      }
 
     const contentType = req.headers.get("content-type") || "";
 
@@ -138,6 +139,7 @@ export async function POST(
       content_markdown: body.content_markdown ?? "",
     });
     return NextResponse.json({ note }, { status: 201 });
+    });
   } catch (err) {
     if (err instanceof UploadValidationError) {
       return NextResponse.json({ error: err.message }, { status: err.status });

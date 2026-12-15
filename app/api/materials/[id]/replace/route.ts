@@ -1,10 +1,12 @@
 import fs from "node:fs";
 import { NextRequest, NextResponse } from "next/server";
-import { getSubject, listChunksBySubject } from "@/lib/db";
+import { listChunksBySubject } from "@/lib/db";
 import { aiProvider } from "@/lib/ai/provider";
 import { errorResponse } from "@/lib/api-helpers";
+import { assertSubjectOwnership, withUserScope } from "@/lib/auth/guards";
 import { chunkMarkdown } from "@/lib/ingestion/chunker";
 import {
+  attachChunkMediaTimestamps,
   extractDocxToMarkdown,
   extractImageViaOcr,
   extractWebsiteToMarkdown,
@@ -22,6 +24,12 @@ import {
   replaceMaterialContent,
 } from "@/lib/materials/store";
 import { processPdfBuffer } from "@/lib/pdf/devanagari-processor";
+import { extractPdfMediaAssets } from "@/lib/media/pdf-extractor";
+import {
+  deleteMediaAsset,
+  listMediaAssetsBySubject,
+  updateMediaAsset,
+} from "@/lib/media/store";
 import type { SourceType } from "@/lib/types";
 import type {
   EncodingStatus,
@@ -29,6 +37,7 @@ import type {
   OcrFallbackMode,
   PdfProcessChunk,
 } from "@/types/study-studio-v4";
+import type { MediaAsset } from "@/types/study-studio-v5";
 
 function parseKeepUserAnnotations(raw: unknown): boolean {
   if (typeof raw === "boolean") return raw;
@@ -60,24 +69,20 @@ export async function PUT(
   context: { params: Promise<{ id: string }> }
 ) {
   let savedAbsolutePath: string | null = null;
+  let newCreatedAssetIds: string[] = [];
 
   try {
     const { id: materialId } = await context.params;
-    const material = getMaterial(materialId);
-    if (!material) {
-      return NextResponse.json(
-        { error: "Study material not found." },
-        { status: 404 }
-      );
-    }
+    return await withUserScope(req, async ({ scope }) => {
+      const material = getMaterial(materialId);
+      if (!material) {
+        return NextResponse.json(
+          { error: "Study material not found." },
+          { status: 404 }
+        );
+      }
 
-    const subject = getSubject(material.subject_id);
-    if (!subject) {
-      return NextResponse.json(
-        { error: "Subject not found." },
-        { status: 404 }
-      );
-    }
+      const subject = assertSubjectOwnership(material.subject_id, scope);
 
     const contentType = req.headers.get("content-type") || "";
     let file: File | null = null;
@@ -161,6 +166,9 @@ export async function PUT(
         : "off";
 
     const keepUserAnnotations = parseKeepUserAnnotations(rawKeepAnnotations);
+    const previousAssetIds = listMediaAssetsBySubject(material.subject_id, {
+      materialId,
+    }).map((a) => a.id);
 
     let effectiveTitle = customTitle || material.title;
     let sourceType: SourceType = (material.source_type as SourceType) || "doc";
@@ -174,7 +182,12 @@ export async function PUT(
       chapter_title: string;
       topic_title: string;
       content_markdown: string;
+      media_start_sec?: number | null;
+      media_end_sec?: number | null;
     }[] = [];
+    let durationSec = 0;
+    let extractedNewAssets: MediaAsset[] = [];
+    const pdfChunkIndices = new Map<string, number>();
 
     if (file) {
       const uploadInfo = validateIngestUpload(file);
@@ -225,6 +238,43 @@ export async function PUT(
           topic_title: c.topicTitle,
           content_markdown: c.contentMarkdown,
         }));
+
+        try {
+          const pdfMedia = await extractPdfMediaAssets({
+            pdfBuffer: buffer,
+            subjectId: material.subject_id,
+            materialId,
+          });
+          extractedNewAssets = pdfMedia.assets;
+          newCreatedAssetIds = extractedNewAssets.map((a) => a.id);
+          if (extractedNewAssets.length > 0 && chunks.length > 0) {
+            const maxPage = Math.max(
+              1,
+              ...extractedNewAssets.map((a) =>
+                typeof a.page_number === "number" ? a.page_number : 1
+              )
+            );
+            const perChunkLines = new Map<number, string[]>();
+            for (const asset of extractedNewAssets) {
+              const p = Math.max(1, asset.page_number ?? 1);
+              const idx = Math.min(
+                chunks.length - 1,
+                Math.max(0, Math.floor(((p - 1) / maxPage) * chunks.length))
+              );
+              pdfChunkIndices.set(asset.id, idx);
+              const label = asset.caption || asset.alt_text || `Diagram (Page ${p})`;
+              const url = asset.public_url || `/api/media/${asset.file_path}`;
+              const list = perChunkLines.get(idx) ?? [];
+              list.push(`![${label.replace(/[\[\]]/g, "")}](${url})\n*${label}*`);
+              perChunkLines.set(idx, list);
+            }
+            for (const [idx, lines] of perChunkLines.entries()) {
+              chunks[idx].content_markdown = `${chunks[idx].content_markdown.trim()}\n\n### Extracted Figures & Diagrams\n\n${lines.join("\n\n")}`;
+            }
+          }
+        } catch {
+          // Do not block PDF replacement if media extraction fails
+        }
       } else if (uploadInfo.kind === "doc") {
         rawText = (await extractDocxToMarkdown(buffer)).trim();
         chunks = chunkMarkdown(rawText, effectiveTitle);
@@ -268,15 +318,25 @@ export async function PUT(
         originalRef = url;
         fileName = url;
         rawText = yt.markdown.trim();
+        durationSec = yt.durationSec;
+        chunks = attachChunkMediaTimestamps(
+          chunkMarkdown(rawText, effectiveTitle),
+          yt.durationSec
+        );
       } else {
-        const page = await extractWebsiteToMarkdown(url);
+        const page = await extractWebsiteToMarkdown(url, {
+          subjectId: material.subject_id,
+          materialId,
+        });
+        extractedNewAssets = page.extractedMediaAssets;
+        newCreatedAssetIds = extractedNewAssets.map((a) => a.id);
         effectiveTitle = customTitle || material.title || page.title;
         sourceType = "website";
         originalRef = page.finalUrl;
         fileName = page.finalUrl;
         rawText = page.markdown.trim();
+        chunks = chunkMarkdown(rawText, effectiveTitle);
       }
-      chunks = chunkMarkdown(rawText, effectiveTitle);
       encodingStatus = "clean";
     } else if (text) {
       effectiveTitle = customTitle || material.title;
@@ -294,6 +354,9 @@ export async function PUT(
     }
 
     if (!rawText || chunks.length === 0) {
+      for (const assetId of newCreatedAssetIds) {
+        deleteMediaAsset(assetId);
+      }
       return NextResponse.json(
         { error: "Replacement material produced no readable chunks." },
         { status: 422 }
@@ -310,10 +373,14 @@ export async function PUT(
       languageMode,
       encodingStatus,
       keepUserAnnotations,
+      durationSec,
       chunks,
     });
 
     if (!result) {
+      for (const assetId of newCreatedAssetIds) {
+        deleteMediaAsset(assetId);
+      }
       if (savedAbsolutePath && fs.existsSync(savedAbsolutePath)) {
         try {
           fs.unlinkSync(savedAbsolutePath);
@@ -332,6 +399,24 @@ export async function PUT(
       newIdSet.has(c.id)
     );
 
+    for (const asset of extractedNewAssets) {
+      const idx = pdfChunkIndices.get(asset.id);
+      const url = asset.public_url || `/api/media/${asset.file_path}`;
+      const matched =
+        (idx !== undefined ? updatedChunks[idx] : undefined) ||
+        updatedChunks.find((c) => c.content_markdown.includes(url)) ||
+        updatedChunks[0];
+      if (matched) {
+        updateMediaAsset(asset.id, { chunk_id: matched.id });
+      }
+    }
+
+    for (const oldAssetId of previousAssetIds) {
+      if (!newCreatedAssetIds.includes(oldAssetId)) {
+        deleteMediaAsset(oldAssetId);
+      }
+    }
+
     return NextResponse.json({
       material: result.material,
       chunks: updatedChunks,
@@ -340,7 +425,11 @@ export async function PUT(
       detectedFonts,
       mojibakePages,
     });
+    });
   } catch (err) {
+    for (const assetId of newCreatedAssetIds) {
+      deleteMediaAsset(assetId);
+    }
     if (savedAbsolutePath && fs.existsSync(savedAbsolutePath)) {
       try {
         fs.unlinkSync(savedAbsolutePath);

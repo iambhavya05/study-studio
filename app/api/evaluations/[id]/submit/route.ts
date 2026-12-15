@@ -9,6 +9,7 @@ import {
 } from "@/lib/db";
 import { aiProvider } from "@/lib/ai/provider";
 import { errorResponse } from "@/lib/api-helpers";
+import { assertEvaluationOwnership, withUserScope } from "@/lib/auth/guards";
 import type { Chunk } from "@/lib/types";
 
 export async function POST(
@@ -17,7 +18,9 @@ export async function POST(
 ) {
   try {
     const { id: evalId } = await context.params;
-    const initial = getEvaluationWithQuestions(evalId);
+    return await withUserScope(req, async ({ scope }) => {
+      assertEvaluationOwnership(evalId, scope);
+      const initial = getEvaluationWithQuestions(evalId);
     if (!initial) {
       return NextResponse.json(
         { error: "Evaluation not found." },
@@ -53,7 +56,7 @@ export async function POST(
     }
 
     const latest = getEvaluationWithQuestions(evalId)!;
-    const subject = getSubject(latest.evaluation.subject_id);
+    const subject = getSubject(latest.evaluation.subject_id, scope);
     if (!subject) {
       return NextResponse.json({ error: "Subject not found." }, { status: 404 });
     }
@@ -100,6 +103,7 @@ export async function POST(
     });
 
     return NextResponse.json(completed);
+    });
   } catch (err) {
     if (err instanceof ConflictError) {
       return NextResponse.json({ error: err.message }, { status: 409 });

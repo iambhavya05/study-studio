@@ -68,6 +68,7 @@ export interface ExplainSelectionInput {
   subjectObjective: string;
   domain: DomainCategory;
   languageMode: LanguageMode;
+  customPrompt?: string;
 }
 
 export interface AnswerDoubtInput {
@@ -227,6 +228,29 @@ export interface TestConnectionParams {
   baseUrl?: string;
 }
 
+export interface DraftObjectiveInput {
+  subjectTitle: string;
+  subjectObjective: string;
+  domain: DomainCategory;
+  materials: {
+    id: string;
+    title: string;
+    source_type: string;
+  }[];
+  chunks: Pick<
+    Chunk,
+    "id" | "material_id" | "source_id" | "chapter_title" | "topic_title" | "media_start_sec" | "media_end_sec"
+  >[];
+}
+
+export interface DraftObjectiveMilestone {
+  title: string;
+  description: string;
+  target_bloom_level: BloomLevel;
+  chunk_ids: string[];
+  material_ids: string[];
+}
+
 export interface AIProvider {
   testConnection(
     params: TestConnectionParams
@@ -274,6 +298,9 @@ export interface AIProvider {
   gradeLiveInterview(
     input: GradeLiveInterviewInput
   ): Promise<GradedLiveInterviewResult>;
+  draftSubjectObjectives(
+    input: DraftObjectiveInput
+  ): Promise<DraftObjectiveMilestone[]>;
 }
 
 interface ActiveAIConfig {
@@ -871,12 +898,14 @@ class UnifiedAIProvider implements AIProvider {
       `Format your response in clean Markdown with short scannable sections: a direct plain-language intuition, key mechanism/logic, and one concrete takeaway or example.`,
     ].join("\n\n");
 
+    const customNote = (input.customPrompt || "").trim();
     const prompt = [
       `Chapter: ${input.chapterTitle}`,
       `Topic: ${input.topicTitle}`,
       ``,
       `Highlighted Excerpt to Explain:`,
       `> ${input.selectedText}`,
+      ...(customNote ? [``, `Specific Learner Question / Instruction:`, customNote] : []),
       ``,
       `Surrounding Chunk Context:`,
       input.surroundingChunkMarkdown,
@@ -997,7 +1026,7 @@ class UnifiedAIProvider implements AIProvider {
     subjectTitle: string;
     domain: DomainCategory;
   }): Promise<string> {
-    const systemInstruction = `Clean and structure this YouTube video transcript into readable Markdown organized into chapters (# Chapter Title) and bite-sized topics (## Topic Title, ~350-500 words each). Fix punctuation and transcription typos while keeping all substantive facts intact. Do not summarize away important details.`;
+    const systemInstruction = `Clean and structure this YouTube video transcript into readable Markdown organized into chapters (# Chapter Title) and bite-sized topics (## Topic Title, ~350-500 words each). Fix punctuation and transcription typos while keeping all substantive facts intact. CRITICAL: Preserve the inline timestamp markers like **[m:ss]** or **[h:mm:ss]** at the start of sections and paragraphs so the learner can jump directly to that moment in the video. Do not summarize away important details.`;
 
     const out = await runModelCompletion({
       systemInstruction,
@@ -2114,6 +2143,132 @@ class UnifiedAIProvider implements AIProvider {
       chunkScores,
     };
   }
+
+  async draftSubjectObjectives(
+    input: DraftObjectiveInput
+  ): Promise<DraftObjectiveMilestone[]> {
+    const systemInstruction = [
+      buildDomainSystemFrame(
+        input.domain,
+        input.subjectTitle,
+        input.subjectObjective
+      ),
+      `Design a clear, progressive Knowledge Journey of 3 to 7 ordered learning milestones/objectives tailored to the learner's overall Subject Objective and available study materials/chunks.`,
+      `Sequence milestones logically from foundational understanding toward higher-order application/evaluation/creation, mapping exact existing chunk_ids (and material_ids when appropriate) to each milestone.`,
+    ].join("\n\n");
+
+    const catalogPayload = JSON.stringify({
+      materials: input.materials.slice(0, 30),
+      chunks: input.chunks.slice(0, 80).map((c) => ({
+        id: c.id,
+        material_id: c.material_id || c.source_id,
+        chapter_title: c.chapter_title,
+        topic_title: c.topic_title,
+        media_start_sec: c.media_start_sec ?? null,
+        media_end_sec: c.media_end_sec ?? null,
+      })),
+    });
+
+    const schema = {
+      type: Type.OBJECT,
+      properties: {
+        milestones: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              description: { type: Type.STRING },
+              target_bloom_level: {
+                type: Type.STRING,
+                enum: [
+                  "remember",
+                  "understand",
+                  "apply",
+                  "analyze",
+                  "evaluate",
+                  "create",
+                ],
+              },
+              chunk_ids: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              material_ids: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+            required: [
+              "title",
+              "description",
+              "target_bloom_level",
+              "chunk_ids",
+              "material_ids",
+            ],
+          },
+        },
+      },
+      required: ["milestones"],
+    };
+
+    const raw = await runModelCompletion({
+      systemInstruction,
+      messages: [
+        {
+          role: "user",
+          text: `Propose an ordered sequence of learning objectives for this study catalog:\n\n${catalogPayload}`,
+        },
+      ],
+      temperature: 0.25,
+      thinkingLevel: "LOW",
+      maxTokens: 4096,
+      geminiSchema: schema,
+      jsonDescription: `{ "milestones": [{ "title": "string", "description": "string", "target_bloom_level": "remember"|"understand"|"apply"|"analyze"|"evaluate"|"create", "chunk_ids": ["string"], "material_ids": ["string"] }] }`,
+    });
+
+    const parsed = parseJsonSafe<{
+      milestones?: Partial<DraftObjectiveMilestone>[];
+    }>(raw);
+
+    const validChunkIds = new Set(input.chunks.map((c) => c.id));
+    const validMaterialIds = new Set(input.materials.map((m) => m.id));
+    const validBlooms = new Set<BloomLevel>([
+      "remember",
+      "understand",
+      "apply",
+      "analyze",
+      "evaluate",
+      "create",
+    ]);
+
+    const items = (parsed?.milestones || [])
+      .filter((m) => typeof m.title === "string" && m.title.trim().length > 0)
+      .slice(0, 10)
+      .map((m, idx) => ({
+        title: m.title!.trim(),
+        description: (m.description || "").trim(),
+        target_bloom_level:
+          m.target_bloom_level && validBlooms.has(m.target_bloom_level)
+            ? m.target_bloom_level
+            : idx === 0
+              ? "understand"
+              : "apply",
+        chunk_ids: Array.isArray(m.chunk_ids)
+          ? m.chunk_ids.filter((id) => validChunkIds.has(id))
+          : [],
+        material_ids: Array.isArray(m.material_ids)
+          ? m.material_ids.filter((id) => validMaterialIds.has(id))
+          : [],
+      }));
+
+    if (items.length === 0) {
+      throw new AIProviderError(
+        "Model failed to draft valid learning objectives."
+      );
+    }
+    return items;
+  }
 }
 
 function escapeControlCharsInJsonStrings(input: string): string {
@@ -2555,4 +2710,20 @@ export function hasConfiguredApiKey(): boolean {
   }
   const keyName = getProviderKeySettingName(provider);
   return (getSetting(keyName) || "").trim().length > 0;
+}
+
+export async function completeStructuredJson(opts: {
+  systemInstruction: string;
+  prompt: string;
+  jsonDescription: string;
+  temperature?: number;
+}): Promise<string> {
+  return runModelCompletion({
+    systemInstruction: opts.systemInstruction,
+    messages: [{ role: "user", text: opts.prompt }],
+    temperature: opts.temperature ?? 0.2,
+    thinkingLevel: "LOW",
+    maxTokens: 4096,
+    jsonDescription: opts.jsonDescription,
+  });
 }

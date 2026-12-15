@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { connection, NextRequest, NextResponse } from "next/server";
 import { AUDIO_DIR } from "@/lib/db";
+import { errorResponse } from "@/lib/api-helpers";
+import { assertAudioFileOwnership, withUserScope } from "@/lib/auth/guards";
 
 function rangeNotSatisfiable(total: number): NextResponse {
   return new NextResponse(null, {
@@ -17,11 +19,14 @@ export async function GET(
   req: NextRequest,
   context: { params: Promise<{ filename: string }> }
 ) {
-  await connection();
-  const { filename } = await context.params;
-  const safeName = path.basename(filename);
-  const root = path.resolve(AUDIO_DIR);
-  const abs = path.resolve(root, safeName);
+  try {
+    await connection();
+    const { filename } = await context.params;
+    const safeName = path.basename(filename);
+    return await withUserScope(req, async ({ scope }) => {
+      assertAudioFileOwnership(safeName, scope);
+      const root = path.resolve(AUDIO_DIR);
+      const abs = path.resolve(root, safeName);
 
   if (!abs.startsWith(root + path.sep)) {
     return NextResponse.json({ error: "Audio not found." }, { status: 404 });
@@ -117,4 +122,8 @@ export async function GET(
       "X-Content-Type-Options": "nosniff",
     },
   });
+    });
+  } catch (err) {
+    return errorResponse(err, 404);
+  }
 }

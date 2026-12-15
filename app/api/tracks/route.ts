@@ -1,0 +1,1070 @@
+import { NextRequest, NextResponse } from "next/server";
+import { connection } from "next/server";
+import {
+  createSubject,
+  getDb,
+  getSubject,
+  listSubjects,
+  LOCAL_GUEST_USER_ID,
+  newId,
+  nowIso,
+  updateSubject,
+} from "@/lib/db";
+import { errorResponse } from "@/lib/api-helpers";
+import { EntityNotFoundError, withUserScope } from "@/lib/auth/guards";
+import { isValidDomain } from "@/lib/domains";
+import { seedObjectivesFromSyllabus } from "@/lib/objectives-store";
+import { parseSyllabusDeterministic } from "@/lib/syllabus-parser";
+import type { DomainCategory, Subject, SubjectMode } from "@/lib/types";
+import type {
+  ExamMockAttempt,
+  ExamSection,
+  ExamStage,
+  GoalTrack,
+  GoalTrackStatus,
+  GoalTrackType,
+  MilestoneBadgeType,
+  QuestionModality,
+  ResearchApproach,
+  ResearchApproachStatus,
+  ScoringRules,
+  StageKind,
+  TimerMode,
+  TrackMilestone,
+  TrackSubjectLink,
+  TrackVaultFile,
+  WorkDeliverable,
+  WorkDeliverableStatus,
+} from "@/types/study-studio-v6";
+
+const VALID_TRACK_TYPES = new Set<GoalTrackType>(["exam"]);
+const VALID_TRACK_STATUSES = new Set<GoalTrackStatus>([
+  "active",
+  "completed",
+  "archived",
+]);
+const VALID_STAGE_KINDS = new Set<StageKind>([
+  "objective",
+  "subjective",
+  "hybrid",
+  "adaptive",
+  "language_multimodal",
+  "oral_viva",
+  "practical_training",
+]);
+const VALID_TIMER_MODES = new Set<TimerMode>([
+  "combined",
+  "strict_sectional_lock",
+  "per_module_adaptive",
+  "multi_day_periods",
+  "untimed_log",
+]);
+const VALID_MODALITIES = new Set<QuestionModality>([
+  "mcq_single",
+  "mcq_multi_partial",
+  "numerical_tolerance",
+  "passage_case_set",
+  "matrix_match",
+  "written_short",
+  "written_essay",
+  "listening_audio",
+  "speaking_recorded",
+  "oral_interview_viva",
+]);
+const VALID_BADGE_TYPES = new Set<MilestoneBadgeType>([
+  "official",
+  "expected",
+  "milestone",
+  "deliverable",
+  "personal",
+]);
+const VALID_APPROACH_STATUSES = new Set<ResearchApproachStatus>([
+  "exploring",
+  "active",
+  "validated",
+  "parked",
+  "refuted",
+]);
+const VALID_DELIVERABLE_STATUSES = new Set<WorkDeliverableStatus>([
+  "planned",
+  "in_progress",
+  "blocked_by_theory",
+  "done",
+]);
+
+interface RawMilestoneRow {
+  id: string;
+  track_id: string;
+  stage_id: string | null;
+  title: string;
+  event_date: string;
+  date_end: string | null;
+  badge_type: MilestoneBadgeType;
+  is_completed: number;
+  order_index: number;
+}
+
+interface RawSectionRow {
+  id: string;
+  track_id: string;
+  stage_id: string;
+  subject_id: string | null;
+  title: string;
+  modalities_json: string;
+  question_count: number | null;
+  marks_weight: number | null;
+  section_duration_minutes: number | null;
+  scoring_rules_json: string;
+  is_optional: number;
+  is_exempt: number;
+  order_index: number;
+}
+
+interface RawAttemptRow {
+  id: string;
+  user_id: string;
+  track_id: string;
+  stage_id: string | null;
+  mode: ExamMockAttempt["mode"];
+  raw_score: number | null;
+  scaled_score: number | null;
+  max_score: number | null;
+  qualified: number | null;
+  section_breakdown_json: string;
+  responses_json: string;
+  duration_used_sec: number | null;
+  created_at: string;
+}
+
+interface SectionInput {
+  title?: string;
+  modalities?: QuestionModality[];
+  modalities_json?: string;
+  question_count?: number | null;
+  marks_weight?: number | null;
+  section_duration_minutes?: number | null;
+  scoring_rules?: Partial<ScoringRules>;
+  scoring_rules_json?: string;
+  is_optional?: boolean;
+  is_exempt?: boolean;
+  order_index?: number;
+  subject_id?: string | null;
+  subject_mapping?: {
+    mode?: "create" | "link" | "none";
+    existing_subject_id?: string | null;
+    new_subject_title?: string;
+    new_subject_objective?: string;
+    domain_category?: DomainCategory;
+    is_current_affairs?: boolean;
+    syllabus_excerpt?: string;
+  };
+  create_subject?: {
+    title?: string;
+    objective?: string;
+    domain_category?: DomainCategory;
+    subject_mode?: SubjectMode;
+    is_current_affairs?: boolean;
+    syllabus_text?: string;
+  };
+}
+
+interface StageInput {
+  title?: string;
+  stage_kind?: StageKind;
+  stage_date?: string | null;
+  duration_minutes?: number | null;
+  timer_mode?: TimerMode;
+  gate_rules?: Record<string, unknown>;
+  gate_rules_json?: string;
+  order_index?: number;
+  sections?: SectionInput[];
+}
+
+interface SubjectLinkInput {
+  subject_id?: string;
+  role_label?: string;
+  weight?: number;
+  order_index?: number;
+  is_current_affairs?: boolean;
+  subject_mode?: SubjectMode;
+  create_subject?: {
+    title?: string;
+    objective?: string;
+    domain_category?: DomainCategory;
+    subject_mode?: SubjectMode;
+    is_current_affairs?: boolean;
+    syllabus_text?: string;
+  };
+}
+
+interface MilestoneInput {
+  title?: string;
+  event_date?: string;
+  date_end?: string | null;
+  badge_type?: MilestoneBadgeType;
+  stage_id?: string | null;
+  stage_index?: number | null;
+  is_completed?: boolean;
+  order_index?: number;
+}
+
+interface ApproachInput {
+  title?: string;
+  hypothesis?: string;
+  methodology_markdown?: string;
+  assumptions?: string[];
+  assumptions_json?: string;
+  findings_markdown?: string;
+  status?: ResearchApproachStatus;
+  order_index?: number;
+}
+
+interface DeliverableInput {
+  title?: string;
+  description?: string;
+  required_subject_ids?: string[];
+  required_subject_ids_json?: string;
+  status?: WorkDeliverableStatus;
+  due_date?: string | null;
+  order_index?: number;
+}
+
+function safeSerializeJson(
+  val: unknown,
+  fallbackObj: unknown
+): string {
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return JSON.stringify(fallbackObj);
+    try {
+      JSON.parse(trimmed);
+      return trimmed;
+    } catch {
+      return JSON.stringify(fallbackObj);
+    }
+  }
+  if (val && typeof val === "object") {
+    return JSON.stringify(val);
+  }
+  return JSON.stringify(fallbackObj);
+}
+
+function toFiniteOrNull(val: unknown): number | null {
+  if (typeof val === "number" && Number.isFinite(val)) return val;
+  if (typeof val === "string" && val.trim() !== "") {
+    const n = Number(val);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function hydrateTrackBundle(trackId: string, scope: string | null) {
+  const db = getDb();
+  const track = db
+    .prepare("SELECT * FROM goal_tracks WHERE id = ?")
+    .get(trackId) as GoalTrack;
+
+  const stages = db
+    .prepare("SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC")
+    .all(trackId) as ExamStage[];
+
+  const rawSections = db
+    .prepare(
+      "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC"
+    )
+    .all(trackId) as RawSectionRow[];
+  const sections: ExamSection[] = rawSections.map((r) => ({
+    ...r,
+    is_optional: Boolean(r.is_optional),
+    is_exempt: Boolean(r.is_exempt),
+  }));
+
+  const rawMilestones = db
+    .prepare(
+      "SELECT * FROM track_milestones WHERE track_id = ? ORDER BY event_date ASC, order_index ASC"
+    )
+    .all(trackId) as RawMilestoneRow[];
+  const milestones: TrackMilestone[] = rawMilestones.map((m) => ({
+    ...m,
+    is_completed: Boolean(m.is_completed),
+  }));
+
+  const rawLinks = db
+    .prepare(
+      "SELECT * FROM track_subjects WHERE track_id = ? ORDER BY order_index ASC"
+    )
+    .all(trackId) as TrackSubjectLink[];
+
+  const subjectIdSet = new Set<string>();
+  for (const l of rawLinks) subjectIdSet.add(l.subject_id);
+  for (const s of sections) {
+    if (s.subject_id) subjectIdSet.add(s.subject_id);
+  }
+
+  const subjects: Subject[] = [];
+  const subjectMap = new Map<string, Subject>();
+  for (const sid of subjectIdSet) {
+    const subj = getSubject(sid, scope);
+    if (subj) {
+      subjects.push(subj);
+      subjectMap.set(sid, subj);
+    }
+  }
+
+  const subjectLinks: TrackSubjectLink[] = rawLinks.map((l) => {
+    const s = subjectMap.get(l.subject_id);
+    return {
+      ...l,
+      subject_title: s?.title,
+      subject_mode: s?.subject_mode,
+      study_percent: s?.study_percent,
+      verified_percent: s?.verified_percent,
+    };
+  });
+
+  const rawAttempts = db
+    .prepare(
+      "SELECT * FROM exam_mock_attempts WHERE track_id = ? ORDER BY created_at DESC"
+    )
+    .all(trackId) as RawAttemptRow[];
+  const attempts: ExamMockAttempt[] = rawAttempts.map((a) => ({
+    ...a,
+    qualified: a.qualified === null ? null : Boolean(a.qualified),
+  }));
+
+  const approaches = db
+    .prepare(
+      "SELECT * FROM research_approaches WHERE track_id = ? ORDER BY order_index ASC"
+    )
+    .all(trackId) as ResearchApproach[];
+
+  const vaultFiles = db
+    .prepare(
+      "SELECT * FROM track_vault_files WHERE track_id = ? ORDER BY created_at DESC"
+    )
+    .all(trackId) as TrackVaultFile[];
+
+  const deliverables = db
+    .prepare(
+      "SELECT * FROM work_deliverables WHERE track_id = ? ORDER BY order_index ASC"
+    )
+    .all(trackId) as WorkDeliverable[];
+
+  return {
+    track,
+    stages,
+    sections,
+    milestones,
+    subjectLinks,
+    subjects,
+    attempts,
+    approaches,
+    vaultFiles,
+    deliverables,
+  };
+}
+
+export async function GET(req: NextRequest) {
+  try {
+    await connection();
+    return await withUserScope(req, ({ scope }) => {
+      const db = getDb();
+      const effectiveUserId = scope ?? LOCAL_GUEST_USER_ID;
+      const trackTypeParam = req.nextUrl.searchParams.get("track_type");
+      const statusParam = req.nextUrl.searchParams.get("status");
+
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (scope && scope !== LOCAL_GUEST_USER_ID) {
+        clauses.push("user_id = ?");
+        params.push(effectiveUserId);
+      }
+
+      if (
+        trackTypeParam &&
+        VALID_TRACK_TYPES.has(trackTypeParam as GoalTrackType)
+      ) {
+        clauses.push("track_type = ?");
+        params.push(trackTypeParam);
+      } else {
+        clauses.push("track_type = 'exam'");
+      }
+      if (
+        statusParam &&
+        VALID_TRACK_STATUSES.has(statusParam as GoalTrackStatus)
+      ) {
+        clauses.push("status = ?");
+        params.push(statusParam);
+      }
+
+      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const tracks = db
+        .prepare(
+          `SELECT * FROM goal_tracks ${whereSql} ORDER BY updated_at DESC`
+        )
+        .all(...params) as GoalTrack[];
+
+      if (tracks.length === 0) {
+        return NextResponse.json({ tracks: [] });
+      }
+
+      const ids = tracks.map((t) => t.id);
+      const ph = ids.map(() => "?").join(",");
+
+      const stagesCountRows = db
+        .prepare(
+          `SELECT track_id, COUNT(*) AS cnt FROM exam_stages WHERE track_id IN (${ph}) GROUP BY track_id`
+        )
+        .all(...ids) as { track_id: string; cnt: number }[];
+      const sectionsCountRows = db
+        .prepare(
+          `SELECT track_id, COUNT(*) AS cnt FROM exam_sections WHERE track_id IN (${ph}) GROUP BY track_id`
+        )
+        .all(...ids) as { track_id: string; cnt: number }[];
+      const milestonesRows = db
+        .prepare(
+          `SELECT track_id, COUNT(*) AS total_cnt, SUM(CASE WHEN is_completed = 1 THEN 1 ELSE 0 END) AS done_cnt
+           FROM track_milestones WHERE track_id IN (${ph}) GROUP BY track_id`
+        )
+        .all(...ids) as { track_id: string; total_cnt: number; done_cnt: number }[];
+      const attemptsCountRows = db
+        .prepare(
+          `SELECT track_id, COUNT(*) AS cnt FROM exam_mock_attempts WHERE track_id IN (${ph}) GROUP BY track_id`
+        )
+        .all(...ids) as { track_id: string; cnt: number }[];
+      const approachesCountRows = db
+        .prepare(
+          `SELECT track_id, COUNT(*) AS cnt FROM research_approaches WHERE track_id IN (${ph}) GROUP BY track_id`
+        )
+        .all(...ids) as { track_id: string; cnt: number }[];
+      const deliverablesCountRows = db
+        .prepare(
+          `SELECT track_id, COUNT(*) AS cnt FROM work_deliverables WHERE track_id IN (${ph}) GROUP BY track_id`
+        )
+        .all(...ids) as { track_id: string; cnt: number }[];
+      const linkRows = db
+        .prepare(
+          `SELECT * FROM track_subjects WHERE track_id IN (${ph}) ORDER BY order_index ASC`
+        )
+        .all(...ids) as TrackSubjectLink[];
+
+      const userSubjects = listSubjects(scope);
+      const subjectMap = new Map(userSubjects.map((s) => [s.id, s]));
+
+      const linksByTrack = new Map<string, TrackSubjectLink[]>();
+      for (const l of linkRows) {
+        const s = subjectMap.get(l.subject_id);
+        const enriched: TrackSubjectLink = {
+          ...l,
+          subject_title: s?.title,
+          subject_mode: s?.subject_mode,
+          study_percent: s?.study_percent,
+          verified_percent: s?.verified_percent,
+        };
+        const arr = linksByTrack.get(l.track_id) ?? [];
+        arr.push(enriched);
+        linksByTrack.set(l.track_id, arr);
+      }
+
+      const stageCounts = new Map(stagesCountRows.map((r) => [r.track_id, r.cnt]));
+      const sectionCounts = new Map(
+        sectionsCountRows.map((r) => [r.track_id, r.cnt])
+      );
+      const milestoneMap = new Map(milestonesRows.map((r) => [r.track_id, r]));
+      const attemptCounts = new Map(
+        attemptsCountRows.map((r) => [r.track_id, r.cnt])
+      );
+      const approachCounts = new Map(
+        approachesCountRows.map((r) => [r.track_id, r.cnt])
+      );
+      const deliverableCounts = new Map(
+        deliverablesCountRows.map((r) => [r.track_id, r.cnt])
+      );
+
+      const enriched = tracks.map((t) => {
+        const m = milestoneMap.get(t.id);
+        const links = linksByTrack.get(t.id) ?? [];
+        return {
+          ...t,
+          stagesCount: stageCounts.get(t.id) ?? 0,
+          sectionsCount: sectionCounts.get(t.id) ?? 0,
+          milestonesCount: m?.total_cnt ?? 0,
+          completedMilestonesCount: m?.done_cnt ?? 0,
+          attemptsCount: attemptCounts.get(t.id) ?? 0,
+          approachesCount: approachCounts.get(t.id) ?? 0,
+          deliverablesCount: deliverableCounts.get(t.id) ?? 0,
+          subjectLinks: links,
+        };
+      });
+
+      return NextResponse.json({ tracks: enriched });
+    });
+  } catch (err) {
+    return errorResponse(err, 400);
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    return await withUserScope(req, async ({ scope }) => {
+      const effectiveUserId = scope ?? LOCAL_GUEST_USER_ID;
+      const body = (await req.json()) as {
+        track_type?: string;
+        title?: string;
+        objective_statement?: string;
+        target_date?: string | null;
+        daily_minutes?: number;
+        config?: Record<string, unknown>;
+        config_json?: string | Record<string, unknown>;
+        status?: string;
+        stages?: StageInput[];
+        subject_links?: SubjectLinkInput[];
+        subjectLinks?: SubjectLinkInput[];
+        linked_subject_ids?: string[];
+        subject_ids?: string[];
+        new_subjects?: {
+          title?: string;
+          objective?: string;
+          domain_category?: DomainCategory;
+          subject_mode?: SubjectMode;
+          is_current_affairs?: boolean;
+          role_label?: string;
+          weight?: number;
+        }[];
+        milestones?: MilestoneInput[];
+        approaches?: ApproachInput[];
+        deliverables?: DeliverableInput[];
+      };
+
+      const trackType: GoalTrackType =
+        typeof body.track_type === "string" &&
+        VALID_TRACK_TYPES.has(body.track_type as GoalTrackType)
+          ? (body.track_type as GoalTrackType)
+          : body.track_type === undefined
+            ? "exam"
+            : (() => {
+                throw new Error(
+                  "Invalid track_type. Only 'exam' tracks are supported."
+                );
+              })();
+
+      const title = typeof body.title === "string" ? body.title.trim() : "";
+      if (!title) {
+        return NextResponse.json(
+          { error: "Track title is required." },
+          { status: 400 }
+        );
+      }
+
+      const status: GoalTrackStatus =
+        typeof body.status === "string" &&
+        VALID_TRACK_STATUSES.has(body.status as GoalTrackStatus)
+          ? (body.status as GoalTrackStatus)
+          : "active";
+
+      const dailyMinutes = Math.min(
+        1440,
+        Math.max(
+          5,
+          Math.round(toFiniteOrNull(body.daily_minutes) ?? 120)
+        )
+      );
+      const targetDate =
+        typeof body.target_date === "string" && body.target_date.trim()
+          ? body.target_date.trim()
+          : null;
+      const objectiveStatement =
+        typeof body.objective_statement === "string"
+          ? body.objective_statement.trim()
+          : "";
+
+      const configRaw =
+        body.config_json !== undefined ? body.config_json : body.config ?? {};
+      const configJson = safeSerializeJson(configRaw, {});
+      let parsedConfigObj: Record<string, unknown> = {};
+      try {
+        parsedConfigObj = JSON.parse(configJson) as Record<string, unknown>;
+      } catch {
+        parsedConfigObj = {};
+      }
+
+      const stageInputs = Array.isArray(body.stages) ? body.stages : [];
+      const linkInputs: SubjectLinkInput[] = [
+        ...(Array.isArray(body.subject_links) ? body.subject_links : []),
+        ...(Array.isArray(body.subjectLinks) ? body.subjectLinks : []),
+      ];
+      const shorthandIds = [
+        ...(Array.isArray(body.linked_subject_ids)
+          ? body.linked_subject_ids
+          : []),
+        ...(Array.isArray(body.subject_ids) ? body.subject_ids : []),
+      ].filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+      for (const sid of shorthandIds) {
+        if (!linkInputs.some((l) => l.subject_id === sid)) {
+          linkInputs.push({ subject_id: sid });
+        }
+      }
+      if (Array.isArray(body.new_subjects)) {
+        for (const ns of body.new_subjects) {
+          if (ns?.title?.trim()) {
+            linkInputs.push({
+              role_label: ns.role_label || "core",
+              weight: ns.weight ?? 1.0,
+              is_current_affairs:
+                ns.is_current_affairs === true ||
+                ns.subject_mode === "current_affairs",
+              subject_mode: ns.subject_mode,
+              create_subject: ns,
+            });
+          }
+        }
+      }
+
+      // Pre-verify ownership of every referenced existing subject
+      const referencedIds = new Set<string>();
+      for (const st of stageInputs) {
+        for (const sec of st.sections ?? []) {
+          if (sec.subject_id) referencedIds.add(sec.subject_id);
+          if (
+            sec.subject_mapping?.mode === "link" &&
+            sec.subject_mapping.existing_subject_id
+          ) {
+            referencedIds.add(sec.subject_mapping.existing_subject_id);
+          }
+        }
+      }
+      for (const l of linkInputs) {
+        if (l.subject_id) referencedIds.add(l.subject_id);
+      }
+      for (const d of body.deliverables ?? []) {
+        if (Array.isArray(d.required_subject_ids)) {
+          for (const sid of d.required_subject_ids) {
+            if (typeof sid === "string" && sid.trim()) referencedIds.add(sid);
+          }
+        }
+      }
+      for (const sid of referencedIds) {
+        const found = getSubject(sid, scope);
+        if (!found) {
+          throw new EntityNotFoundError(
+            `Referenced study subject (${sid}) was not found.`
+          );
+        }
+      }
+
+      const db = getDb();
+      const trackId = newId();
+      const ts = nowIso();
+
+      const tx = db.transaction(() => {
+        db.prepare(
+          `INSERT INTO goal_tracks (
+            id, user_id, track_type, title, objective_statement,
+            target_date, daily_minutes, config_json, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          trackId,
+          effectiveUserId,
+          trackType,
+          title,
+          objectiveStatement,
+          targetDate,
+          dailyMinutes,
+          configJson,
+          status,
+          ts,
+          ts
+        );
+
+        const upsertTrackSubject = db.prepare(
+          `INSERT INTO track_subjects (id, track_id, subject_id, role_label, weight, order_index)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(track_id, subject_id) DO UPDATE SET
+             role_label = excluded.role_label,
+             weight = excluded.weight`
+        );
+        let linkOrderCounter = 0;
+        let hasCaSubject = false;
+
+        const createOrUpdateLinkedSubject = (params: {
+          mode: "create" | "link";
+          existingId?: string | null;
+          title?: string;
+          objective?: string;
+          domain?: DomainCategory;
+          isCa?: boolean;
+          syllabusText?: string;
+          roleLabel?: string;
+          weight?: number;
+        }): string | null => {
+          const isCa = Boolean(params.isCa);
+          if (params.mode === "link" && params.existingId) {
+            const existing = getSubject(params.existingId, scope);
+            if (!existing) {
+              throw new EntityNotFoundError("Linked subject not found.");
+            }
+            if (isCa && existing.subject_mode !== "current_affairs") {
+              updateSubject(existing.id, { subject_mode: "current_affairs" });
+            }
+            if (isCa || existing.subject_mode === "current_affairs") {
+              hasCaSubject = true;
+            }
+            upsertTrackSubject.run(
+              newId(),
+              trackId,
+              existing.id,
+              (params.roleLabel || existing.title || "core").slice(0, 120),
+              toFiniteOrNull(params.weight) ?? 1.0,
+              linkOrderCounter++
+            );
+            return existing.id;
+          }
+
+          if (params.mode === "create") {
+            const subjTitle = (params.title || "").trim();
+            if (!subjTitle) return null;
+            const subjObj =
+              (params.objective || "").trim() ||
+              `Master ${subjTitle} for ${title}.`;
+            const domain: DomainCategory = isValidDomain(params.domain)
+              ? params.domain
+              : "other";
+            const rawSyllabus = (params.syllabusText || "").trim();
+            const parsedSyllabus = rawSyllabus
+              ? parseSyllabusDeterministic(rawSyllabus, {
+                  subjectTitle: subjTitle,
+                  subjectObjective: subjObj,
+                })
+              : null;
+
+            const createdSubj = createSubject({
+              title: subjTitle,
+              objective: subjObj,
+              domain_category: domain,
+              subject_mode: isCa ? "current_affairs" : "standard",
+              syllabus_text: rawSyllabus || null,
+              syllabus_meta_json: parsedSyllabus
+                ? JSON.stringify(parsedSyllabus)
+                : null,
+              user_id: scope,
+            });
+            if (
+              parsedSyllabus &&
+              parsedSyllabus.parts.length > 0
+            ) {
+              seedObjectivesFromSyllabus(createdSubj.id, parsedSyllabus, {
+                replaceExisting: true,
+              });
+            }
+            if (isCa) {
+              hasCaSubject = true;
+            }
+            upsertTrackSubject.run(
+              newId(),
+              trackId,
+              createdSubj.id,
+              (params.roleLabel || subjTitle || "core").slice(0, 120),
+              toFiniteOrNull(params.weight) ?? 1.0,
+              linkOrderCounter++
+            );
+            return createdSubj.id;
+          }
+          return null;
+        };
+
+        const insertStage = db.prepare(
+          `INSERT INTO exam_stages (
+            id, track_id, title, stage_kind, stage_date, duration_minutes, timer_mode, gate_rules_json, order_index
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        const insertSection = db.prepare(
+          `INSERT INTO exam_sections (
+            id, track_id, stage_id, subject_id, title, modalities_json,
+            question_count, marks_weight, section_duration_minutes,
+            scoring_rules_json, is_optional, is_exempt, order_index
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+
+        const createdStageIds: string[] = [];
+        stageInputs.forEach((st, sIdx) => {
+          const stageId = newId();
+          createdStageIds.push(stageId);
+
+          const stageKind: StageKind =
+            st.stage_kind && VALID_STAGE_KINDS.has(st.stage_kind)
+              ? st.stage_kind
+              : "objective";
+          const timerMode: TimerMode =
+            st.timer_mode && VALID_TIMER_MODES.has(st.timer_mode)
+              ? st.timer_mode
+              : "combined";
+          const gateRulesJson = safeSerializeJson(
+            st.gate_rules_json ?? st.gate_rules,
+            { counts_toward_merit: true }
+          );
+
+          insertStage.run(
+            stageId,
+            trackId,
+            (st.title || `Stage ${sIdx + 1}`).trim(),
+            stageKind,
+            typeof st.stage_date === "string" && st.stage_date.trim()
+              ? st.stage_date.trim()
+              : null,
+            toFiniteOrNull(st.duration_minutes),
+            timerMode,
+            gateRulesJson,
+            toFiniteOrNull(st.order_index) ?? sIdx
+          );
+
+          const secs = Array.isArray(st.sections) ? st.sections : [];
+          secs.forEach((sec, secIdx) => {
+            const secTitle = (sec.title || `Section ${secIdx + 1}`).trim();
+            let resolvedSubjectId: string | null = null;
+
+            const map = sec.subject_mapping;
+            if (map?.mode === "link" && map.existing_subject_id) {
+              resolvedSubjectId = createOrUpdateLinkedSubject({
+                mode: "link",
+                existingId: map.existing_subject_id,
+                isCa: map.is_current_affairs,
+                roleLabel: secTitle,
+                weight: sec.marks_weight ?? 1.0,
+              });
+            } else if (map?.mode === "create") {
+              resolvedSubjectId = createOrUpdateLinkedSubject({
+                mode: "create",
+                title: map.new_subject_title || secTitle,
+                objective: map.new_subject_objective,
+                domain: map.domain_category,
+                isCa: map.is_current_affairs,
+                syllabusText: map.syllabus_excerpt,
+                roleLabel: secTitle,
+                weight: sec.marks_weight ?? 1.0,
+              });
+            } else if (sec.create_subject?.title) {
+              resolvedSubjectId = createOrUpdateLinkedSubject({
+                mode: "create",
+                title: sec.create_subject.title,
+                objective: sec.create_subject.objective,
+                domain: sec.create_subject.domain_category,
+                isCa:
+                  sec.create_subject.is_current_affairs === true ||
+                  sec.create_subject.subject_mode === "current_affairs",
+                syllabusText: sec.create_subject.syllabus_text,
+                roleLabel: secTitle,
+                weight: sec.marks_weight ?? 1.0,
+              });
+            } else if (sec.subject_id) {
+              resolvedSubjectId = createOrUpdateLinkedSubject({
+                mode: "link",
+                existingId: sec.subject_id,
+                roleLabel: secTitle,
+                weight: sec.marks_weight ?? 1.0,
+              });
+            }
+
+            let modalitiesArr: QuestionModality[] = ["mcq_single"];
+            if (Array.isArray(sec.modalities) && sec.modalities.length > 0) {
+              const filtered = sec.modalities.filter((m) =>
+                VALID_MODALITIES.has(m)
+              );
+              if (filtered.length > 0) modalitiesArr = filtered;
+            } else if (typeof sec.modalities_json === "string") {
+              try {
+                const parsed = JSON.parse(sec.modalities_json) as unknown[];
+                const filtered = parsed.filter(
+                  (m): m is QuestionModality =>
+                    typeof m === "string" &&
+                    VALID_MODALITIES.has(m as QuestionModality)
+                );
+                if (filtered.length > 0) modalitiesArr = filtered;
+              } catch {
+                // fallback to default
+              }
+            }
+
+            const scoringJson = safeSerializeJson(
+              sec.scoring_rules_json ?? sec.scoring_rules,
+              {
+                correct_marks: 1,
+                wrong_penalty: 0,
+                blank_penalty: 0,
+                partial_credit_rule: "all_or_nothing",
+                scale_transform: "raw",
+              }
+            );
+
+            insertSection.run(
+              newId(),
+              trackId,
+              stageId,
+              resolvedSubjectId,
+              secTitle,
+              JSON.stringify(modalitiesArr),
+              toFiniteOrNull(sec.question_count),
+              toFiniteOrNull(sec.marks_weight),
+              toFiniteOrNull(sec.section_duration_minutes),
+              scoringJson,
+              sec.is_optional ? 1 : 0,
+              sec.is_exempt ? 1 : 0,
+              toFiniteOrNull(sec.order_index) ?? secIdx
+            );
+          });
+        });
+
+        for (const link of linkInputs) {
+          if (link.create_subject?.title) {
+            createOrUpdateLinkedSubject({
+              mode: "create",
+              title: link.create_subject.title,
+              objective: link.create_subject.objective,
+              domain: link.create_subject.domain_category,
+              isCa:
+                link.is_current_affairs === true ||
+                link.subject_mode === "current_affairs" ||
+                link.create_subject.is_current_affairs === true ||
+                link.create_subject.subject_mode === "current_affairs",
+              syllabusText: link.create_subject.syllabus_text,
+              roleLabel: link.role_label || "core",
+              weight: link.weight ?? 1.0,
+            });
+          } else if (link.subject_id) {
+            createOrUpdateLinkedSubject({
+              mode: "link",
+              existingId: link.subject_id,
+              isCa:
+                link.is_current_affairs === true ||
+                link.subject_mode === "current_affairs",
+              roleLabel: link.role_label || "core",
+              weight: link.weight ?? 1.0,
+            });
+          }
+        }
+
+        // If Exam Track enabled temporal Current Affairs stream without a mapped CA subject yet, scaffold one automatically
+        if (
+          trackType === "exam" &&
+          parsedConfigObj.includeCurrentAffairs === true &&
+          !hasCaSubject
+        ) {
+          createOrUpdateLinkedSubject({
+            mode: "create",
+            title: `${title} — Current Affairs`,
+            objective: `Daily temporal current affairs, issue threads, and date-range recall for ${title}.`,
+            domain: "legal",
+            isCa: true,
+            roleLabel: "Current Affairs Stream",
+            weight: 1.0,
+          });
+        }
+
+        if (Array.isArray(body.milestones)) {
+          const insertMilestone = db.prepare(
+            `INSERT INTO track_milestones (
+              id, track_id, stage_id, title, event_date, date_end, badge_type, is_completed, order_index
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          );
+          body.milestones.forEach((m, mIdx) => {
+            if (!m?.title?.trim() || !m?.event_date?.trim()) return;
+            const resolvedStageId =
+              m.stage_id ??
+              (typeof m.stage_index === "number" &&
+              createdStageIds[m.stage_index]
+                ? createdStageIds[m.stage_index]
+                : null);
+            const badge: MilestoneBadgeType =
+              m.badge_type && VALID_BADGE_TYPES.has(m.badge_type)
+                ? m.badge_type
+                : "milestone";
+            insertMilestone.run(
+              newId(),
+              trackId,
+              resolvedStageId,
+              m.title.trim(),
+              m.event_date.trim(),
+              typeof m.date_end === "string" && m.date_end.trim()
+                ? m.date_end.trim()
+                : null,
+              badge,
+              m.is_completed ? 1 : 0,
+              toFiniteOrNull(m.order_index) ?? mIdx
+            );
+          });
+        }
+
+        if (Array.isArray(body.approaches)) {
+          const insertApproach = db.prepare(
+            `INSERT INTO research_approaches (
+              id, track_id, title, hypothesis, methodology_markdown,
+              assumptions_json, findings_markdown, status, order_index, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          );
+          body.approaches.forEach((ap, aIdx) => {
+            if (!ap?.title?.trim()) return;
+            const apStatus: ResearchApproachStatus =
+              ap.status && VALID_APPROACH_STATUSES.has(ap.status)
+                ? ap.status
+                : "exploring";
+            const assumptionsJson = safeSerializeJson(
+              ap.assumptions_json ?? ap.assumptions,
+              []
+            );
+            insertApproach.run(
+              newId(),
+              trackId,
+              ap.title.trim(),
+              (ap.hypothesis || "").trim(),
+              ap.methodology_markdown || "",
+              assumptionsJson,
+              ap.findings_markdown || "",
+              apStatus,
+              toFiniteOrNull(ap.order_index) ?? aIdx,
+              ts,
+              ts
+            );
+          });
+        }
+
+        if (Array.isArray(body.deliverables)) {
+          const insertDeliverable = db.prepare(
+            `INSERT INTO work_deliverables (
+              id, track_id, title, description, required_subject_ids_json,
+              status, due_date, order_index, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          );
+          body.deliverables.forEach((del, dIdx) => {
+            if (!del?.title?.trim()) return;
+            const delStatus: WorkDeliverableStatus =
+              del.status && VALID_DELIVERABLE_STATUSES.has(del.status)
+                ? del.status
+                : "planned";
+            const reqSubjsJson = safeSerializeJson(
+              del.required_subject_ids_json ?? del.required_subject_ids,
+              []
+            );
+            insertDeliverable.run(
+              newId(),
+              trackId,
+              del.title.trim(),
+              (del.description || "").trim(),
+              reqSubjsJson,
+              delStatus,
+              typeof del.due_date === "string" && del.due_date.trim()
+                ? del.due_date.trim()
+                : null,
+              toFiniteOrNull(del.order_index) ?? dIdx,
+              ts
+            );
+          });
+        }
+      });
+
+      tx();
+      const hydrated = hydrateTrackBundle(trackId, scope);
+      return NextResponse.json(hydrated, { status: 201 });
+    });
+  } catch (err) {
+    return errorResponse(err, 400);
+  }
+}

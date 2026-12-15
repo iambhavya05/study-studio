@@ -3,7 +3,6 @@ import { connection } from "next/server";
 import {
   clearDoubtsByChunk,
   createDoubtMessage,
-  getChunk,
   getSubject,
   listDoubtsByChunk,
 } from "@/lib/db";
@@ -13,18 +12,22 @@ import {
 } from "@/lib/materials/store";
 import { aiProvider } from "@/lib/ai/provider";
 import { errorResponse } from "@/lib/api-helpers";
+import { assertChunkOwnership, withUserScope } from "@/lib/auth/guards";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  await connection();
-  const { id } = await context.params;
-  const chunk = getChunk(id);
-  if (!chunk) {
-    return NextResponse.json({ error: "Chunk not found." }, { status: 404 });
+  try {
+    await connection();
+    const { id } = await context.params;
+    return await withUserScope(req, ({ scope }) => {
+      assertChunkOwnership(id, scope);
+      return NextResponse.json({ doubts: listDoubtsByChunk(id) });
+    });
+  } catch (err) {
+    return errorResponse(err, 401);
   }
-  return NextResponse.json({ doubts: listDoubtsByChunk(id) });
 }
 
 export async function POST(
@@ -33,20 +36,18 @@ export async function POST(
 ) {
   try {
     const { id } = await context.params;
-    const chunk = getChunk(id);
-    if (!chunk) {
-      return NextResponse.json({ error: "Chunk not found." }, { status: 404 });
-    }
-    if (!isChunkMaterialActive(chunk)) {
-      return NextResponse.json(
-        { error: INACTIVE_MATERIAL_AI_ERROR },
-        { status: 400 }
-      );
-    }
-    const subject = getSubject(chunk.subject_id);
-    if (!subject) {
-      return NextResponse.json({ error: "Subject not found." }, { status: 404 });
-    }
+    return await withUserScope(req, async ({ scope }) => {
+      const chunk = assertChunkOwnership(id, scope);
+      if (!isChunkMaterialActive(chunk)) {
+        return NextResponse.json(
+          { error: INACTIVE_MATERIAL_AI_ERROR },
+          { status: 400 }
+        );
+      }
+      const subject = getSubject(chunk.subject_id, scope);
+      if (!subject) {
+        return NextResponse.json({ error: "Subject not found." }, { status: 404 });
+      }
 
     const body = (await req.json()) as { message?: string };
     const question = (body.message || "").trim();
@@ -84,16 +85,24 @@ export async function POST(
       { userMessage: userMsg, assistantMessage: assistantMsg },
       { status: 201 }
     );
+    });
   } catch (err) {
     return errorResponse(err, 400);
   }
 }
 
 export async function DELETE(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const { id } = await context.params;
-  clearDoubtsByChunk(id);
-  return NextResponse.json({ ok: true });
+  try {
+    const { id } = await context.params;
+    return await withUserScope(req, ({ scope }) => {
+      assertChunkOwnership(id, scope);
+      clearDoubtsByChunk(id);
+      return NextResponse.json({ ok: true });
+    });
+  } catch (err) {
+    return errorResponse(err, 400);
+  }
 }

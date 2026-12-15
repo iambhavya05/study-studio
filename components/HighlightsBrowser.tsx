@@ -285,7 +285,7 @@ export function HighlightsBrowser({
 
                   <div className="flex items-center gap-2">
                     <span className="text-[10px] text-[#a8a29e]">
-                      {new Date(hl.created_at).toLocaleDateString()}
+                      {String(hl.created_at || "").slice(0, 10)}
                     </span>
                     <button
                       type="button"

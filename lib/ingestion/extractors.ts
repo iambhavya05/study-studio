@@ -10,7 +10,16 @@ import TurndownService from "turndown";
 import { YoutubeTranscript } from "youtube-transcript";
 import { UPLOAD_DIR } from "@/lib/db";
 import { aiProvider, hasConfiguredApiKey } from "@/lib/ai/provider";
+import {
+  buildYoutubeWatchUrl,
+  extractYoutubeVideoId,
+  formatTimestamp,
+  parseTimestampToSeconds,
+} from "@/lib/youtube";
+import type { ChunkDraft } from "@/lib/ingestion/chunker";
+import { extractWebMediaAssets } from "@/lib/media/web-extractor";
 import type { DomainCategory, SourceType } from "@/lib/types";
+import type { MediaAsset } from "@/types/study-studio-v5";
 
 export const MAX_WEB_RESPONSE_BYTES = 5 * 1024 * 1024; // 5 MB
 export const MAX_DOC_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
@@ -18,13 +27,6 @@ export const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
 export const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
 
 const MAX_REDIRECT_HOPS = 3;
-const YOUTUBE_VIDEO_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
-const YOUTUBE_ALLOWED_HOSTS = new Set([
-  "youtube.com",
-  "www.youtube.com",
-  "m.youtube.com",
-  "youtu.be",
-]);
 
 const DOCX_MIME =
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -565,8 +567,14 @@ async function readResponseTextWithLimit(
 }
 
 export async function extractWebsiteToMarkdown(
-  rawUrl: string
-): Promise<{ title: string; markdown: string; finalUrl: string }> {
+  rawUrl: string,
+  mediaContext?: { subjectId: string; materialId: string }
+): Promise<{
+  title: string;
+  markdown: string;
+  finalUrl: string;
+  extractedMediaAssets: MediaAsset[];
+}> {
   let currentUrl = await assertSafeExternalUrl(rawUrl);
 
   const controller = new AbortController();
@@ -622,6 +630,7 @@ export async function extractWebsiteToMarkdown(
         title: currentUrl.hostname + currentUrl.pathname,
         markdown: text.trim(),
         finalUrl,
+        extractedMediaAssets: [],
       };
     }
     html = text;
@@ -643,10 +652,52 @@ export async function extractWebsiteToMarkdown(
       title: dom.window.document.title || currentUrl.hostname,
       markdown: bodyText,
       finalUrl,
+      extractedMediaAssets: [],
     };
   }
 
-  const markdown = turndown.turndown(article.content).trim();
+  let contentHtmlForMarkdown = article.content;
+  let extractedMediaAssets: MediaAsset[] = [];
+
+  if (mediaContext) {
+    try {
+      const mediaResult = await extractWebMediaAssets({
+        html: article.content,
+        pageUrl: finalUrl,
+        subjectId: mediaContext.subjectId,
+        materialId: mediaContext.materialId,
+      });
+      extractedMediaAssets = mediaResult.assets;
+
+      if (Object.keys(mediaResult.urlToPublicMap).length > 0) {
+        const rewriteDom = new JSDOM(article.content, { url: finalUrl });
+        const doc = rewriteDom.window.document;
+        for (const img of Array.from(doc.querySelectorAll("img"))) {
+          const rawCandidates = [
+            img.getAttribute("src"),
+            img.getAttribute("data-src"),
+            img.getAttribute("data-lazy-src"),
+            img.getAttribute("data-original"),
+            img.src,
+          ].filter((v): v is string => Boolean(v && v.trim()));
+
+          const matchedPublicUrl = rawCandidates
+            .map((key) => mediaResult.urlToPublicMap[key.trim()])
+            .find(Boolean);
+
+          if (matchedPublicUrl) {
+            img.setAttribute("src", matchedPublicUrl);
+            img.removeAttribute("srcset");
+          }
+        }
+        contentHtmlForMarkdown = doc.body.innerHTML;
+      }
+    } catch {
+      // Never block webpage ingestion if external media extraction fails
+    }
+  }
+
+  const markdown = turndown.turndown(contentHtmlForMarkdown).trim();
   return {
     title: (
       article.title ||
@@ -655,52 +706,81 @@ export async function extractWebsiteToMarkdown(
     ).trim(),
     markdown: `# ${article.title || currentUrl.hostname}\n\n${markdown}`,
     finalUrl,
+    extractedMediaAssets,
   };
 }
 
-function extractYoutubeVideoId(input: string): string | null {
-  const trimmed = input.trim();
-  if (YOUTUBE_VIDEO_ID_RE.test(trimmed)) return trimmed;
-  try {
-    const u = new URL(trimmed);
-    if (!["http:", "https:"].includes(u.protocol)) return null;
-    const host = u.hostname.toLowerCase();
-    if (!YOUTUBE_ALLOWED_HOSTS.has(host)) return null;
+export interface YoutubeChunkDraft extends ChunkDraft {
+  media_start_sec: number | null;
+  media_end_sec: number | null;
+}
 
-    let candidate: string | null = null;
-    if (host === "youtu.be") {
-      candidate = u.pathname.replace(/^\/+/, "").split("/")[0] || null;
-    } else if (u.searchParams.has("v")) {
-      candidate = u.searchParams.get("v");
-    } else {
-      const pathMatch = u.pathname.match(
-        /^\/(?:shorts|embed|live|v)\/([a-zA-Z0-9_-]{11})(?:\/|$)/
-      );
-      if (pathMatch) candidate = pathMatch[1];
-    }
+const TIMESTAMP_MARKER_RE = /\*{0,2}\[(\d+:[0-5]\d(?::[0-5]\d)?)\]\*{0,2}/g;
 
-    if (candidate && YOUTUBE_VIDEO_ID_RE.test(candidate)) {
-      return candidate;
+/**
+ * Derive [media_start_sec, media_end_sec] spans for YouTube transcript chunks
+ * from embedded `[m:ss]` / `[h:mm:ss]` markers.
+ */
+export function attachChunkMediaTimestamps(
+  drafts: ChunkDraft[],
+  durationSec?: number | null
+): YoutubeChunkDraft[] {
+  const starts: (number | null)[] = drafts.map((d, idx) => {
+    const matches = Array.from(d.content_markdown.matchAll(TIMESTAMP_MARKER_RE));
+    for (const m of matches) {
+      const parsed = parseTimestampToSeconds(m[1]);
+      if (parsed !== null) return parsed;
     }
-  } catch {
-    return null;
-  }
-  return null;
+    return idx === 0 ? 0 : null;
+  });
+
+  const validDuration =
+    typeof durationSec === "number" && Number.isFinite(durationSec) && durationSec > 0
+      ? durationSec
+      : null;
+
+  return drafts.map((d, idx) => {
+    const startSec = starts[idx];
+    let endSec: number | null = null;
+    for (let j = idx + 1; j < starts.length; j++) {
+      const candidate = starts[j];
+      if (candidate !== null) {
+        endSec = startSec !== null ? Math.max(startSec, candidate) : candidate;
+        break;
+      }
+    }
+    if (endSec === null && validDuration !== null) {
+      endSec =
+        startSec !== null ? Math.max(startSec, validDuration) : validDuration;
+    }
+    return {
+      ...d,
+      media_start_sec: startSec,
+      media_end_sec: endSec,
+    };
+  });
 }
 
 export async function extractYoutubeToMarkdown(params: {
   url: string;
   subjectTitle: string;
   domain: DomainCategory;
-}): Promise<{ title: string; markdown: string; videoId: string }> {
+  skipTranscript?: boolean;
+}): Promise<{
+  title: string;
+  markdown: string;
+  videoId: string;
+  hasCaptions: boolean;
+  durationSec: number;
+}> {
   const videoId = extractYoutubeVideoId(params.url);
   if (!videoId) {
     throw new Error("Could not parse a valid YouTube video ID from that URL.");
   }
 
+  const watchUrl = buildYoutubeWatchUrl(videoId);
   let videoTitle = `YouTube Video (${videoId})`;
   try {
-    const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
     const oembed = await fetch(
       `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`,
       { signal: AbortSignal.timeout(15000) }
@@ -713,34 +793,52 @@ export async function extractYoutubeToMarkdown(params: {
     // Ignore oEmbed failure and keep fallback title
   }
 
-  const items = await YoutubeTranscript.fetchTranscript(videoId);
-  if (!items || items.length === 0) {
-    throw new Error(
-      "No transcript/captions were found for this YouTube video."
-    );
+  let items: Awaited<ReturnType<typeof YoutubeTranscript.fetchTranscript>> = [];
+  if (!params.skipTranscript) {
+    try {
+      items = await YoutubeTranscript.fetchTranscript(videoId);
+    } catch {
+      // Captionless or transcript-disabled videos remain watchable in-app
+      items = [];
+    }
   }
+
+  if (!items || items.length === 0) {
+    const captionNotice = params.skipTranscript
+      ? "Transcript fetch was skipped. Watch the video in the embedded player above and capture timestamped bookmarks or notes below."
+      : "No captions or transcript were available for this YouTube video. Watch the video directly in the embedded player above and capture timestamped bookmarks or notes below.";
+    return {
+      title: videoTitle,
+      markdown: `# ${videoTitle}\n\n## Video Study & Notes\n\n> ${captionNotice}\n\n- **Video:** ${watchUrl}\n`,
+      videoId,
+      hasCaptions: false,
+      durationSec: 0,
+    };
+  }
+
+  const lastItem = items[items.length - 1];
+  const durationSec = Math.max(
+    0,
+    Math.ceil(((lastItem.offset || 0) + (lastItem.duration || 0)) / 1000)
+  );
 
   // Group segments into readable paragraphs with timestamps
   const paragraphs: string[] = [];
   let buf: string[] = [];
-  let startSec = Math.floor(items[0].offset / 1000);
+  let startSec = Math.floor((items[0].offset || 0) / 1000);
 
   for (const item of items) {
     const text = item.text.replace(/\s+/g, " ").trim();
     if (!text) continue;
     buf.push(text);
     if (buf.join(" ").split(/\s+/).length >= 90) {
-      const mins = Math.floor(startSec / 60);
-      const secs = String(startSec % 60).padStart(2, "0");
-      paragraphs.push(`**[${mins}:${secs}]** ${buf.join(" ")}`);
+      paragraphs.push(`**[${formatTimestamp(startSec)}]** ${buf.join(" ")}`);
       buf = [];
-      startSec = Math.floor(item.offset / 1000);
+      startSec = Math.floor((item.offset || 0) / 1000);
     }
   }
   if (buf.length > 0) {
-    const mins = Math.floor(startSec / 60);
-    const secs = String(startSec % 60).padStart(2, "0");
-    paragraphs.push(`**[${mins}:${secs}]** ${buf.join(" ")}`);
+    paragraphs.push(`**[${formatTimestamp(startSec)}]** ${buf.join(" ")}`);
   }
 
   const rawJoined = paragraphs.join("\n\n");
@@ -753,7 +851,15 @@ export async function extractYoutubeToMarkdown(params: {
         subjectTitle: params.subjectTitle,
         domain: params.domain,
       });
-      return { title: videoTitle, markdown: structured, videoId };
+      if (structured.trim()) {
+        return {
+          title: videoTitle,
+          markdown: structured,
+          videoId,
+          hasCaptions: true,
+          durationSec,
+        };
+      }
     } catch {
       // Fall back to timestamped paragraphs if AI fails
     }
@@ -763,5 +869,7 @@ export async function extractYoutubeToMarkdown(params: {
     title: videoTitle,
     markdown: `# ${videoTitle}\n\n${rawJoined}`,
     videoId,
+    hasCaptions: true,
+    durationSec,
   };
 }

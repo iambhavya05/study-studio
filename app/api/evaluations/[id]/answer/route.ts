@@ -14,6 +14,7 @@ import {
   validateImageUpload,
 } from "@/lib/ingestion/extractors";
 import { errorResponse } from "@/lib/api-helpers";
+import { assertEvaluationOwnership, withUserScope } from "@/lib/auth/guards";
 
 export async function PATCH(
   req: NextRequest,
@@ -21,7 +22,9 @@ export async function PATCH(
 ) {
   try {
     const { id: evalId } = await context.params;
-    const evalData = getEvaluationWithQuestions(evalId);
+    return await withUserScope(req, async ({ scope }) => {
+      assertEvaluationOwnership(evalId, scope);
+      const evalData = getEvaluationWithQuestions(evalId);
     if (!evalData) {
       return NextResponse.json(
         { error: "Evaluation not found." },
@@ -67,6 +70,7 @@ export async function PATCH(
     }
 
     return NextResponse.json({ question: updated });
+    });
   } catch (err) {
     return errorResponse(err, 400);
   }
@@ -78,7 +82,9 @@ export async function POST(
 ) {
   try {
     const { id: evalId } = await context.params;
-    const evalData = getEvaluationWithQuestions(evalId);
+    return await withUserScope(req, async ({ scope }) => {
+      assertEvaluationOwnership(evalId, scope);
+      const evalData = getEvaluationWithQuestions(evalId);
     if (!evalData) {
       return NextResponse.json(
         { error: "Evaluation not found." },
@@ -92,7 +98,7 @@ export async function POST(
       );
     }
 
-    const subject = getSubject(evalData.evaluation.subject_id);
+    const subject = getSubject(evalData.evaluation.subject_id, scope);
     const formData = await req.formData();
     const questionId = String(formData.get("question_id") || "").trim();
     const file = formData.get("file");
@@ -156,6 +162,7 @@ export async function POST(
       }
       throw err;
     }
+    });
   } catch (err) {
     if (err instanceof UploadValidationError) {
       return NextResponse.json({ error: err.message }, { status: err.status });

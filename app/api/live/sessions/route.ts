@@ -3,12 +3,17 @@ import { connection } from "next/server";
 import {
   createLiveSession,
   getSetting,
-  getSubject,
   listChunksBySubject,
   listLiveSessionsBySubject,
 } from "@/lib/db";
 import { filterActiveChunksForSubject } from "@/lib/materials/store";
 import { aiProvider } from "@/lib/ai/provider";
+import {
+  getActiveOrDefaultExamProfile,
+  getLearningNodeById,
+} from "@/lib/exam/blueprint";
+import { getProvenanceBlocksForNode } from "@/lib/exam/ingestion-mapper";
+import { buildTeachToMasterSystemPrompt } from "@/lib/exam/teach-to-master";
 import {
   defaultSimulationRoleForDomain,
   isValidBloomLevel,
@@ -16,6 +21,7 @@ import {
   SIMULATION_PERSONA_MAP,
 } from "@/lib/domains";
 import { errorResponse } from "@/lib/api-helpers";
+import { assertSubjectOwnership, withUserScope } from "@/lib/auth/guards";
 import type {
   BloomLevel,
   EvaluationDifficulty,
@@ -25,45 +31,52 @@ import type {
 } from "@/lib/types";
 
 export async function GET(req: NextRequest) {
-  await connection();
-  const subjectId = req.nextUrl.searchParams.get("subjectId");
-  if (!subjectId) {
-    return NextResponse.json(
-      { error: "subjectId query parameter is required." },
-      { status: 400 }
-    );
+  try {
+    await connection();
+    const subjectId = req.nextUrl.searchParams.get("subjectId");
+    if (!subjectId) {
+      return NextResponse.json(
+        { error: "subjectId query parameter is required." },
+        { status: 400 }
+      );
+    }
+    return await withUserScope(req, ({ scope }) => {
+      assertSubjectOwnership(subjectId, scope);
+      return NextResponse.json({
+        sessions: listLiveSessionsBySubject(subjectId),
+      });
+    });
+  } catch (err) {
+    return errorResponse(err, 401);
   }
-  return NextResponse.json({
-    sessions: listLiveSessionsBySubject(subjectId),
-  });
 }
 
 export async function POST(req: NextRequest) {
   try {
-    const body = (await req.json()) as {
-      subject_id?: string;
-      chunk_id?: string | null;
-      session_type?: LiveSessionType;
-      simulation_role?: SimulationRole | null;
-      syllabus_chunk_ids?: string[];
-      bloom_levels?: string[];
-      difficulty?: EvaluationDifficulty;
-      language_mode?: string;
-      planned_duration_min?: number;
-      whole_chapter?: boolean;
-    };
+    return await withUserScope(req, async ({ scope }) => {
+      const body = (await req.json()) as {
+        subject_id?: string;
+        chunk_id?: string | null;
+        session_type?: LiveSessionType;
+        simulation_role?: SimulationRole | null;
+        syllabus_chunk_ids?: string[];
+        bloom_levels?: string[];
+        difficulty?: EvaluationDifficulty;
+        language_mode?: string;
+        planned_duration_min?: number;
+        whole_chapter?: boolean;
+        preset?: "standard" | "teach_to_master";
+        node_id?: string | null;
+      };
 
-    if (!body.subject_id) {
-      return NextResponse.json(
-        { error: "subject_id is required." },
-        { status: 400 }
-      );
-    }
+      if (!body.subject_id) {
+        return NextResponse.json(
+          { error: "subject_id is required." },
+          { status: 400 }
+        );
+      }
 
-    const subject = getSubject(body.subject_id);
-    if (!subject) {
-      return NextResponse.json({ error: "Subject not found." }, { status: 404 });
-    }
+      const subject = assertSubjectOwnership(body.subject_id, scope);
 
     const sessionType: LiveSessionType =
       body.session_type === "interview" || body.session_type === "simulation"
@@ -127,8 +140,17 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const simulationRole: SimulationRole | null =
-      sessionType === "study_live_chat"
+    const isTeachToMaster = body.preset === "teach_to_master";
+    const teachNodeId =
+      typeof body.node_id === "string" && body.node_id.trim()
+        ? body.node_id.trim()
+        : null;
+
+    const simulationRole: SimulationRole | null = isTeachToMaster
+      ? ((teachNodeId
+          ? `teach_to_master:${teachNodeId}`
+          : "teach_to_master") as unknown as SimulationRole)
+      : sessionType === "study_live_chat"
         ? null
         : body.simulation_role && body.simulation_role in SIMULATION_PERSONA_MAP
           ? body.simulation_role
@@ -171,20 +193,53 @@ export async function POST(req: NextRequest) {
     });
 
     const groundedChunks = activeChunks.filter((c) => syllabusIds.includes(c.id));
-    const systemPrompt = aiProvider.buildLiveSessionSystemPrompt({
-      sessionType,
-      simulationRole,
-      subjectTitle: subject.title,
-      subjectObjective: subject.objective,
-      domain: subject.domain_category,
-      languageMode,
-      difficulty,
-      bloomLevels: effectiveBlooms,
-      chunks: groundedChunks,
-      plannedDurationSec,
-    });
+    let systemPrompt = "";
+    if (isTeachToMaster) {
+      const profile = getActiveOrDefaultExamProfile();
+      const node =
+        (teachNodeId ? getLearningNodeById(teachNodeId) : null) ?? {
+          id: groundedChunks[0]?.id ?? subject.id,
+          exam_profile_id: profile?.id ?? "",
+          parent_id: null,
+          kind: "competency" as const,
+          section_key: subject.title,
+          title: groundedChunks[0]?.topic_title || subject.title,
+          description: subject.objective,
+          exam_weightage: 10,
+          required_bloom_level: "analyze",
+          estimated_minutes: 15,
+          sort_order: 0,
+        };
+      const provBlocks = teachNodeId ? getProvenanceBlocksForNode(teachNodeId) : [];
+      const refText =
+        provBlocks.length > 0
+          ? provBlocks
+              .slice(0, 3)
+              .map((b) => b.cleaned_text || b.assembled_markdown)
+              .join("\n\n")
+          : groundedChunks.map((c) => c.content_markdown).join("\n\n");
+      systemPrompt = buildTeachToMasterSystemPrompt({
+        examName: profile?.name || subject.title,
+        node,
+        referenceSummary: refText,
+      });
+    } else {
+      systemPrompt = aiProvider.buildLiveSessionSystemPrompt({
+        sessionType,
+        simulationRole,
+        subjectTitle: subject.title,
+        subjectObjective: subject.objective,
+        domain: subject.domain_category,
+        languageMode,
+        difficulty,
+        bloomLevels: effectiveBlooms,
+        chunks: groundedChunks,
+        plannedDurationSec,
+      });
+    }
 
     return NextResponse.json({ session, systemPrompt }, { status: 201 });
+    });
   } catch (err) {
     return errorResponse(err, 400);
   }

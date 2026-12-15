@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from "next/server";
 import { connection } from "next/server";
 import {
   createEvaluationWithQuestions,
-  getSubject,
   listChunksBySubject,
   listEvaluationsBySubject,
 } from "@/lib/db";
@@ -10,19 +9,22 @@ import { filterActiveChunksForSubject } from "@/lib/materials/store";
 import { aiProvider } from "@/lib/ai/provider";
 import { isValidBloomLevel } from "@/lib/domains";
 import { errorResponse } from "@/lib/api-helpers";
+import { withSubjectAccess } from "@/lib/auth/guards";
 import type { BloomLevel, EvaluationDifficulty } from "@/lib/types";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  await connection();
-  const { id } = await context.params;
-  const subject = getSubject(id);
-  if (!subject) {
-    return NextResponse.json({ error: "Subject not found." }, { status: 404 });
+  try {
+    await connection();
+    const { id } = await context.params;
+    return await withSubjectAccess(req, id, () =>
+      NextResponse.json({ evaluations: listEvaluationsBySubject(id) })
+    );
+  } catch (err) {
+    return errorResponse(err, 401);
   }
-  return NextResponse.json({ evaluations: listEvaluationsBySubject(id) });
 }
 
 export async function POST(
@@ -31,10 +33,7 @@ export async function POST(
 ) {
   try {
     const { id: subjectId } = await context.params;
-    const subject = getSubject(subjectId);
-    if (!subject) {
-      return NextResponse.json({ error: "Subject not found." }, { status: 404 });
-    }
+    return await withSubjectAccess(req, subjectId, async ({ subject }) => {
 
     const body = (await req.json()) as {
       title?: string;
@@ -117,6 +116,7 @@ export async function POST(
     });
 
     return NextResponse.json(created, { status: 201 });
+    });
   } catch (err) {
     return errorResponse(err, 400);
   }

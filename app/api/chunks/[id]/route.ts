@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { connection } from "next/server";
 import {
-  getChunk,
   listAnomaliesByChunk,
   listDoubtsByChunk,
   listExplanationsByChunk,
@@ -10,6 +9,7 @@ import {
   updateChunk,
 } from "@/lib/db";
 import { errorResponse } from "@/lib/api-helpers";
+import { assertChunkOwnership, withUserScope } from "@/lib/auth/guards";
 import type { ChunkStatus } from "@/lib/types";
 
 const VALID_STATUSES: ChunkStatus[] = [
@@ -21,24 +21,26 @@ const VALID_STATUSES: ChunkStatus[] = [
 ];
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  await connection();
-  const { id } = await context.params;
-  const chunk = getChunk(id);
-  if (!chunk) {
-    return NextResponse.json({ error: "Chunk not found." }, { status: 404 });
+  try {
+    await connection();
+    const { id } = await context.params;
+    return await withUserScope(req, ({ scope }) => {
+      const chunk = assertChunkOwnership(id, scope);
+      return NextResponse.json({
+        chunk,
+        explanations: listExplanationsByChunk(id),
+        doubts: listDoubtsByChunk(id),
+        anomalies: listAnomaliesByChunk(id),
+        notes: listNotesByChunk(id),
+        visuals: listVisualExplanationsByChunk(id),
+      });
+    });
+  } catch (err) {
+    return errorResponse(err, 401);
   }
-
-  return NextResponse.json({
-    chunk,
-    explanations: listExplanationsByChunk(id),
-    doubts: listDoubtsByChunk(id),
-    anomalies: listAnomaliesByChunk(id),
-    notes: listNotesByChunk(id),
-    visuals: listVisualExplanationsByChunk(id),
-  });
 }
 
 export async function PATCH(
@@ -47,7 +49,9 @@ export async function PATCH(
 ) {
   try {
     const { id } = await context.params;
-    const body = (await req.json()) as {
+    return await withUserScope(req, async ({ scope }) => {
+      assertChunkOwnership(id, scope);
+      const body = (await req.json()) as {
       chapter_title?: string;
       topic_title?: string;
       content_markdown?: string;
@@ -101,6 +105,7 @@ export async function PATCH(
       return NextResponse.json({ error: "Chunk not found." }, { status: 404 });
     }
     return NextResponse.json({ chunk: updated });
+    });
   } catch (err) {
     return errorResponse(err, 400);
   }

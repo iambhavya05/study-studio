@@ -1,42 +1,87 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
+
+const emptySubscribe = () => () => {};
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   ArrowRight,
   BookOpen,
+  CalendarDays,
   CheckCircle2,
+  Clock,
+  Compass,
+  Film,
+  GraduationCap,
   KeyRound,
+  Layers,
   Plus,
   Trash2,
 } from "lucide-react";
+import { formatTimestamp } from "@/lib/youtube";
 import { TopBar } from "./TopBar";
 import { SettingsModal } from "./SettingsModal";
 import { SearchModal } from "./SearchModal";
 import { SubjectModal } from "./SubjectModal";
+import { ExamPrepWizardModal } from "./ExamPrepWizardModal";
 import { DOMAIN_MAP } from "@/lib/domains";
-import type { AppSettings, Subject } from "@/lib/types";
+import type { TrackSummaryItem } from "@/lib/tracks/queries";
+import type { AppSettings, Subject, SyllabusBlueprint } from "@/lib/types";
+import type { UserProfile } from "@/types/study-studio-v5";
 
 interface SubjectLibraryProps {
   initialSubjects: Subject[];
+  initialTracks?: TrackSummaryItem[];
   initialSettings: AppSettings;
+  initialUser?: UserProfile | null;
+  userCount?: number;
+}
+
+function daysUntilTarget(targetDate: string | null | undefined): number | null {
+  if (!targetDate) return null;
+  const t = Date.parse(`${targetDate.slice(0, 10)}T00:00:00Z`);
+  if (!Number.isFinite(t)) return null;
+  const now = new Date();
+  const todayUtc = Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate()
+  );
+  return Math.ceil((t - todayUtc) / 86_400_000);
 }
 
 export function SubjectLibrary({
   initialSubjects,
+  initialTracks = [],
   initialSettings,
+  initialUser,
+  userCount,
 }: SubjectLibraryProps) {
+  const router = useRouter();
+  const mounted = useSyncExternalStore(
+    emptySubscribe,
+    () => true,
+    () => false
+  );
   const [subjects, setSubjects] = useState<Subject[]>(initialSubjects);
+  const [tracks, setTracks] = useState<TrackSummaryItem[]>(initialTracks);
   const [settings, setSettings] = useState<AppSettings>(initialSettings);
   const [prevInitialSubjects, setPrevInitialSubjects] =
     useState<Subject[]>(initialSubjects);
+  const [prevInitialTracks, setPrevInitialTracks] =
+    useState<TrackSummaryItem[]>(initialTracks);
   const [prevInitialSettings, setPrevInitialSettings] =
     useState<AppSettings>(initialSettings);
 
   if (prevInitialSubjects !== initialSubjects) {
     setPrevInitialSubjects(initialSubjects);
     setSubjects(initialSubjects);
+  }
+  if (prevInitialTracks !== initialTracks) {
+    setPrevInitialTracks(initialTracks);
+    setTracks(initialTracks);
   }
   if (prevInitialSettings !== initialSettings) {
     setPrevInitialSettings(initialSettings);
@@ -46,6 +91,8 @@ export function SubjectLibrary({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [subjectModalOpen, setSubjectModalOpen] = useState(false);
+  const [examWizardOpen, setExamWizardOpen] = useState(false);
+  const examTracks = tracks.filter((t) => t.track_type === "exam");
 
   async function handleDeleteSubject(id: string, title: string) {
     if (!window.confirm(`Delete "${title}" and all its ingested chunks, notes, and anomalies?`)) {
@@ -57,12 +104,50 @@ export function SubjectLibrary({
     }
   }
 
+  async function handleDeleteTrack(id: string, title: string) {
+    if (
+      !window.confirm(
+        `Delete track "${title}"? Linked study subjects will remain in your library.`
+      )
+    ) {
+      return;
+    }
+    const res = await fetch(`/api/tracks/${id}`, { method: "DELETE" });
+    if (res.ok) {
+      setTracks((prev) => prev.filter((t) => t.id !== id));
+    }
+  }
+
+  async function refreshSubjectsList() {
+    const [subjRes, trackRes] = await Promise.all([
+      fetch("/api/subjects"),
+      fetch("/api/tracks"),
+    ]);
+    if (subjRes.ok) {
+      const data = (await subjRes.json()) as { subjects?: Subject[] };
+      if (Array.isArray(data.subjects)) {
+        setSubjects(data.subjects);
+      }
+    }
+    if (trackRes.ok) {
+      const tData = (await trackRes.json()) as { tracks?: TrackSummaryItem[] };
+      if (Array.isArray(tData.tracks)) {
+        setTracks(tData.tracks);
+      }
+    }
+  }
+
   return (
     <div className="flex min-h-screen flex-col bg-[#faf8f5]">
       <TopBar
         settings={settings}
+        initialUser={initialUser}
+        userCount={userCount}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenSearch={() => setSearchOpen(true)}
+        onBulkLinksCommitted={() => {
+          void refreshSubjectsList();
+        }}
       />
 
       <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-8 sm:px-6 sm:py-12">
@@ -84,14 +169,24 @@ export function SubjectLibrary({
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setSubjectModalOpen(true)}
-            className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-[#1c1917] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#292524]"
-          >
-            <Plus className="h-4 w-4" />
-            New Study Subject
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setExamWizardOpen(true)}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-300 bg-[#fff7ed] px-3.5 py-2.5 text-sm font-medium text-[#9a3412] transition-colors hover:bg-[#ffedd5]"
+            >
+              <GraduationCap className="h-4 w-4" />
+              New Exam Preparation
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubjectModalOpen(true)}
+              className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-[#1c1917] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#292524]"
+            >
+              <Plus className="h-4 w-4" />
+              New Study Subject
+            </button>
+          </div>
         </div>
 
         {!settings.hasApiKey && (
@@ -153,6 +248,106 @@ export function SubjectLibrary({
           </div>
         )}
 
+        {examTracks.length > 0 && (
+          <section aria-labelledby="active-tracks-heading" className="mt-8 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2
+                id="active-tracks-heading"
+                className="text-xs font-semibold uppercase tracking-widest text-[#57534e]"
+              >
+                Active Exam Tracks ({examTracks.length})
+              </h2>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+              {examTracks.map((tr) => {
+                const daysLeft = mounted ? daysUntilTarget(tr.target_date) : null;
+                const badgeMeta = {
+                  label: "Exam Prep",
+                  cls: "border-amber-200 bg-[#fff7ed] text-[#9a3412]",
+                  Icon: GraduationCap,
+                };
+                const TypeIcon = badgeMeta.Icon;
+
+                return (
+                  <article
+                    key={tr.id}
+                    className="group flex flex-col justify-between rounded-xl border border-[#e5dfd5] bg-white p-4 transition-colors hover:border-[#d6cbbd]"
+                  >
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${badgeMeta.cls}`}
+                        >
+                          <TypeIcon className="h-3 w-3" />
+                          {badgeMeta.label}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {daysLeft !== null && (
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                daysLeft <= 14
+                                  ? "border-rose-200 bg-rose-50 text-rose-800"
+                                  : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e]"
+                              }`}
+                            >
+                              <Clock className="h-2.5 w-2.5" />
+                              {daysLeft >= 0 ? `${daysLeft}d left` : "Past target"}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteTrack(tr.id, tr.title)}
+                            aria-label={`Delete track ${tr.title}`}
+                            className="rounded p-1 text-[#a8a29e] opacity-0 transition-opacity hover:bg-rose-50 hover:text-rose-700 group-hover:opacity-100 focus:opacity-100"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <h3 className="mt-2.5 font-serif text-lg font-medium text-[#1c1917]">
+                        {tr.title}
+                      </h3>
+                      {tr.objective_statement && (
+                        <p className="mt-1 line-clamp-2 text-xs text-[#57534e]">
+                          {tr.objective_statement}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="mt-4 space-y-2.5 border-t border-[#f3efe9] pt-3">
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#57534e]">
+                        <span>
+                          {tr.stagesCount} stages · {tr.sectionsCount} sections
+                        </span>
+                        {tr.attemptsCount > 0 && (
+                          <span className="font-medium text-[#0f766e]">
+                            · {tr.attemptsCount} mocks
+                          </span>
+                        )}
+                        {tr.subjectLinks.length > 0 && (
+                          <span className="text-[#78716c]">
+                            · {tr.subjectLinks.length} linked subjects
+                          </span>
+                        )}
+                      </div>
+
+                      <Link
+                        href={`/tracks/${tr.id}`}
+                        className="inline-flex w-full items-center justify-between rounded-lg bg-[#faf8f5] px-3 py-1.5 text-xs font-medium text-[#1c1917] transition-colors hover:bg-[#f3efe9]"
+                      >
+                        <span>Open Exam Command Center</span>
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </Link>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
         {subjects.length === 0 ? (
           <div className="mt-10 rounded-2xl border border-dashed border-[#d6cbbd] bg-white/70 p-10 text-center">
             <BookOpen className="mx-auto h-9 w-9 text-[#a8a29e]" />
@@ -178,13 +373,41 @@ export function SubjectLibrary({
               const domain =
                 DOMAIN_MAP[subject.domain_category] || DOMAIN_MAP.other;
               const total = subject.total_chunks || 0;
-              const consumed = subject.consumed_chunks || 0;
               const verified = subject.verified_chunks || 0;
               const needsReview = subject.needs_review_chunks || 0;
-              const pct = total > 0 ? Math.round((consumed / total) * 100) : 0;
-              const verifiedPct =
-                total > 0 ? Math.round((verified / total) * 100) : 0;
               const openAnomalies = subject.open_anomalies || 0;
+              const hasResumeContext = Boolean(
+                subject.active_objective_title ||
+                  subject.active_chunk_title ||
+                  (subject.last_video_title &&
+                    (subject.last_video_position_sec || 0) > 0)
+              );
+              let syllabusSummary: {
+                partsCount: number;
+                topicsCount: number;
+                totalMarks: number | null;
+                durationMinutes: number | null;
+              } | null = null;
+              if (subject.syllabus_meta_json) {
+                try {
+                  const bp = JSON.parse(
+                    subject.syllabus_meta_json
+                  ) as SyllabusBlueprint;
+                  if (bp && Array.isArray(bp.parts) && bp.parts.length > 0) {
+                    syllabusSummary = {
+                      partsCount: bp.parts.length,
+                      topicsCount: bp.parts.reduce(
+                        (sum, p) => sum + (p.topics?.length || 0),
+                        0
+                      ),
+                      totalMarks: bp.totalMarks ?? null,
+                      durationMinutes: bp.durationMinutes ?? null,
+                    };
+                  }
+                } catch {
+                  // ignore invalid meta json
+                }
+              }
 
               return (
                 <article
@@ -193,11 +416,19 @@ export function SubjectLibrary({
                 >
                   <div>
                     <div className="flex items-start justify-between gap-2">
-                      <span
-                        className={`inline-flex rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${domain.badgeClass}`}
-                      >
-                        {domain.group} · {domain.label}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`inline-flex rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${domain.badgeClass}`}
+                        >
+                          {domain.group} · {domain.label}
+                        </span>
+                        {subject.subject_mode === "current_affairs" && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-orange-200 bg-[#fff7ed] px-2 py-0.5 text-[11px] font-medium text-[#9a3412]">
+                            <CalendarDays className="h-3 w-3" />
+                            Current Affairs · Calendar
+                          </span>
+                        )}
+                      </div>
                       <button
                         type="button"
                         onClick={() =>
@@ -216,6 +447,26 @@ export function SubjectLibrary({
                     <p className="mt-1.5 line-clamp-2 text-sm text-[#57534e]">
                       {subject.objective}
                     </p>
+                    {syllabusSummary && (
+                      <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#57534e]">
+                        <span className="inline-flex items-center gap-1 rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-2 py-0.5 font-medium text-[#1c1917]">
+                          <Layers className="h-3 w-3 text-[#9a3412]" />
+                          {syllabusSummary.partsCount}{" "}
+                          {syllabusSummary.partsCount === 1 ? "Part" : "Parts"} ·{" "}
+                          {syllabusSummary.topicsCount} Topics
+                        </span>
+                        {syllabusSummary.totalMarks && (
+                          <span className="rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 font-medium text-[#0f766e]">
+                            {syllabusSummary.totalMarks} Marks
+                          </span>
+                        )}
+                        {syllabusSummary.durationMinutes && (
+                          <span className="rounded-full border border-[#e5dfd5] bg-white px-2 py-0.5">
+                            {syllabusSummary.durationMinutes} min
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <div className="mt-5 space-y-3 border-t border-[#f3efe9] pt-4">
@@ -223,9 +474,16 @@ export function SubjectLibrary({
                       <span>
                         {total === 0
                           ? "No chunks ingested yet"
-                          : `${verified} verified · ${consumed}/${total} consumed (${pct}%)`}
+                          : `${verified} / ${total} units verified`}
                       </span>
                       <div className="flex items-center gap-2">
+                        {typeof subject.video_count === "number" &&
+                          subject.video_count > 0 && (
+                            <span className="inline-flex items-center gap-1 font-medium text-[#9a3412]">
+                              <Film className="h-3.5 w-3.5" aria-hidden="true" />
+                              {subject.video_count}
+                            </span>
+                          )}
                         {typeof subject.latest_rating === "number" && (
                           <span className="inline-flex items-center gap-1 font-medium text-[#0f766e]">
                             <CheckCircle2 className="h-3.5 w-3.5" />
@@ -246,20 +504,39 @@ export function SubjectLibrary({
                       </div>
                     </div>
 
-                    <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-[#f3efe9]">
-                      {verifiedPct > 0 && (
-                        <div
-                          className="h-full bg-[#0f766e]"
-                          style={{ width: `${verifiedPct}%` }}
+                    {hasResumeContext && (
+                      <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[#f3efe9] bg-[#faf8f5] px-2.5 py-1.5 text-[11px] text-[#57534e]">
+                        <Compass
+                          className="h-3 w-3 shrink-0 text-[#9a3412]"
+                          aria-hidden="true"
                         />
-                      )}
-                      {pct - verifiedPct > 0 && (
-                        <div
-                          className="h-full bg-amber-500"
-                          style={{ width: `${pct - verifiedPct}%` }}
-                        />
-                      )}
-                    </div>
+                        <span className="font-medium text-[#1c1917]">
+                          Continue:
+                        </span>
+                        {subject.active_objective_title && (
+                          <span className="truncate font-medium text-[#0f766e]">
+                            {subject.active_objective_title}
+                          </span>
+                        )}
+                        {subject.active_chunk_title && (
+                          <span className="truncate">
+                            · {subject.active_chunk_title}
+                          </span>
+                        )}
+                        {subject.last_video_title &&
+                          (subject.last_video_position_sec || 0) > 0 && (
+                            <span className="truncate text-[#9a3412]">
+                              · Video @{" "}
+                              {formatTimestamp(
+                                subject.last_video_position_sec || 0
+                              )}
+                              {subject.last_video_duration_sec
+                                ? `/${formatTimestamp(subject.last_video_duration_sec)}`
+                                : ""}
+                            </span>
+                          )}
+                      </div>
+                    )}
 
                     <Link
                       href={`/subjects/${subject.id}`}
@@ -296,6 +573,16 @@ export function SubjectLibrary({
         open={subjectModalOpen}
         onClose={() => setSubjectModalOpen(false)}
         onSaved={(created) => setSubjects((prev) => [created, ...prev])}
+      />
+
+      <ExamPrepWizardModal
+        open={examWizardOpen}
+        onClose={() => setExamWizardOpen(false)}
+        existingSubjects={subjects}
+        onCreated={(createdTrack) => {
+          setExamWizardOpen(false);
+          router.push(`/tracks/${createdTrack.id}`);
+        }}
       />
     </div>
   );

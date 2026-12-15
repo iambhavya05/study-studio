@@ -1,17 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
 import { connection } from "next/server";
-import { getSubject, getSubjectDashboardData } from "@/lib/db";
+import { getSubjectDashboardData } from "@/lib/db";
+import { errorResponse } from "@/lib/api-helpers";
+import { withSubjectAccess } from "@/lib/auth/guards";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  await connection();
-  const { id } = await context.params;
-  const subject = getSubject(id);
-  if (!subject) {
-    return NextResponse.json({ error: "Subject not found." }, { status: 404 });
+  try {
+    await connection();
+    const { id } = await context.params;
+    return await withSubjectAccess(req, id, ({ subject }) => {
+      const dashboard = getSubjectDashboardData(id);
+      return NextResponse.json({ subject, dashboard });
+    });
+  } catch (err) {
+    return errorResponse(err, 401);
   }
-  const dashboard = getSubjectDashboardData(id);
-  return NextResponse.json({ subject, dashboard });
 }

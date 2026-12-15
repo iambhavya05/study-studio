@@ -8,11 +8,18 @@ import {
 import { filterActiveChunksForSubject } from "@/lib/materials/store";
 import { aiProvider } from "@/lib/ai/provider";
 import {
+  getActiveOrDefaultExamProfile,
+  getLearningNodeById,
+} from "@/lib/exam/blueprint";
+import { getProvenanceBlocksForNode } from "@/lib/exam/ingestion-mapper";
+import { buildTeachToMasterSystemPrompt } from "@/lib/exam/teach-to-master";
+import {
   MAX_AUDIO_UPLOAD_BYTES,
   UploadValidationError,
   validateAudioUpload,
 } from "@/lib/ingestion/extractors";
 import { errorResponse } from "@/lib/api-helpers";
+import { assertLiveSessionOwnership, withUserScope } from "@/lib/auth/guards";
 import type { LiveSession, Subject } from "@/lib/types";
 
 function buildActiveSessionPrompt(
@@ -26,6 +33,40 @@ function buildActiveSessionPrompt(
   );
   if (grounded.length === 0) {
     return null;
+  }
+  const rawRole = String(session.simulation_role || "");
+  if (rawRole === "teach_to_master" || rawRole.startsWith("teach_to_master:")) {
+    const profile = getActiveOrDefaultExamProfile();
+    const teachNodeId = rawRole.startsWith("teach_to_master:")
+      ? rawRole.slice("teach_to_master:".length)
+      : null;
+    const node =
+      (teachNodeId ? getLearningNodeById(teachNodeId) : null) ?? {
+        id: grounded[0]?.id ?? subject.id,
+        exam_profile_id: profile?.id ?? "",
+        parent_id: null,
+        kind: "competency" as const,
+        section_key: subject.title,
+        title: grounded[0]?.topic_title || subject.title,
+        description: subject.objective,
+        exam_weightage: 10,
+        required_bloom_level: "analyze",
+        estimated_minutes: 15,
+        sort_order: 0,
+      };
+    const provBlocks = teachNodeId ? getProvenanceBlocksForNode(teachNodeId) : [];
+    const refSummary =
+      provBlocks.length > 0
+        ? provBlocks
+            .slice(0, 3)
+            .map((b) => b.cleaned_text || b.assembled_markdown)
+            .join("\n\n")
+        : grounded.map((c) => c.content_markdown).join("\n\n");
+    return buildTeachToMasterSystemPrompt({
+      examName: profile?.name || subject.title,
+      node,
+      referenceSummary: refSummary,
+    });
   }
   return aiProvider.buildLiveSessionSystemPrompt({
     sessionType: session.session_type,
@@ -47,7 +88,9 @@ export async function POST(
 ) {
   try {
     const { id: sessionId } = await context.params;
-    const data = getLiveSessionWithTurns(sessionId);
+    return await withUserScope(req, async ({ scope }) => {
+      assertLiveSessionOwnership(sessionId, scope);
+      const data = getLiveSessionWithTurns(sessionId);
     if (!data) {
       return NextResponse.json(
         { error: "Live session not found." },
@@ -80,7 +123,7 @@ export async function POST(
         );
       }
 
-      const subject = getSubject(data.session.subject_id);
+      const subject = getSubject(data.session.subject_id, scope);
       if (!subject) {
         return NextResponse.json(
           { error: "Subject not found." },
@@ -151,7 +194,7 @@ export async function POST(
         );
       }
 
-      const subject = getSubject(data.session.subject_id);
+      const subject = getSubject(data.session.subject_id, scope);
       if (!subject) {
         return NextResponse.json(
           { error: "Subject not found." },
@@ -219,6 +262,7 @@ export async function POST(
       timestamp_sec: Number(body.timestamp_sec || 0),
     });
     return NextResponse.json({ turn }, { status: 201 });
+    });
   } catch (err) {
     if (err instanceof UploadValidationError) {
       return NextResponse.json({ error: err.message }, { status: err.status });

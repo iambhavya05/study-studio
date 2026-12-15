@@ -15,6 +15,7 @@ import { GeminiLiveVoiceClient } from "@/lib/live-client";
 import { LANGUAGE_MODES } from "@/lib/domains";
 import { MarkdownView } from "./MarkdownView";
 import type { Chunk, LanguageMode, LiveTurn } from "@/lib/types";
+import type { LearningNode, TeachToMasterEvaluation } from "@/lib/exam/types";
 
 interface LiveVoiceDrawerProps {
   open: boolean;
@@ -23,6 +24,10 @@ interface LiveVoiceDrawerProps {
   chunk: Chunk;
   defaultLanguage: LanguageMode;
   onMissingApiKey: () => void;
+  activeNode?: LearningNode | null;
+  examName?: string;
+  initialPreset?: "standard" | "teach_to_master";
+  onTeachToMasterEvaluated?: () => void;
 }
 
 export function LiveVoiceDrawer({
@@ -32,11 +37,21 @@ export function LiveVoiceDrawer({
   chunk,
   defaultLanguage,
   onMissingApiKey,
+  activeNode = null,
+  examName,
+  initialPreset = "standard",
+  onTeachToMasterEvaluated,
 }: LiveVoiceDrawerProps) {
   const [mode, setMode] = useState<"live_ws" | "ptt">("live_ws");
+  const [preset, setPreset] = useState<"standard" | "teach_to_master">(
+    initialPreset
+  );
   const [wholeChapter, setWholeChapter] = useState(false);
   const [languageMode, setLanguageMode] =
     useState<LanguageMode>(defaultLanguage);
+  const [gradingDefense, setGradingDefense] = useState(false);
+  const [teachEvaluation, setTeachEvaluation] =
+    useState<TeachToMasterEvaluation | null>(null);
 
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [turns, setTurns] = useState<LiveTurn[]>([]);
@@ -158,7 +173,9 @@ export function LiveVoiceDrawer({
         session_type: "study_live_chat",
         language_mode: languageMode,
         whole_chapter: wholeChapter,
-        planned_duration_min: 15,
+        planned_duration_min: preset === "teach_to_master" ? 3 : 15,
+        preset,
+        node_id: activeNode?.id ?? null,
       }),
     });
     const data = await res.json();
@@ -434,6 +451,44 @@ export function LiveVoiceDrawer({
     }
   }
 
+  async function handleFinishAndGradeDefense() {
+    const sid = sessionIdRef.current;
+    if (!sid || gradingDefense) return;
+    setGradingDefense(true);
+    setStatusError(null);
+    stopMediaResources();
+    try {
+      const elapsed = Math.max(
+        1,
+        Math.round((Date.now() - startedAtRef.current) / 1000)
+      );
+      const res = await fetch(`/api/live/sessions/${sid}/complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ actual_duration_sec: elapsed }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        teachToMasterEvaluation?: TeachToMasterEvaluation | null;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to grade oral defense.");
+      }
+      if (data.teachToMasterEvaluation) {
+        setTeachEvaluation(data.teachToMasterEvaluation);
+      }
+      if (onTeachToMasterEvaluated) {
+        onTeachToMasterEvaluated();
+      }
+    } catch (err) {
+      setStatusError(
+        err instanceof Error ? err.message : "Failed to evaluate oral defense."
+      );
+    } finally {
+      setGradingDefense(false);
+    }
+  }
+
   if (!open) return null;
 
   return (
@@ -461,11 +516,15 @@ export function LiveVoiceDrawer({
                 }`}
               />
               <h2 className="text-sm font-semibold text-[#1c1917]">
-                Talk to Your Material (Live Voice)
+                {preset === "teach_to_master"
+                  ? "Teach-to-Master (2-Min Oral Defense)"
+                  : "Talk to Your Material (Live Voice)"}
               </h2>
             </div>
             <p className="mt-0.5 truncate text-xs text-[#57534e]">
-              {chunk.chapter_title} · {chunk.topic_title}
+              {preset === "teach_to_master" && activeNode
+                ? `${examName ? `${examName} · ` : ""}${activeNode.title}`
+                : `${chunk.chapter_title} · ${chunk.topic_title}`}
             </p>
           </div>
 
@@ -484,6 +543,35 @@ export function LiveVoiceDrawer({
 
         {/* Controls Bar */}
         <div className="space-y-2.5 border-b border-[#e5dfd5] bg-white/80 px-5 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex gap-1 rounded-lg border border-[#e5dfd5] bg-[#faf8f5] p-0.5 text-[11px]">
+              <button
+                type="button"
+                disabled={Boolean(sessionId)}
+                onClick={() => setPreset("standard")}
+                className={`rounded-md px-2.5 py-1 font-medium disabled:opacity-60 ${
+                  preset === "standard"
+                    ? "bg-[#9a3412] text-white"
+                    : "text-[#57534e]"
+                }`}
+              >
+                Standard Voice Tutor
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(sessionId)}
+                onClick={() => setPreset("teach_to_master")}
+                className={`rounded-md px-2.5 py-1 font-medium disabled:opacity-60 ${
+                  preset === "teach_to_master"
+                    ? "bg-[#0f766e] text-white"
+                    : "text-[#57534e]"
+                }`}
+              >
+                Teach-to-Master (2m Defense)
+              </button>
+            </div>
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex gap-1 rounded-lg border border-[#e5dfd5] bg-[#faf8f5] p-0.5 text-[11px]">
               <button
@@ -697,6 +785,43 @@ export function LiveVoiceDrawer({
                 )}
               </button>
             </div>
+          )}
+
+          {teachEvaluation && (
+            <div className="rounded-xl border border-teal-200 bg-teal-50/70 p-3.5 text-xs space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-[#0f766e]">
+                  Teach-to-Master Defense{" "}
+                  {teachEvaluation.passed ? "Passed -> Exam-Ready" : "Needs Review"}
+                </span>
+                <span className="rounded-full border border-teal-200 bg-white px-2 py-0.5 font-mono text-[11px] font-semibold text-[#1c1917]">
+                  Accuracy {teachEvaluation.accuracy_score}% · Clarity{" "}
+                  {teachEvaluation.clarity_score}%
+                </span>
+              </div>
+              <p className="text-[#1c1917] leading-relaxed">
+                {teachEvaluation.summary_feedback}
+              </p>
+              {teachEvaluation.gaps_identified.length > 0 && (
+                <ul className="list-disc pl-4 text-[11px] text-[#9a3412]">
+                  {teachEvaluation.gaps_identified.map((g, i) => (
+                    <li key={i}>{g}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {preset === "teach_to_master" && sessionId && !teachEvaluation && (
+            <button
+              type="button"
+              onClick={() => void handleFinishAndGradeDefense()}
+              disabled={gradingDefense || turns.length === 0}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-[#0f766e] bg-[#0f766e]/10 px-3 py-2 text-xs font-semibold text-[#0f766e] hover:bg-[#0f766e]/15 disabled:opacity-50"
+            >
+              {gradingDefense && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              Finish 2-Min Oral Defense &amp; Update FSRS Mastery
+            </button>
           )}
 
           {/* Optional quick text input during voice session */}

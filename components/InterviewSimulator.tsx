@@ -2,11 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Camera,
   CheckCircle2,
-  Download,
-  ExternalLink,
-  HardDrive,
   Loader2,
   Mic,
   MicOff,
@@ -16,18 +12,9 @@ import {
   Radio,
   Scale,
   Send,
-  UploadCloud,
-  Video,
   Volume2,
 } from "lucide-react";
 import { GeminiLiveVoiceClient } from "@/lib/live-client";
-import {
-  clearDriveTokenCache,
-  fetchDriveUserEmail,
-  getEffectiveGoogleClientId,
-  requestDriveAccessToken,
-  uploadRecordingToDrive,
-} from "@/lib/google-drive";
 import {
   BLOOM_LEVELS,
   defaultSimulationRoleForDomain,
@@ -63,6 +50,11 @@ interface InterviewSimulatorProps {
   onMissingApiKey: () => void;
   onOpenSettings: () => void;
   onError: (msg: string) => void;
+  prefill?: {
+    chunkIds: string[];
+    bloomLevels: BloomLevel[];
+    nonce: number;
+  } | null;
 }
 
 function fmtClock(sec: number): string {
@@ -70,16 +62,6 @@ function fmtClock(sec: number): string {
   const m = Math.floor(abs / 60);
   const s = abs % 60;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
-
-function getSafeHttpsUrl(url: string | null | undefined): string | null {
-  if (!url) return null;
-  try {
-    const parsed = new URL(url.trim());
-    return parsed.protocol === "https:" ? parsed.toString() : null;
-  } catch {
-    return null;
-  }
 }
 
 export function InterviewSimulator({
@@ -95,6 +77,7 @@ export function InterviewSimulator({
   onWorkspaceRefresh,
   onMissingApiKey,
   onError,
+  prefill,
 }: InterviewSimulatorProps) {
   const inactiveMaterialIds = useMemo(
     () => new Set(materials.filter((m) => !m.is_active).map((m) => m.id)),
@@ -115,17 +98,6 @@ export function InterviewSimulator({
     [activeChunks]
   );
 
-  const effectiveDriveClientId = getEffectiveGoogleClientId(
-    settings.googleOauthClientId
-  );
-  const [driveEmailOverride, setDriveEmailOverride] = useState<string | null>(
-    null
-  );
-  const driveConnectedEmail =
-    driveEmailOverride !== null
-      ? driveEmailOverride
-      : settings.driveConnectedEmail || "";
-  const [connectingDrive, setConnectingDrive] = useState(false);
   // Setup form state
   const [selectedChunkIds, setSelectedChunkIds] = useState<string[]>(() => {
     const consumed = activeChunks
@@ -154,11 +126,22 @@ export function InterviewSimulator({
     settings.defaultLanguage || "english"
   );
   const [plannedMinutes, setPlannedMinutes] = useState(5);
-  const [recordVideo, setRecordVideo] = useState(true);
+  const [recordAudioOnly] = useState(true);
   const [starting, setStarting] = useState(false);
 
   // Active / Review session state
   const [activeSession, setActiveSession] = useState<LiveSession | null>(null);
+  const [prevPrefillNonce, setPrevPrefillNonce] = useState<number | null>(
+    prefill?.nonce ?? null
+  );
+  if (prefill && prefill.nonce !== prevPrefillNonce) {
+    setPrevPrefillNonce(prefill.nonce);
+    setSelectedChunkIds(prefill.chunkIds);
+    if (prefill.bloomLevels.length > 0) {
+      setBloomLevels(prefill.bloomLevels);
+    }
+    setActiveSession(null);
+  }
   const [turns, setTurns] = useState<LiveTurn[]>([]);
   const [userPartial, setUserPartial] = useState("");
   const [aiPartial, setAiPartial] = useState("");
@@ -177,19 +160,7 @@ export function InterviewSimulator({
   const [sendingTurn, setSendingTurn] = useState(false);
   const pttAudioRef = useRef<HTMLAudioElement | null>(null);
 
-  // Webcam & MediaRecorder state
-  const [recordedBlob, setRecordedBlob] = useState<Blob | null>(null);
-  const [recordedBlobUrl, setRecordedBlobUrl] = useState<string | null>(null);
-  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const [isRecordingMedia, setIsRecordingMedia] = useState(false);
-  const [hasVideoTrack, setHasVideoTrack] = useState(false);
-
-  const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
   const camStreamRef = useRef<MediaStream | null>(null);
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const recordedChunksRef = useRef<Blob[]>([]);
-  const mixCtxRef = useRef<AudioContext | null>(null);
   const liveClientRef = useRef<GeminiLiveVoiceClient | null>(null);
   const activeSessionRef = useRef<LiveSession | null>(null);
   const elapsedRef = useRef<number>(0);
@@ -212,48 +183,22 @@ export function InterviewSimulator({
       liveClientRef.current.close(true);
       liveClientRef.current = null;
     }
-    if (recorderRef.current) {
-      if (recorderRef.current.state !== "inactive") {
-        try {
-          recorderRef.current.stop();
-        } catch {
-          // ignore
-        }
-      }
-      recorderRef.current = null;
-    }
     if (camStreamRef.current) {
       for (const track of camStreamRef.current.getTracks()) {
         track.stop();
       }
       camStreamRef.current = null;
     }
-    if (videoPreviewRef.current) {
-      videoPreviewRef.current.srcObject = null;
-    }
-    if (mixCtxRef.current) {
-      void mixCtxRef.current.close().catch(() => {});
-      mixCtxRef.current = null;
-    }
-    setHasVideoTrack(false);
-    setIsRecordingMedia(false);
     setAiSpeaking(false);
     setWsStatus("idle");
   }, []);
 
-  // Release camera/mic on unmount or navigation
+  // Release mic on unmount or navigation
   useEffect(() => {
     return () => {
       stopAllHardware();
     };
   }, [stopAllHardware]);
-
-  // Revoke object URL on change
-  useEffect(() => {
-    return () => {
-      if (recordedBlobUrl) URL.revokeObjectURL(recordedBlobUrl);
-    };
-  }, [recordedBlobUrl]);
 
   // Load selected past session when clicked from history/dashboard
   useEffect(() => {
@@ -314,95 +259,6 @@ export function InterviewSimulator({
     []
   );
 
-  const attemptDriveUpload = useCallback(
-    async (session: LiveSession, blob: Blob) => {
-      if (!effectiveDriveClientId) {
-        return;
-      }
-      setUploadProgress(5);
-      setUploadError(null);
-      const safeStamp = new Date(session.started_at)
-        .toISOString()
-        .replace(/[:.]/g, "-")
-        .slice(0, 19);
-      const ext = blob.type.includes("mp4") ? "mp4" : "webm";
-      const fileName = `${subjectTitle.replace(/[^a-zA-Z0-9_-]/g, "_")}-${
-        session.simulation_role || "interview"
-      }-${safeStamp}.${ext}`;
-
-      try {
-        const { fileId, webViewLink } = await uploadRecordingToDrive({
-          clientId: effectiveDriveClientId,
-          subjectTitle,
-          fileName,
-          blob,
-          onProgress: (pct) => setUploadProgress(pct),
-        });
-
-        const patchRes = await fetch(`/api/live/sessions/${session.id}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            drive_file_id: fileId,
-            drive_web_view_link: webViewLink,
-          }),
-        });
-        if (patchRes.ok) {
-          const { session: updated } = (await patchRes.json()) as {
-            session: LiveSession;
-          };
-          setActiveSession(updated);
-          await onWorkspaceRefresh();
-        }
-        setUploadProgress(100);
-      } catch (err) {
-        setUploadProgress(null);
-        setUploadError(
-          err instanceof Error
-            ? err.message
-            : "Drive upload failed. Download locally or retry."
-        );
-      }
-    },
-    [effectiveDriveClientId, subjectTitle, onWorkspaceRefresh]
-  );
-
-  async function handleSignInDrive() {
-    if (!effectiveDriveClientId) return;
-    setConnectingDrive(true);
-    setUploadError(null);
-    try {
-      const token = await requestDriveAccessToken(
-        effectiveDriveClientId,
-        "consent"
-      );
-      const email = await fetchDriveUserEmail(token);
-      const nextStatus = email || "Connected";
-      setDriveEmailOverride(nextStatus);
-      await fetch("/api/settings", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ driveConnectedEmail: nextStatus }),
-      });
-    } catch (err) {
-      onError(
-        err instanceof Error ? err.message : "Google Drive sign-in failed."
-      );
-    } finally {
-      setConnectingDrive(false);
-    }
-  }
-
-  async function handleDisconnectDrive() {
-    clearDriveTokenCache();
-    setDriveEmailOverride("");
-    await fetch("/api/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clearDriveConnection: true }),
-    });
-  }
-
   async function handleStartSimulation(e: React.FormEvent) {
     e.preventDefault();
     if (effectiveSelectedChunkIds.length === 0) {
@@ -417,10 +273,6 @@ export function InterviewSimulator({
     stopAllHardware();
     setStarting(true);
     setWsFallbackNote(null);
-    setRecordedBlob(null);
-    setRecordedBlobUrl(null);
-    setUploadProgress(null);
-    setUploadError(null);
     setTurns([]);
     setElapsedSec(0);
     setPaused(false);
@@ -459,7 +311,7 @@ export function InterviewSimulator({
       activeSessionRef.current = createdSession;
       onSelectSessionId(createdSession.id);
 
-      // Acquire webcam + mic if recording enabled, or mic-only
+      // Acquire microphone only (local audio-only simulation)
       let mediaStream: MediaStream | null = null;
       const audioConstraints: MediaTrackConstraints = {
         echoCancellation: true,
@@ -469,42 +321,16 @@ export function InterviewSimulator({
       try {
         mediaStream = await navigator.mediaDevices.getUserMedia({
           audio: audioConstraints,
-          video: recordVideo ? { width: 1280, height: 720 } : false,
+          video: false,
         });
         camStreamRef.current = mediaStream;
-        const hasVid = mediaStream.getVideoTracks().length > 0;
-        setHasVideoTrack(hasVid);
-        if (recordVideo && hasVid && videoPreviewRef.current) {
-          videoPreviewRef.current.srcObject = mediaStream;
-        }
       } catch {
-        if (recordVideo) {
-          try {
-            mediaStream = await navigator.mediaDevices.getUserMedia({
-              audio: audioConstraints,
-              video: false,
-            });
-            camStreamRef.current = mediaStream;
-            setHasVideoTrack(false);
-            setWsFallbackNote(
-              "Webcam unavailable — continuing with microphone-only simulation."
-            );
-          } catch {
-            setHasVideoTrack(false);
-            setWsFallbackNote(
-              "Camera/mic permission unavailable — text fallback mode is ready below."
-            );
-          }
-        } else {
-          setHasVideoTrack(false);
-          setWsFallbackNote(
-            "Camera/mic permission unavailable — text fallback mode is ready below."
-          );
-        }
+        setWsFallbackNote(
+          "Microphone unavailable — text/PTT fallback mode is ready below."
+        );
       }
 
       // Connect Gemini Live WebSocket if token available
-      let aiAudioStream: MediaStream | null = null;
       try {
         const tokRes = await fetch(
           `/api/live/sessions/${createdSession.id}/token`,
@@ -551,7 +377,6 @@ export function InterviewSimulator({
             initialPrompt:
               "Begin the session now. Greet the candidate briefly in character and ask your opening question.",
           });
-          aiAudioStream = client.getAiAudioStream();
         }
       } catch {
         if (liveClientRef.current) {
@@ -561,59 +386,6 @@ export function InterviewSimulator({
         setWsFallbackNote(
           "Live voice stream unavailable; use the text/PTT turn box below to continue the simulation."
         );
-      }
-
-      // Start MediaRecorder for webcam + mic (+ optional mixed AI audio)
-      if (recordVideo && mediaStream && mediaStream.getVideoTracks().length > 0) {
-        try {
-          const mixCtx = new AudioContext();
-          mixCtxRef.current = mixCtx;
-          const dest = mixCtx.createMediaStreamDestination();
-          if (mediaStream.getAudioTracks().length > 0) {
-            mixCtx.createMediaStreamSource(mediaStream).connect(dest);
-          }
-          if (aiAudioStream && aiAudioStream.getAudioTracks().length > 0) {
-            mixCtx.createMediaStreamSource(aiAudioStream).connect(dest);
-          }
-
-          const combinedStream = new MediaStream([
-            ...mediaStream.getVideoTracks(),
-            ...dest.stream.getAudioTracks(),
-          ]);
-
-          const mimeCandidates = [
-            "video/webm;codecs=vp9,opus",
-            "video/webm;codecs=vp8,opus",
-            "video/webm",
-            "video/mp4",
-            "audio/mp4",
-          ];
-          const supportedMime =
-            typeof MediaRecorder !== "undefined" &&
-            typeof MediaRecorder.isTypeSupported === "function"
-              ? mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m))
-              : undefined;
-
-          const recorder = supportedMime
-            ? new MediaRecorder(combinedStream, { mimeType: supportedMime })
-            : new MediaRecorder(combinedStream);
-          recordedChunksRef.current = [];
-          recorder.ondataavailable = (ev) => {
-            if (ev.data.size > 0) recordedChunksRef.current.push(ev.data);
-          };
-          recorder.start(1000);
-          recorderRef.current = recorder;
-          setIsRecordingMedia(true);
-        } catch {
-          if (mixCtxRef.current) {
-            void mixCtxRef.current.close().catch(() => {});
-            mixCtxRef.current = null;
-          }
-          recorderRef.current = null;
-          setWsFallbackNote(
-            "MediaRecorder could not initialize video recording in this browser."
-          );
-        }
       }
     } catch (err) {
       stopAllHardware();
@@ -675,61 +447,7 @@ export function InterviewSimulator({
   async function handleEndAndEvaluate() {
     if (!displayedSession || completing) return;
     setCompleting(true);
-
-    // Stop MediaRecorder and capture blob cleanly before closing tracks
-    let finalBlob: Blob | null = null;
-    const rec = recorderRef.current;
-    if (rec && rec.state !== "inactive") {
-      finalBlob = await new Promise<Blob | null>((resolve) => {
-        let settled = false;
-        let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
-        const finish = (blob: Blob | null) => {
-          if (settled) return;
-          settled = true;
-          if (fallbackTimer) clearTimeout(fallbackTimer);
-          resolve(blob);
-        };
-        fallbackTimer = setTimeout(() => {
-          const b =
-            recordedChunksRef.current.length > 0
-              ? new Blob(recordedChunksRef.current, {
-                  type: rec.mimeType || "video/webm",
-                })
-              : null;
-          finish(b && b.size > 0 ? b : null);
-        }, 2000);
-        rec.onstop = () => {
-          const b = new Blob(recordedChunksRef.current, {
-            type: rec.mimeType || "video/webm",
-          });
-          finish(b.size > 0 ? b : null);
-        };
-        try {
-          rec.stop();
-        } catch {
-          finish(null);
-        }
-      });
-    }
-
     stopAllHardware();
-
-    if (finalBlob) {
-      setRecordedBlob(finalBlob);
-      const objUrl = URL.createObjectURL(finalBlob);
-      setRecordedBlobUrl(objUrl);
-
-      const ext = finalBlob.type.includes("mp4") ? "mp4" : "webm";
-      const fallbackFileName = `${subjectTitle.replace(
-        /[^a-zA-Z0-9_-]/g,
-        "_"
-      )}-${displayedSession.simulation_role || "interview"}.${ext}`;
-      await fetch(`/api/live/sessions/${displayedSession.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ local_fallback_filename: fallbackFileName }),
-      });
-    }
 
     try {
       const res = await fetch(
@@ -752,10 +470,6 @@ export function InterviewSimulator({
       setActiveSession(data.session);
       setTurns(data.turns);
       await onWorkspaceRefresh();
-
-      if (finalBlob && effectiveDriveClientId && driveConnectedEmail) {
-        void attemptDriveUpload(data.session, finalBlob);
-      }
     } catch (err) {
       onError(
         err instanceof Error ? err.message : "Failed to complete simulation."
@@ -788,12 +502,6 @@ export function InterviewSimulator({
                 <Scale className="h-3 w-3" />
                 {persona.label}
               </span>
-              {isRecordingMedia && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-rose-300 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800">
-                  <span className="h-2 w-2 animate-pulse rounded-full bg-rose-600" />
-                  REC
-                </span>
-              )}
             </div>
             <p className="mt-1 text-xs text-[#57534e]">
               Difficulty: <strong className="capitalize">{displayedSession.difficulty}</strong> · Bloom&apos;s:{" "}
@@ -881,23 +589,12 @@ export function InterviewSimulator({
         )}
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          {/* Left: Webcam Preview & AI Waveform */}
+          {/* Left: Audio & AI Waveform */}
           <div className="space-y-3">
-            <div className="relative overflow-hidden rounded-xl border border-[#e5dfd5] bg-[#1c1917]">
-              <video
-                ref={videoPreviewRef}
-                autoPlay
-                muted
-                playsInline
-                className="aspect-video w-full object-cover"
-              />
-              {(!recordVideo || !hasVideoTrack) && (
-                <div className="absolute inset-0 flex items-center justify-center text-xs text-stone-300">
-                  {recordVideo
-                    ? "Audio-Only Simulation (Camera Unavailable)"
-                    : "Audio-Only Simulation (Video Recording Off)"}
-                </div>
-              )}
+            <div className="flex aspect-video items-center justify-center rounded-xl border border-[#e5dfd5] bg-[#1c1917] px-4 text-center text-xs text-stone-300">
+              {recordAudioOnly
+                ? "Local Audio-Only Oral Simulation Room"
+                : "Audio-Only Simulation Room"}
             </div>
 
             <div className="flex items-center justify-between rounded-xl border border-[#e5dfd5] bg-white p-3.5">
@@ -1021,8 +718,6 @@ export function InterviewSimulator({
       (displayedSession.simulation_role &&
         SIMULATION_PERSONA_MAP[displayedSession.simulation_role]) ||
       SIMULATION_PERSONA_MAP.general_interviewer;
-    const safeDriveLink = getSafeHttpsUrl(displayedSession.drive_web_view_link);
-    const recordingExt = recordedBlob?.type.includes("mp4") ? "mp4" : "webm";
 
     return (
       <div className="mx-auto max-w-4xl space-y-6">
@@ -1038,10 +733,6 @@ export function InterviewSimulator({
           <button
             type="button"
             onClick={() => {
-              setRecordedBlob(null);
-              setRecordedBlobUrl(null);
-              setUploadProgress(null);
-              setUploadError(null);
               setActiveSession(null);
               onSelectSessionId(null);
             }}
@@ -1098,81 +789,7 @@ export function InterviewSimulator({
           </div>
         </div>
 
-        {/* Google Drive Video Upload & Local Download Panel */}
-        {(recordedBlobUrl || safeDriveLink) && (
-          <div className="space-y-3 rounded-xl border border-[#e5dfd5] bg-[#faf8f5] p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-semibold text-[#1c1917]">
-                <Video className="h-4 w-4 text-[#9a3412]" />
-                Session Video Recording
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {safeDriveLink && (
-                  <a
-                    href={safeDriveLink}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0f766e] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0d625b]"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    Watch Video on Drive
-                  </a>
-                )}
-
-                {recordedBlobUrl && (
-                  <a
-                    href={recordedBlobUrl}
-                    download={
-                      displayedSession.local_fallback_filename ||
-                      `interview-recording.${recordingExt}`
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#d6cbbd] bg-white px-3 py-1.5 text-xs font-medium text-[#1c1917] hover:bg-[#f3efe9]"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    Download to Device (.{recordingExt})
-                  </a>
-                )}
-
-                {recordedBlob && !safeDriveLink && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!effectiveDriveClientId) {
-                        setUploadError(
-                          "Add NEXT_PUBLIC_GOOGLE_CLIENT_ID to .env.local to upload recordings to Google Drive."
-                        );
-                        return;
-                      }
-                      void attemptDriveUpload(displayedSession, recordedBlob);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#d6cbbd] bg-white px-3 py-1.5 text-xs font-medium text-[#9a3412] hover:bg-[#fff7ed]"
-                  >
-                    <UploadCloud className="h-3.5 w-3.5" />
-                    {uploadError ? "Retry Upload to Drive" : "Upload to Drive"}
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {uploadProgress !== null && uploadProgress < 100 && (
-              <div className="space-y-1">
-                <div className="flex justify-between text-[11px] text-[#57534e]">
-                  <span>Uploading to Google Drive (`Study Studio Recordings/{subjectTitle}`)…</span>
-                  <span>{uploadProgress}%</span>
-                </div>
-                <progress
-                  max={100}
-                  value={uploadProgress}
-                  className="h-2 w-full accent-[#0f766e]"
-                />
-              </div>
-            )}
-
-            {uploadError && (
-              <div className="text-xs text-rose-700">{uploadError}</div>
-            )}
-          </div>
-        )}
+        {/* Turn Breakdown */}
 
         {/* AI Debrief */}
         {displayedSession.ai_debrief_markdown && (
@@ -1226,53 +843,13 @@ export function InterviewSimulator({
           <div className="min-w-0 flex-1">
             <h2 className="flex items-center gap-2 font-serif text-xl font-medium text-[#1c1917]">
               <Scale className="h-5 w-5 shrink-0 text-[#9a3412]" />
-              Interview &amp; Domain Simulation Room
+              Interview &amp; Oral Defense Simulation Room
             </h2>
             <p className="mt-1 text-xs text-[#57534e]">
-              Practice oral defense, clinical viva, engineering design critique,
-              or Legal Representation under live cross-questioning and optional
-              Google Drive video capture.
+              Practice oral defense for <strong>{subjectTitle}</strong> — legal
+              representation or structured viva under live audio cross-questioning
+              or typed push-to-talk turns.
             </p>
-          </div>
-
-          <div className="flex shrink-0 flex-wrap items-center gap-2 text-xs">
-            {!effectiveDriveClientId ? (
-              <span className="rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-2.5 py-1 text-[11px] text-[#57534e]">
-                Add <code>NEXT_PUBLIC_GOOGLE_CLIENT_ID</code> to{" "}
-                <code>.env.local</code>
-              </span>
-            ) : driveConnectedEmail ? (
-              <div className="flex items-center gap-1.5">
-                <span className="inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 px-2.5 py-1 text-[11px] font-medium text-teal-800">
-                  <CheckCircle2 className="h-3 w-3" />
-                  Connected to Google Drive
-                  {driveConnectedEmail !== "Connected"
-                    ? ` (${driveConnectedEmail})`
-                    : ""}
-                </span>
-                <button
-                  type="button"
-                  onClick={handleDisconnectDrive}
-                  className="rounded px-2 py-1 text-[11px] text-rose-700 hover:bg-rose-50"
-                >
-                  Disconnect
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={handleSignInDrive}
-                disabled={connectingDrive}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#d6cbbd] bg-[#faf8f5] px-3 py-1.5 text-xs font-semibold text-[#1c1917] hover:bg-[#f3efe9] disabled:opacity-50"
-              >
-                {connectingDrive ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <HardDrive className="h-3.5 w-3.5 text-[#0f766e]" />
-                )}
-                Sign in with Google Drive
-              </button>
-            )}
           </div>
         </div>
 
@@ -1485,56 +1062,6 @@ export function InterviewSimulator({
           })}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#e5dfd5] bg-[#faf8f5] p-3">
-          <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-[#1c1917]">
-            <input
-              type="checkbox"
-              checked={recordVideo}
-              onChange={(e) => setRecordVideo(e.target.checked)}
-              className="accent-[#9a3412]"
-            />
-            <Camera className="h-4 w-4 text-[#9a3412]" />
-            <span>Record Webcam + Audio (.webm)</span>
-          </label>
-
-          <div className="flex items-center gap-2 text-[11px] text-[#57534e]">
-            <HardDrive className="h-3.5 w-3.5 text-[#0f766e]" />
-            {!effectiveDriveClientId ? (
-              <span>
-                Add <code>NEXT_PUBLIC_GOOGLE_CLIENT_ID</code> to{" "}
-                <code>.env.local</code> for Drive uploads
-              </span>
-            ) : driveConnectedEmail ? (
-              <span className="flex items-center gap-2">
-                <span>
-                  Connected to Google Drive
-                  {driveConnectedEmail !== "Connected"
-                    ? ` (${driveConnectedEmail})`
-                    : ""}
-                </span>
-                <button
-                  type="button"
-                  onClick={handleDisconnectDrive}
-                  className="text-rose-700 hover:underline"
-                >
-                  Disconnect
-                </button>
-              </span>
-            ) : (
-              <button
-                type="button"
-                onClick={handleSignInDrive}
-                disabled={connectingDrive}
-                className="font-medium text-[#9a3412] hover:underline disabled:opacity-50"
-              >
-                {connectingDrive
-                  ? "Signing in…"
-                  : "Sign in with Google Drive (optional)"}
-              </button>
-            )}
-          </div>
-        </div>
-
         <div className="flex justify-end border-t border-[#f3efe9] pt-4">
           <button
             type="submit"
@@ -1583,23 +1110,12 @@ export function InterviewSimulator({
                     )}
                   </div>
                   <div className="mt-1 text-[11px] text-[#78716c]">
-                    {new Date(s.started_at).toLocaleDateString()} ·{" "}
+                    {String(s.started_at || "").slice(0, 10)} ·{" "}
                     <span className="capitalize">{s.difficulty}</span> ·{" "}
                     {fmtClock(s.actual_duration_sec)}
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
-                  {getSafeHttpsUrl(s.drive_web_view_link) && (
-                    <a
-                      href={getSafeHttpsUrl(s.drive_web_view_link)!}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-medium text-teal-800"
-                    >
-                      <ExternalLink className="h-3 w-3" />
-                      Drive Video
-                    </a>
-                  )}
                   <button
                     type="button"
                     onClick={() => onSelectSessionId(s.id)}

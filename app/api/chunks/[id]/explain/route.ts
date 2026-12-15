@@ -1,10 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import {
-  createExplanation,
-  getChunk,
-  getSetting,
-  getSubject,
-} from "@/lib/db";
+import { createExplanation, getSetting, getSubject } from "@/lib/db";
 import {
   INACTIVE_MATERIAL_AI_ERROR,
   isChunkMaterialActive,
@@ -12,6 +7,7 @@ import {
 import { aiProvider } from "@/lib/ai/provider";
 import { isValidLanguageMode } from "@/lib/domains";
 import { errorResponse } from "@/lib/api-helpers";
+import { assertChunkOwnership, withUserScope } from "@/lib/auth/guards";
 import type { LanguageMode } from "@/lib/types";
 
 export async function POST(
@@ -20,24 +16,23 @@ export async function POST(
 ) {
   try {
     const { id } = await context.params;
-    const chunk = getChunk(id);
-    if (!chunk) {
-      return NextResponse.json({ error: "Chunk not found." }, { status: 404 });
-    }
-    if (!isChunkMaterialActive(chunk)) {
-      return NextResponse.json(
-        { error: INACTIVE_MATERIAL_AI_ERROR },
-        { status: 400 }
-      );
-    }
-    const subject = getSubject(chunk.subject_id);
-    if (!subject) {
-      return NextResponse.json({ error: "Subject not found." }, { status: 404 });
-    }
+    return await withUserScope(req, async ({ scope }) => {
+      const chunk = assertChunkOwnership(id, scope);
+      if (!isChunkMaterialActive(chunk)) {
+        return NextResponse.json(
+          { error: INACTIVE_MATERIAL_AI_ERROR },
+          { status: 400 }
+        );
+      }
+      const subject = getSubject(chunk.subject_id, scope);
+      if (!subject) {
+        return NextResponse.json({ error: "Subject not found." }, { status: 404 });
+      }
 
     const body = (await req.json()) as {
       selected_text?: string;
       language_mode?: string;
+      custom_prompt?: string;
     };
 
     const selectedText = (body.selected_text || "").trim();
@@ -63,6 +58,7 @@ export async function POST(
       subjectObjective: subject.objective,
       domain: subject.domain_category,
       languageMode,
+      customPrompt: typeof body.custom_prompt === "string" ? body.custom_prompt : undefined,
     });
 
     const explanation = createExplanation({
@@ -73,6 +69,7 @@ export async function POST(
     });
 
     return NextResponse.json({ explanation }, { status: 201 });
+    });
   } catch (err) {
     return errorResponse(err, 400);
   }

@@ -1,16 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
 import { connection } from "next/server";
-import { getSubject, listAnomaliesBySubject } from "@/lib/db";
+import { listAnomaliesBySubject } from "@/lib/db";
+import { errorResponse } from "@/lib/api-helpers";
+import { withSubjectAccess } from "@/lib/auth/guards";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  await connection();
-  const { id } = await context.params;
-  const subject = getSubject(id);
-  if (!subject) {
-    return NextResponse.json({ error: "Subject not found." }, { status: 404 });
+  try {
+    await connection();
+    const { id } = await context.params;
+    return await withSubjectAccess(req, id, () =>
+      NextResponse.json({ anomalies: listAnomaliesBySubject(id) })
+    );
+  } catch (err) {
+    return errorResponse(err, 401);
   }
-  return NextResponse.json({ anomalies: listAnomaliesBySubject(id) });
 }

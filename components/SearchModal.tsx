@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   BookOpen,
+  CalendarDays,
   FileText,
   Lightbulb,
   Loader2,
@@ -71,6 +72,11 @@ const ENTITY_META: Record<
     label: "Voice",
     badgeClass: "bg-violet-50 text-violet-800 border-violet-200",
     Icon: Mic,
+  },
+  ca_entry: {
+    label: "Current Affairs",
+    badgeClass: "bg-orange-50 text-[#9a3412] border-orange-200",
+    Icon: CalendarDays,
   },
 };
 

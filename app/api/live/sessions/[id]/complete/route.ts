@@ -7,7 +7,13 @@ import {
   listChunksBySubject,
 } from "@/lib/db";
 import { aiProvider } from "@/lib/ai/provider";
+import {
+  getActiveOrDefaultExamProfile,
+  getLearningNodeById,
+} from "@/lib/exam/blueprint";
+import { evaluateTeachToMasterSession } from "@/lib/exam/teach-to-master";
 import { errorResponse } from "@/lib/api-helpers";
+import { assertLiveSessionOwnership, withUserScope } from "@/lib/auth/guards";
 
 export async function POST(
   req: NextRequest,
@@ -15,7 +21,9 @@ export async function POST(
 ) {
   try {
     const { id: sessionId } = await context.params;
-    const data = getLiveSessionWithTurns(sessionId);
+    return await withUserScope(req, async ({ scope }) => {
+      assertLiveSessionOwnership(sessionId, scope);
+      const data = getLiveSessionWithTurns(sessionId);
     if (!data) {
       return NextResponse.json(
         { error: "Live session not found." },
@@ -40,7 +48,7 @@ export async function POST(
       )
     );
 
-    const subject = getSubject(data.session.subject_id);
+    const subject = getSubject(data.session.subject_id, scope);
     if (!subject) {
       return NextResponse.json({ error: "Subject not found." }, { status: 404 });
     }
@@ -50,19 +58,67 @@ export async function POST(
       data.session.syllabus_chunk_ids.includes(c.id)
     );
 
-    const graded = await aiProvider.gradeLiveInterview({
-      subjectTitle: subject.title,
-      subjectObjective: subject.objective,
-      domain: subject.domain_category,
-      sessionType: data.session.session_type,
-      simulationRole: data.session.simulation_role,
-      difficulty: data.session.difficulty,
-      bloomLevels: data.session.bloom_levels,
-      plannedDurationSec: data.session.planned_duration_sec,
-      actualDurationSec,
-      chunks: groundedChunks,
-      turns: data.turns,
-    });
+    const rawRole = String(data.session.simulation_role || "");
+    const isTeachToMaster =
+      rawRole === "teach_to_master" || rawRole.startsWith("teach_to_master:");
+    const teachNodeId = rawRole.startsWith("teach_to_master:")
+      ? rawRole.slice("teach_to_master:".length)
+      : null;
+
+    let teachToMasterEvaluation = null;
+    let graded;
+    if (isTeachToMaster) {
+      const profile = getActiveOrDefaultExamProfile();
+      const node = teachNodeId ? getLearningNodeById(teachNodeId) : null;
+      if (node) {
+        teachToMasterEvaluation = await evaluateTeachToMasterSession({
+          node,
+          turns: data.turns.map((t) => ({
+            speaker: t.speaker,
+            transcript_text: t.transcript_text,
+            timestamp_sec: t.timestamp_sec,
+          })),
+          examName: profile?.name || subject.title,
+        });
+      }
+      if (teachToMasterEvaluation) {
+        graded = {
+          mastery_score: teachToMasterEvaluation.accuracy_score,
+          clarity_score: teachToMasterEvaluation.clarity_score,
+          time_value_score: teachToMasterEvaluation.passed ? 90 : 55,
+          overall_rating: Math.round(
+            (teachToMasterEvaluation.accuracy_score +
+              teachToMasterEvaluation.clarity_score) /
+              2
+          ),
+          ai_debrief_markdown: teachToMasterEvaluation.summary_feedback,
+          chunkScores: groundedChunks.map((c) => ({
+            chunk_id: c.id,
+            score: Math.round(
+              (teachToMasterEvaluation!.accuracy_score +
+                teachToMasterEvaluation!.clarity_score) /
+                2
+            ),
+          })),
+        };
+      }
+    }
+
+    if (!graded) {
+      graded = await aiProvider.gradeLiveInterview({
+        subjectTitle: subject.title,
+        subjectObjective: subject.objective,
+        domain: subject.domain_category,
+        sessionType: data.session.session_type,
+        simulationRole: data.session.simulation_role,
+        difficulty: data.session.difficulty,
+        bloomLevels: data.session.bloom_levels,
+        plannedDurationSec: data.session.planned_duration_sec,
+        actualDurationSec,
+        chunks: groundedChunks,
+        turns: data.turns,
+      });
+    }
 
     const completed = completeLiveSessionAndUpdateChunks({
       session_id: sessionId,
@@ -75,7 +131,11 @@ export async function POST(
       chunkScores: graded.chunkScores,
     });
 
-    return NextResponse.json(completed);
+    return NextResponse.json({
+      ...completed,
+      teachToMasterEvaluation,
+    });
+    });
   } catch (err) {
     if (err instanceof ConflictError) {
       return NextResponse.json({ error: err.message }, { status: 409 });

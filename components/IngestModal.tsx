@@ -93,6 +93,7 @@ export function IngestModal({
   const [ocrFallback, setOcrFallback] = useState<OcrFallbackMode>("off");
   const [keepUserAnnotations, setKeepUserAnnotations] = useState(true);
   const [url, setUrl] = useState("");
+  const [skipYoutubeTranscript, setSkipYoutubeTranscript] = useState(false);
   const [relatedMode, setRelatedMode] = useState<"topic" | "urls">("topic");
   const [topicQuery, setTopicQuery] = useState("");
   const [urlListText, setUrlListText] = useState("");
@@ -146,6 +147,7 @@ export function IngestModal({
     setOcrFallback("off");
     setKeepUserAnnotations(true);
     setUrl("");
+    setSkipYoutubeTranscript(false);
     setTopicQuery("");
     setUrlListText("");
     setManualText("");
@@ -226,6 +228,7 @@ export function IngestModal({
             mode: "youtube",
             url: url.trim(),
             title: title.trim() || undefined,
+            skipTranscript: skipYoutubeTranscript,
           }),
         });
       } else if (tab === "website") {
@@ -474,26 +477,39 @@ export function IngestModal({
           )}
 
           {tab === "youtube" && (
-            <div>
-              <label
-                htmlFor="ingest-youtube-url"
-                className="mb-1.5 block text-sm font-medium text-[#1c1917]"
-              >
-                YouTube Video URL
+            <div className="space-y-3">
+              <div>
+                <label
+                  htmlFor="ingest-youtube-url"
+                  className="mb-1.5 block text-sm font-medium text-[#1c1917]"
+                >
+                  YouTube Video URL
+                </label>
+                <input
+                  id="ingest-youtube-url"
+                  type="url"
+                  required
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="https://www.youtube.com/watch?v=..."
+                  className="w-full rounded-lg border border-[#d6cbbd] bg-white px-3 py-2 text-sm text-[#1c1917] placeholder:text-[#a8a29e] focus:border-[#9a3412] focus:outline-none"
+                />
+                <p className="mt-1.5 text-xs text-[#78716c]">
+                  Embeds the video right inside Study Studio and tracks where
+                  you left off. If captions are available, segments them into
+                  timestamped topic chunks; captionless videos stay watchable
+                  with timestamp bookmarks and notes.
+                </p>
+              </div>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-[#44403c]">
+                <input
+                  type="checkbox"
+                  checked={skipYoutubeTranscript}
+                  onChange={(e) => setSkipYoutubeTranscript(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-[#d6cbbd] accent-[#9a3412]"
+                />
+                Watch in-app without fetching transcript (video &amp; notes only)
               </label>
-              <input
-                id="ingest-youtube-url"
-                type="url"
-                required
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                placeholder="https://www.youtube.com/watch?v=..."
-                className="w-full rounded-lg border border-[#d6cbbd] bg-white px-3 py-2 text-sm text-[#1c1917] placeholder:text-[#a8a29e] focus:border-[#9a3412] focus:outline-none"
-              />
-              <p className="mt-1.5 text-xs text-[#78716c]">
-                Fetches video captions/transcript and segments them into logical
-                topic chunks (enhanced by Gemini if API key is set).
-              </p>
             </div>
           )}
 

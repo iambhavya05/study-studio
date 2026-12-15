@@ -446,10 +446,8 @@ export const processPdfBuffer: ProcessPdfBufferFn = async (
   const ocrFallback = options.ocrFallback ?? "off";
   const defaultTitle = (options.title || "").trim() || "Document";
 
-  const uint8 =
-    buffer instanceof Uint8Array
-      ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
-      : new Uint8Array(buffer);
+  // Allocate an independent byte copy so pdfjs worker transfers never detach caller Buffers
+  const uint8 = Uint8Array.from(buffer);
 
   const pdfjs = await getPdfJs();
 

@@ -36,6 +36,12 @@ interface EvaluateTabProps {
   onJumpToChunk: (chunkId: string) => void;
   onMissingApiKey: () => void;
   onError: (msg: string) => void;
+  prefill?: {
+    chunkIds: string[];
+    bloomLevels: BloomLevel[];
+    title?: string;
+    nonce: number;
+  } | null;
 }
 
 function formatDuration(totalSec: number): string {
@@ -56,6 +62,7 @@ export function EvaluateTab({
   onJumpToChunk,
   onMissingApiKey,
   onError,
+  prefill,
 }: EvaluateTabProps) {
   const inactiveMaterialIds = useMemo(
     () => new Set(materials.filter((m) => !m.is_active).map((m) => m.id)),
@@ -102,6 +109,20 @@ export function EvaluateTab({
 
   // Active exam/review state
   const [activeEval, setActiveEval] = useState<Evaluation | null>(null);
+  const [prevPrefillNonce, setPrevPrefillNonce] = useState<number | null>(
+    prefill?.nonce ?? null
+  );
+  if (prefill && prefill.nonce !== prevPrefillNonce) {
+    setPrevPrefillNonce(prefill.nonce);
+    setSelectedChunkIds(prefill.chunkIds);
+    if (prefill.bloomLevels.length > 0) {
+      setBloomLevels(prefill.bloomLevels);
+    }
+    if (prefill.title !== undefined) {
+      setCustomTitle(prefill.title);
+    }
+    setActiveEval(null);
+  }
   const [questions, setQuestions] = useState<EvaluationQuestion[]>([]);
   const [loadingEval, setLoadingEval] = useState(false);
   const [currentQIdx, setCurrentQIdx] = useState(0);
@@ -1206,7 +1227,7 @@ export function EvaluateTab({
                   )}
                 </div>
                 <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[#78716c]">
-                  <span>{new Date(ev.started_at).toLocaleDateString()}</span>
+                  <span>{String(ev.started_at || "").slice(0, 10)}</span>
                   <span>·</span>
                   <span className="capitalize">{ev.difficulty}</span>
                   <span>·</span>

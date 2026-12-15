@@ -3,25 +3,21 @@ import { connection } from "next/server";
 import { errorResponse } from "@/lib/api-helpers";
 import {
   deleteMaterial,
-  getMaterial,
   updateMaterial,
 } from "@/lib/materials/store";
+import { assertMaterialOwnership, withUserScope } from "@/lib/auth/guards";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
     await connection();
     const { id } = await context.params;
-    const material = getMaterial(id);
-    if (!material) {
-      return NextResponse.json(
-        { error: "Study material not found." },
-        { status: 404 }
-      );
-    }
-    return NextResponse.json({ material });
+    return await withUserScope(req, ({ scope }) => {
+      const material = assertMaterialOwnership(id, scope);
+      return NextResponse.json({ material });
+    });
   } catch (err) {
     return errorResponse(err, 500);
   }
@@ -33,7 +29,9 @@ export async function PATCH(
 ) {
   try {
     const { id } = await context.params;
-    const body = (await req.json()) as {
+    return await withUserScope(req, async ({ scope }) => {
+      assertMaterialOwnership(id, scope);
+      const body = (await req.json()) as {
       title?: unknown;
       is_active?: unknown;
     };
@@ -84,6 +82,7 @@ export async function PATCH(
     }
 
     return NextResponse.json({ material: updated });
+    });
   } catch (err) {
     return errorResponse(err, 400);
   }
@@ -95,7 +94,9 @@ export async function DELETE(
 ) {
   try {
     const { id } = await context.params;
-    const rawKeep = req.nextUrl.searchParams.get("keepUserAnnotations");
+    return await withUserScope(req, ({ scope }) => {
+      assertMaterialOwnership(id, scope);
+      const rawKeep = req.nextUrl.searchParams.get("keepUserAnnotations");
     let keepUserAnnotations = true;
 
     if (rawKeep !== null) {
@@ -125,6 +126,7 @@ export async function DELETE(
       id,
       keepUserAnnotations,
       deletedChunkCount: res.deletedChunkIds.length,
+    });
     });
   } catch (err) {
     return errorResponse(err, 400);

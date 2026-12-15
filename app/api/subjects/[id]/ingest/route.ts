@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
-import { createSourceWithChunks, getSubject } from "@/lib/db";
+import { createSourceWithChunks, newId } from "@/lib/db";
+import { withSubjectAccess } from "@/lib/auth/guards";
 import { chunkMarkdown } from "@/lib/ingestion/chunker";
 import {
+  attachChunkMediaTimestamps,
   extractDocxToMarkdown,
   extractImageViaOcr,
   extractWebsiteToMarkdown,
@@ -12,6 +14,13 @@ import {
   UploadValidationError,
   validateIngestUpload,
 } from "@/lib/ingestion/extractors";
+import { upsertVideoWatchProgress } from "@/lib/youtube-store";
+import { extractPdfMediaAssets } from "@/lib/media/pdf-extractor";
+import {
+  deleteMediaAssetsByMaterial,
+  updateMediaAsset,
+} from "@/lib/media/store";
+import type { MediaAsset } from "@/types/study-studio-v5";
 import {
   isValidMaterialLanguageMode,
   isValidOcrFallbackMode,
@@ -19,7 +28,12 @@ import {
   normalizeOcrFallbackMode,
 } from "@/lib/materials/store";
 import { processPdfBuffer } from "@/lib/pdf/devanagari-processor";
-import { aiProvider } from "@/lib/ai/provider";
+import { aiProvider, hasConfiguredApiKey } from "@/lib/ai/provider";
+import { getActiveOrDefaultExamProfile } from "@/lib/exam/blueprint";
+import {
+  buildChunkProvenanceLayers,
+  mapChunksToLearningNodes,
+} from "@/lib/exam/ingestion-mapper";
 import { errorResponse } from "@/lib/api-helpers";
 import type { SourceType } from "@/lib/types";
 import type {
@@ -29,16 +43,73 @@ import type {
   PdfProcessChunk,
 } from "@/types/study-studio-v4";
 
+function attachPdfMediaToDrafts(
+  assets: MediaAsset[],
+  drafts: { chapter_title: string; topic_title: string; content_markdown: string }[]
+): Map<string, number> {
+  const assetChunkIndexMap = new Map<string, number>();
+  if (assets.length === 0 || drafts.length === 0) return assetChunkIndexMap;
+
+  const maxPage = Math.max(
+    1,
+    ...assets.map((a) => (typeof a.page_number === "number" ? a.page_number : 1))
+  );
+  const perChunkLines = new Map<number, string[]>();
+
+  for (const asset of assets) {
+    const pageNum = Math.max(1, asset.page_number ?? 1);
+    const idx = Math.min(
+      drafts.length - 1,
+      Math.max(0, Math.floor(((pageNum - 1) / maxPage) * drafts.length))
+    );
+    assetChunkIndexMap.set(asset.id, idx);
+    const label = asset.caption || asset.alt_text || `Diagram (Page ${pageNum})`;
+    const url = asset.public_url || `/api/media/${asset.file_path}`;
+    const list = perChunkLines.get(idx) ?? [];
+    list.push(`![${label.replace(/[\[\]]/g, "")}](${url})\n*${label}*`);
+    perChunkLines.set(idx, list);
+  }
+
+  for (const [idx, lines] of perChunkLines.entries()) {
+    drafts[idx].content_markdown = `${drafts[idx].content_markdown.trim()}\n\n### Extracted Figures & Diagrams\n\n${lines.join("\n\n")}`;
+  }
+
+  return assetChunkIndexMap;
+}
+
+async function tryMapIngestedChunksToActiveExam(
+  subjectId: string,
+  chunkIds: string[]
+) {
+  if (chunkIds.length === 0) return null;
+  try {
+    const profile = getActiveOrDefaultExamProfile();
+    if (!profile) return null;
+    await buildChunkProvenanceLayers(chunkIds, subjectId);
+    const mapping = await mapChunksToLearningNodes({
+      examProfileId: profile.id,
+      chunkIds,
+      subjectId,
+      useAi: hasConfiguredApiKey(),
+    });
+    return {
+      examProfileId: profile.id,
+      mappedCount: mapping.mappedCount,
+      skippedDuplicates: mapping.skippedDuplicates,
+      flaggedConflicts: mapping.flaggedConflicts,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
     const { id: subjectId } = await context.params;
-    const subject = getSubject(subjectId);
-    if (!subject) {
-      return NextResponse.json({ error: "Subject not found." }, { status: 404 });
-    }
+    return await withSubjectAccess(req, subjectId, async ({ subject }) => {
 
     const contentType = req.headers.get("content-type") || "";
 
@@ -103,6 +174,7 @@ export async function POST(
       const ext = path.win32.extname(fileName).toLowerCase();
       const sourceType: SourceType = uploadInfo.sourceType;
       const sourceTitle = customTitle || fileName.replace(/\.[^.]+$/, "");
+      const preMaterialId = newId();
 
       let extractedMarkdown = "";
       let drafts: {
@@ -113,6 +185,8 @@ export async function POST(
       let encodingStatus: EncodingStatus = "clean";
       let detectedFonts: string[] = [];
       let mojibakePages: number[] = [];
+      let extractedPdfAssets: MediaAsset[] = [];
+      let pdfAssetChunkIndices = new Map<string, number>();
 
       if (ext === ".pdf" || uploadInfo.kind === "pdf") {
         const geminiOcrFn =
@@ -143,6 +217,21 @@ export async function POST(
           topic_title: c.topicTitle,
           content_markdown: c.contentMarkdown,
         }));
+
+        try {
+          const pdfMedia = await extractPdfMediaAssets({
+            pdfBuffer: buffer,
+            subjectId,
+            materialId: preMaterialId,
+          });
+          extractedPdfAssets = pdfMedia.assets;
+          pdfAssetChunkIndices = attachPdfMediaToDrafts(
+            extractedPdfAssets,
+            drafts
+          );
+        } catch {
+          // Visual extraction failure never blocks PDF text ingestion
+        }
       } else if (uploadInfo.kind === "doc") {
         extractedMarkdown = (await extractDocxToMarkdown(buffer)).trim();
         drafts = chunkMarkdown(extractedMarkdown, sourceTitle);
@@ -165,6 +254,9 @@ export async function POST(
       }
 
       if (!extractedMarkdown.trim() || drafts.length === 0) {
+        if (extractedPdfAssets.length > 0) {
+          deleteMediaAssetsByMaterial(preMaterialId);
+        }
         return NextResponse.json(
           { error: "No readable text could be extracted from this file." },
           { status: 422 }
@@ -179,6 +271,7 @@ export async function POST(
 
       try {
         const created = createSourceWithChunks({
+          id: preMaterialId,
           subject_id: subjectId,
           title: sourceTitle,
           source_type: sourceType,
@@ -190,16 +283,33 @@ export async function POST(
           chunks: drafts,
         });
 
+        for (const asset of extractedPdfAssets) {
+          const idx = pdfAssetChunkIndices.get(asset.id);
+          const chunkId =
+            idx !== undefined ? created.chunks[idx]?.id ?? null : null;
+          if (chunkId) {
+            updateMediaAsset(asset.id, { chunk_id: chunkId });
+          }
+        }
+
+        const examMapping = await tryMapIngestedChunksToActiveExam(
+          subjectId,
+          created.chunks.map((c) => c.id)
+        );
+
         return NextResponse.json(
           {
             ...created,
             encodingStatus,
             detectedFonts,
             mojibakePages,
+            extractedMediaCount: extractedPdfAssets.length,
+            examMapping,
           },
           { status: 201 }
         );
       } catch (err) {
+        deleteMediaAssetsByMaterial(preMaterialId);
         if (fs.existsSync(absolutePath)) {
           try {
             fs.unlinkSync(absolutePath);
@@ -219,6 +329,7 @@ export async function POST(
       topicQuery?: string;
       title?: string;
       text?: string;
+      skipTranscript?: boolean;
     };
 
     const mode = body.mode;
@@ -234,9 +345,13 @@ export async function POST(
         url: body.url,
         subjectTitle: subject.title,
         domain: subject.domain_category,
+        skipTranscript: Boolean(body.skipTranscript),
       });
       const title = body.title?.trim() || yt.title;
-      const drafts = chunkMarkdown(yt.markdown, title);
+      const drafts = attachChunkMediaTimestamps(
+        chunkMarkdown(yt.markdown, title),
+        yt.durationSec
+      );
       const created = createSourceWithChunks({
         subject_id: subjectId,
         title,
@@ -245,7 +360,20 @@ export async function POST(
         raw_text: yt.markdown,
         chunks: drafts,
       });
-      return NextResponse.json(created, { status: 201 });
+      if (yt.durationSec > 0) {
+        upsertVideoWatchProgress({
+          materialId: created.source.id,
+          durationSec: yt.durationSec,
+        });
+      }
+      const examMapping = await tryMapIngestedChunksToActiveExam(
+        subjectId,
+        created.chunks.map((c) => c.id)
+      );
+      return NextResponse.json(
+        { ...created, hasCaptions: yt.hasCaptions, examMapping },
+        { status: 201 }
+      );
     }
 
     if (mode === "website") {
@@ -255,18 +383,41 @@ export async function POST(
           { status: 400 }
         );
       }
-      const page = await extractWebsiteToMarkdown(body.url);
-      const title = body.title?.trim() || page.title;
-      const drafts = chunkMarkdown(page.markdown, title);
-      const created = createSourceWithChunks({
-        subject_id: subjectId,
-        title,
-        source_type: "website",
-        original_ref: page.finalUrl,
-        raw_text: page.markdown,
-        chunks: drafts,
-      });
-      return NextResponse.json(created, { status: 201 });
+      const preMaterialId = newId();
+      try {
+        const page = await extractWebsiteToMarkdown(body.url, {
+          subjectId,
+          materialId: preMaterialId,
+        });
+        const title = body.title?.trim() || page.title;
+        const drafts = chunkMarkdown(page.markdown, title);
+        const created = createSourceWithChunks({
+          id: preMaterialId,
+          subject_id: subjectId,
+          title,
+          source_type: "website",
+          original_ref: page.finalUrl,
+          raw_text: page.markdown,
+          chunks: drafts,
+        });
+        for (const asset of page.extractedMediaAssets) {
+          const url = asset.public_url || `/api/media/${asset.file_path}`;
+          const matchedChunk =
+            created.chunks.find((c) => c.content_markdown.includes(url)) ||
+            created.chunks[0];
+          if (matchedChunk) {
+            updateMediaAsset(asset.id, { chunk_id: matchedChunk.id });
+          }
+        }
+        const examMapping = await tryMapIngestedChunksToActiveExam(
+          subjectId,
+          created.chunks.map((c) => c.id)
+        );
+        return NextResponse.json({ ...created, examMapping }, { status: 201 });
+      } catch (err) {
+        deleteMediaAssetsByMaterial(preMaterialId);
+        throw err;
+      }
     }
 
     if (mode === "web_import_urls") {
@@ -280,10 +431,15 @@ export async function POST(
       const results = [];
       const errors: string[] = [];
       for (const u of urls.slice(0, 10)) {
+        const preMaterialId = newId();
         try {
-          const page = await extractWebsiteToMarkdown(u);
+          const page = await extractWebsiteToMarkdown(u, {
+            subjectId,
+            materialId: preMaterialId,
+          });
           const drafts = chunkMarkdown(page.markdown, page.title);
           const created = createSourceWithChunks({
+            id: preMaterialId,
             subject_id: subjectId,
             title: page.title,
             source_type: "web_import",
@@ -291,8 +447,18 @@ export async function POST(
             raw_text: page.markdown,
             chunks: drafts,
           });
+          for (const asset of page.extractedMediaAssets) {
+            const url = asset.public_url || `/api/media/${asset.file_path}`;
+            const matchedChunk =
+              created.chunks.find((c) => c.content_markdown.includes(url)) ||
+              created.chunks[0];
+            if (matchedChunk) {
+              updateMediaAsset(asset.id, { chunk_id: matchedChunk.id });
+            }
+          }
           results.push(created);
         } catch (e) {
+          deleteMediaAssetsByMaterial(preMaterialId);
           errors.push(
             `${u}: ${e instanceof Error ? e.message : "Failed to fetch"}`
           );
@@ -304,8 +470,15 @@ export async function POST(
           { status: 422 }
         );
       }
+      const createdChunkIds = results.flatMap((r) =>
+        r.chunks.map((c) => c.id)
+      );
+      const examMapping = await tryMapIngestedChunksToActiveExam(
+        subjectId,
+        createdChunkIds
+      );
       return NextResponse.json(
-        { imported: results, errors },
+        { imported: results, errors, examMapping },
         { status: 201 }
       );
     }
@@ -334,7 +507,11 @@ export async function POST(
         raw_text: generated.markdown,
         chunks: drafts,
       });
-      return NextResponse.json(created, { status: 201 });
+      const examMapping = await tryMapIngestedChunksToActiveExam(
+        subjectId,
+        created.chunks.map((c) => c.id)
+      );
+      return NextResponse.json({ ...created, examMapping }, { status: 201 });
     }
 
     if (mode === "manual") {
@@ -355,13 +532,18 @@ export async function POST(
         raw_text: rawText,
         chunks: drafts,
       });
-      return NextResponse.json(created, { status: 201 });
+      const examMapping = await tryMapIngestedChunksToActiveExam(
+        subjectId,
+        created.chunks.map((c) => c.id)
+      );
+      return NextResponse.json({ ...created, examMapping }, { status: 201 });
     }
 
     return NextResponse.json(
       { error: "Invalid ingestion mode." },
       { status: 400 }
     );
+    });
   } catch (err) {
     if (err instanceof UploadValidationError) {
       return NextResponse.json({ error: err.message }, { status: err.status });

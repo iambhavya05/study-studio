@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from "next/server";
 import { connection } from "next/server";
 import {
   createVisualExplanation,
-  getChunk,
   getSetting,
   getSubject,
   listVisualExplanationsByChunk,
@@ -10,6 +9,7 @@ import {
 import { aiProvider } from "@/lib/ai/provider";
 import { isValidLanguageMode } from "@/lib/domains";
 import { errorResponse } from "@/lib/api-helpers";
+import { assertChunkOwnership, withUserScope } from "@/lib/auth/guards";
 import type { LanguageMode, VisualMode } from "@/lib/types";
 import type { VisualizeMode, VisualizePreset } from "@/types/study-studio-v4";
 
@@ -28,16 +28,19 @@ function isValidPreset(value: unknown): value is VisualizePreset {
 }
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  await connection();
-  const { id } = await context.params;
-  const chunk = getChunk(id);
-  if (!chunk) {
-    return NextResponse.json({ error: "Chunk not found." }, { status: 404 });
+  try {
+    await connection();
+    const { id } = await context.params;
+    return await withUserScope(req, ({ scope }) => {
+      assertChunkOwnership(id, scope);
+      return NextResponse.json({ visuals: listVisualExplanationsByChunk(id) });
+    });
+  } catch (err) {
+    return errorResponse(err, 401);
   }
-  return NextResponse.json({ visuals: listVisualExplanationsByChunk(id) });
 }
 
 export async function POST(
@@ -46,14 +49,12 @@ export async function POST(
 ) {
   try {
     const { id } = await context.params;
-    const chunk = getChunk(id);
-    if (!chunk) {
-      return NextResponse.json({ error: "Chunk not found." }, { status: 404 });
-    }
-    const subject = getSubject(chunk.subject_id);
-    if (!subject) {
-      return NextResponse.json({ error: "Subject not found." }, { status: 404 });
-    }
+    return await withUserScope(req, async ({ scope }) => {
+      const chunk = assertChunkOwnership(id, scope);
+      const subject = getSubject(chunk.subject_id, scope);
+      if (!subject) {
+        return NextResponse.json({ error: "Subject not found." }, { status: 404 });
+      }
 
     const body = (await req.json().catch(() => ({}))) as {
       mode?: VisualizeMode | VisualMode | string;
@@ -149,6 +150,7 @@ export async function POST(
       { visual, visualizeMode, preset: preset ?? null },
       { status: 201 }
     );
+    });
   } catch (err) {
     return errorResponse(err, 400);
   }

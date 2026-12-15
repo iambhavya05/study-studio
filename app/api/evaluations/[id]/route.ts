@@ -5,21 +5,29 @@ import {
   updateEvaluationElapsedTime,
 } from "@/lib/db";
 import { errorResponse } from "@/lib/api-helpers";
+import { assertEvaluationOwnership, withUserScope } from "@/lib/auth/guards";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  await connection();
-  const { id } = await context.params;
-  const data = getEvaluationWithQuestions(id);
-  if (!data) {
-    return NextResponse.json(
-      { error: "Evaluation not found." },
-      { status: 404 }
-    );
+  try {
+    await connection();
+    const { id } = await context.params;
+    return await withUserScope(req, ({ scope }) => {
+      assertEvaluationOwnership(id, scope);
+      const data = getEvaluationWithQuestions(id);
+      if (!data) {
+        return NextResponse.json(
+          { error: "Evaluation not found." },
+          { status: 404 }
+        );
+      }
+      return NextResponse.json(data);
+    });
+  } catch (err) {
+    return errorResponse(err, 401);
   }
-  return NextResponse.json(data);
 }
 
 export async function PATCH(
@@ -28,18 +36,21 @@ export async function PATCH(
 ) {
   try {
     const { id } = await context.params;
-    const body = (await req.json()) as { actual_duration_sec?: number };
-    if (typeof body.actual_duration_sec === "number") {
-      updateEvaluationElapsedTime(id, body.actual_duration_sec);
-    }
-    const data = getEvaluationWithQuestions(id);
-    if (!data) {
-      return NextResponse.json(
-        { error: "Evaluation not found." },
-        { status: 404 }
-      );
-    }
-    return NextResponse.json(data);
+    return await withUserScope(req, async ({ scope }) => {
+      assertEvaluationOwnership(id, scope);
+      const body = (await req.json()) as { actual_duration_sec?: number };
+      if (typeof body.actual_duration_sec === "number") {
+        updateEvaluationElapsedTime(id, body.actual_duration_sec);
+      }
+      const data = getEvaluationWithQuestions(id);
+      if (!data) {
+        return NextResponse.json(
+          { error: "Evaluation not found." },
+          { status: 404 }
+        );
+      }
+      return NextResponse.json(data);
+    });
   } catch (err) {
     return errorResponse(err, 400);
   }

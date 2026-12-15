@@ -2,7 +2,10 @@
 
 const DRIVE_SCOPE =
   "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email";
+export const NOTEBOOK_SCOPE =
+  "https://www.googleapis.com/auth/notebook https://www.googleapis.com/auth/userinfo.email";
 const SESSION_TOKEN_KEY = "study_studio_drive_token_v1";
+const NOTEBOOK_SESSION_TOKEN_KEY = "study_studio_notebook_token_v1";
 
 export const ENV_GOOGLE_CLIENT_ID = (
   process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || ""
@@ -251,6 +254,110 @@ export async function requestDriveAccessToken(
             : err.type === "popup_failed_to_open"
               ? "Google Drive sign-in popup was blocked by your browser. Please allow popups and retry."
               : err.message || `Google Drive sign-in failed (${err.type}).`;
+        finishReject(detail);
+      },
+    });
+    client.requestAccessToken({ prompt: interactivePrompt });
+  });
+}
+
+export async function requestNotebookAccessToken(
+  clientId?: string,
+  interactivePrompt = ""
+): Promise<string> {
+  const trimmed = getEffectiveGoogleClientId(clientId);
+  if (!trimmed) {
+    throw new Error(
+      "Missing Google OAuth Client ID for Gemini Notebook API sign-in."
+    );
+  }
+
+  if (!interactivePrompt && typeof window !== "undefined") {
+    try {
+      const raw = window.sessionStorage.getItem(NOTEBOOK_SESSION_TOKEN_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          token?: string;
+          expiresAt?: number;
+          clientId?: string;
+        };
+        if (
+          parsed.token &&
+          parsed.clientId === trimmed &&
+          typeof parsed.expiresAt === "number" &&
+          parsed.expiresAt > Date.now() + 60_000
+        ) {
+          return parsed.token;
+        }
+      }
+    } catch {
+      // Ignore storage access issues
+    }
+  }
+
+  await loadGisScript();
+  const g = (window as unknown as { google?: GisGlobal }).google;
+  if (!g?.accounts?.oauth2) {
+    throw new Error("Google Identity Services did not initialize.");
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finishReject = (msg: string) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      reject(new Error(msg));
+    };
+
+    const timer = window.setTimeout(
+      () => {
+        finishReject(
+          "Google Notebook sign-in timed out. Please allow popups and try again."
+        );
+      },
+      interactivePrompt ? 120_000 : 30_000
+    );
+
+    const client = g.accounts!.oauth2!.initTokenClient({
+      client_id: trimmed,
+      scope: NOTEBOOK_SCOPE,
+      callback: (resp) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        if (resp.error || !resp.access_token) {
+          reject(
+            new Error(
+              resp.error_description ||
+                resp.error ||
+                "Google Notebook authorization was cancelled."
+            )
+          );
+          return;
+        }
+        const ttl = (resp.expires_in || 3500) * 1000;
+        try {
+          window.sessionStorage.setItem(
+            NOTEBOOK_SESSION_TOKEN_KEY,
+            JSON.stringify({
+              token: resp.access_token,
+              expiresAt: Date.now() + ttl,
+              clientId: trimmed,
+            })
+          );
+        } catch {
+          // Ignore storage error
+        }
+        resolve(resp.access_token);
+      },
+      error_callback: (err) => {
+        const detail =
+          err.type === "popup_closed"
+            ? "Google Notebook sign-in popup was closed before completing."
+            : err.type === "popup_failed_to_open"
+              ? "Google Notebook sign-in popup was blocked by your browser."
+              : err.message || `Google Notebook sign-in failed (${err.type}).`;
         finishReject(detail);
       },
     });

@@ -1,29 +1,27 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getChunk } from "@/lib/db";
 import { aiProvider } from "@/lib/ai/provider";
 import { errorResponse } from "@/lib/api-helpers";
+import { assertChunkOwnership, withUserScope } from "@/lib/auth/guards";
 
 export async function POST(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
     const { id } = await context.params;
-    const chunk = getChunk(id);
-    if (!chunk) {
-      return NextResponse.json({ error: "Chunk not found." }, { status: 404 });
-    }
+    return await withUserScope(req, async ({ scope }) => {
+      const chunk = assertChunkOwnership(id, scope);
+      const { fileName, cached } = await aiProvider.generateChunkTtsAudio({
+        chunkId: chunk.id,
+        contentMarkdown: chunk.content_markdown,
+        topicTitle: chunk.topic_title,
+      });
 
-    const { fileName, cached } = await aiProvider.generateChunkTtsAudio({
-      chunkId: chunk.id,
-      contentMarkdown: chunk.content_markdown,
-      topicTitle: chunk.topic_title,
-    });
-
-    return NextResponse.json({
-      audioUrl: `/api/audio/${encodeURIComponent(fileName)}`,
-      fileName,
-      cached,
+      return NextResponse.json({
+        audioUrl: `/api/audio/${encodeURIComponent(fileName)}`,
+        fileName,
+        cached,
+      });
     });
   } catch (err) {
     return errorResponse(err, 400);

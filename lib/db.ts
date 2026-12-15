@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   normalizeDeprecatedGeminiModel,
   type AIProviderId,
@@ -33,6 +34,7 @@ import type {
   SourceType,
   Subject,
   SubjectDashboardData,
+  SubjectMode,
   VisualExplanation,
   VisualMode,
   VisualStage,
@@ -40,13 +42,18 @@ import type {
 import type {
   EncodingStatus,
   LanguageMode as MaterialLanguageMode,
+  StudyMaterial,
 } from "@/types/study-studio-v4";
+import type { VideoWatchRange, VideoWatchState } from "@/types/study-studio-v5";
+import { computeSubjectProgress } from "./progress";
 import { BLOOM_LEVELS } from "./domains";
 
 const DATA_DIR = path.join(process.cwd(), "data");
 export const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
 export const VISUALS_DIR = path.join(DATA_DIR, "visuals");
 export const AUDIO_DIR = path.join(DATA_DIR, "audio");
+export const MEDIA_DIR = path.join(DATA_DIR, "media");
+export const VAULT_DIR = path.join(DATA_DIR, "vault");
 const DB_PATH = path.join(DATA_DIR, "study-studio.db");
 
 declare global {
@@ -65,6 +72,12 @@ function ensureDirectories() {
   }
   if (!fs.existsSync(AUDIO_DIR)) {
     fs.mkdirSync(AUDIO_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(MEDIA_DIR)) {
+    fs.mkdirSync(MEDIA_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(VAULT_DIR)) {
+    fs.mkdirSync(VAULT_DIR, { recursive: true });
   }
 }
 
@@ -586,6 +599,731 @@ function initSchema(db: Database.Database) {
     }
   });
   backfillPhase4();
+
+  // Phase 5 Run 1 (5A-5C) non-destructive migrations
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS video_watch_states (
+      material_id TEXT PRIMARY KEY,
+      subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+      video_id TEXT NOT NULL,
+      video_url TEXT NOT NULL,
+      duration_sec REAL NOT NULL DEFAULT 0,
+      last_position_sec REAL NOT NULL DEFAULT 0,
+      max_position_sec REAL NOT NULL DEFAULT 0,
+      watched_ranges_json TEXT NOT NULL DEFAULT '[]',
+      watched_seconds REAL NOT NULL DEFAULT 0,
+      watch_percent REAL NOT NULL DEFAULT 0,
+      completed INTEGER NOT NULL DEFAULT 0,
+      playback_rate REAL NOT NULL DEFAULT 1.0,
+      last_watched_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS video_bookmarks (
+      id TEXT PRIMARY KEY,
+      material_id TEXT NOT NULL,
+      subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+      chunk_id TEXT REFERENCES chunks(id) ON DELETE SET NULL,
+      timestamp_sec REAL NOT NULL,
+      label TEXT NOT NULL,
+      note_markdown TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS subject_objectives (
+      id TEXT PRIMARY KEY,
+      subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+      parent_id TEXT REFERENCES subject_objectives(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      target_bloom_level TEXT NOT NULL DEFAULT 'apply' CHECK(target_bloom_level IN (
+        'remember', 'understand', 'apply', 'analyze', 'evaluate', 'create'
+      )),
+      order_index INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'planned' CHECK(status IN (
+        'planned', 'in_progress', 'mastered', 'needs_revisit'
+      )),
+      target_date TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS objective_items (
+      id TEXT PRIMARY KEY,
+      objective_id TEXT NOT NULL REFERENCES subject_objectives(id) ON DELETE CASCADE,
+      item_type TEXT NOT NULL CHECK(item_type IN ('chunk', 'material', 'video_segment')),
+      chunk_id TEXT REFERENCES chunks(id) ON DELETE CASCADE,
+      material_id TEXT,
+      start_sec REAL,
+      end_sec REAL,
+      order_index INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  const chunkCols5 = db
+    .prepare("PRAGMA table_info(chunks)")
+    .all() as { name: string }[];
+  if (!chunkCols5.some((col) => col.name === "media_start_sec")) {
+    db.exec("ALTER TABLE chunks ADD COLUMN media_start_sec REAL;");
+  }
+  if (!chunkCols5.some((col) => col.name === "media_end_sec")) {
+    db.exec("ALTER TABLE chunks ADD COLUMN media_end_sec REAL;");
+  }
+
+  const subjectCols5 = db
+    .prepare("PRAGMA table_info(subjects)")
+    .all() as { name: string }[];
+  if (!subjectCols5.some((col) => col.name === "active_objective_id")) {
+    db.exec("ALTER TABLE subjects ADD COLUMN active_objective_id TEXT;");
+  }
+  if (!subjectCols5.some((col) => col.name === "last_studied_at")) {
+    db.exec("ALTER TABLE subjects ADD COLUMN last_studied_at TEXT;");
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_video_watch_subject ON video_watch_states(subject_id, last_watched_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_video_bookmarks_material ON video_bookmarks(material_id, timestamp_sec ASC);
+    CREATE INDEX IF NOT EXISTS idx_video_bookmarks_subject ON video_bookmarks(subject_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_subject_objectives_subject ON subject_objectives(subject_id, order_index ASC);
+    CREATE INDEX IF NOT EXISTS idx_objective_items_obj ON objective_items(objective_id, order_index ASC);
+    CREATE INDEX IF NOT EXISTS idx_objective_items_chunk ON objective_items(chunk_id);
+    CREATE INDEX IF NOT EXISTS idx_objective_items_material ON objective_items(material_id);
+  `);
+
+  const backfillPhase5Run1 = db.transaction(() => {
+    const missingYt = db
+      .prepare(
+        `SELECT sm.id AS material_id, sm.subject_id, COALESCE(s.original_ref, sm.file_name, '') AS ref, sm.created_at
+         FROM study_materials sm
+         LEFT JOIN sources s ON s.id = sm.id
+         WHERE sm.source_type = 'youtube'
+           AND NOT EXISTS (SELECT 1 FROM video_watch_states v WHERE v.material_id = sm.id)`
+      )
+      .all() as {
+      material_id: string;
+      subject_id: string;
+      ref: string;
+      created_at: string | null;
+    }[];
+
+    if (missingYt.length === 0) return;
+
+    const insertWatch = db.prepare(
+      `INSERT OR IGNORE INTO video_watch_states (
+        material_id, subject_id, video_id, video_url, duration_sec,
+        last_position_sec, max_position_sec, watched_ranges_json,
+        watched_seconds, watch_percent, completed, playback_rate,
+        last_watched_at, updated_at
+      ) VALUES (?, ?, ?, ?, 0, 0, 0, '[]', 0, 0, 0, 1.0, NULL, ?)`
+    );
+
+    const ts = nowIso();
+    for (const row of missingYt) {
+      const videoId = parseYoutubeVideoIdForDb(row.ref) || "";
+      insertWatch.run(
+        row.material_id,
+        row.subject_id,
+        videoId,
+        row.ref || (videoId ? `https://www.youtube.com/watch?v=${videoId}` : ""),
+        row.created_at || ts
+      );
+    }
+  });
+  backfillPhase5Run1();
+
+  // Phase 5 Run 2: Media Extraction, Studio AI Content Manager & Notebook API
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS media_assets (
+      id TEXT PRIMARY KEY,
+      subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+      material_id TEXT,
+      chunk_id TEXT,
+      origin_type TEXT NOT NULL CHECK(origin_type IN ('pdf_xobject', 'pdf_bbox_crop', 'web_image', 'youtube_frame', 'nano_banana_isolated', 'user_upload')),
+      page_number INTEGER,
+      bbox_json TEXT,
+      caption TEXT NOT NULL DEFAULT '',
+      alt_text TEXT NOT NULL DEFAULT '',
+      file_path TEXT NOT NULL,
+      mime_type TEXT NOT NULL DEFAULT 'image/png',
+      width INTEGER,
+      height INTEGER,
+      source_url TEXT,
+      parent_asset_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+      is_isolated_transparent INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS studio_artifacts (
+      id TEXT PRIMARY KEY,
+      subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+      chunk_id TEXT REFERENCES chunks(id) ON DELETE CASCADE,
+      artifact_type TEXT NOT NULL CHECK(artifact_type IN ('mind_map', 'flashcards', 'infographic', 'comic', 'slide_deck', 'report', 'audio_overview', 'whiteboard', 'lecture_notes')),
+      title TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      order_index INTEGER NOT NULL DEFAULT 0,
+      is_pinned INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS notebook_links (
+      id TEXT PRIMARY KEY,
+      subject_id TEXT NOT NULL UNIQUE REFERENCES subjects(id) ON DELETE CASCADE,
+      notebook_name TEXT NOT NULL,
+      notebook_id TEXT NOT NULL,
+      notebook_title TEXT NOT NULL,
+      google_project_id TEXT NOT NULL DEFAULT '',
+      last_synced_at TEXT,
+      sync_status TEXT NOT NULL DEFAULT 'linked' CHECK(sync_status IN ('linked', 'syncing', 'error', 'disconnected')),
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS notebook_source_links (
+      id TEXT PRIMARY KEY,
+      subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+      notebook_link_id TEXT NOT NULL REFERENCES notebook_links(id) ON DELETE CASCADE,
+      entity_type TEXT NOT NULL CHECK(entity_type IN ('material', 'note', 'studio_artifact')),
+      entity_id TEXT NOT NULL,
+      source_name TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      source_title TEXT NOT NULL DEFAULT '',
+      sync_status TEXT NOT NULL DEFAULT 'pending' CHECK(sync_status IN ('pending', 'processing', 'ready', 'failed')),
+      last_error TEXT,
+      last_synced_at TEXT NOT NULL,
+      UNIQUE(notebook_link_id, entity_type, entity_id)
+    );
+  `);
+
+  for (const tbl of ["visual_explanations", "explanations", "notes"] as const) {
+    const cols = db
+      .prepare(`PRAGMA table_info(${tbl})`)
+      .all() as { name: string }[];
+    if (!cols.some((c) => c.name === "title")) {
+      db.exec(`ALTER TABLE ${tbl} ADD COLUMN title TEXT;`);
+    }
+    if (!cols.some((c) => c.name === "order_index")) {
+      db.exec(`ALTER TABLE ${tbl} ADD COLUMN order_index INTEGER NOT NULL DEFAULT 0;`);
+    }
+    if (!cols.some((c) => c.name === "is_pinned")) {
+      db.exec(`ALTER TABLE ${tbl} ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0;`);
+    }
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_media_assets_subject ON media_assets(subject_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_media_assets_material ON media_assets(material_id, page_number ASC);
+    CREATE INDEX IF NOT EXISTS idx_media_assets_chunk ON media_assets(chunk_id);
+    CREATE INDEX IF NOT EXISTS idx_studio_artifacts_subject ON studio_artifacts(subject_id, is_pinned DESC, order_index ASC, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_studio_artifacts_chunk ON studio_artifacts(chunk_id, is_pinned DESC, order_index ASC, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_notebook_source_links_subject ON notebook_source_links(subject_id, entity_type);
+  `);
+
+  // Phase 5 Run 3: Multi-User Auth, Dwell-Time Gap Detection, Socratic Tutor & Bulk Link Router
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      avatar_url TEXT,
+      password_hash TEXT,
+      google_sub TEXT UNIQUE,
+      role TEXT NOT NULL DEFAULT 'learner',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL UNIQUE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_settings (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      key TEXT NOT NULL,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, key)
+    );
+
+    CREATE TABLE IF NOT EXISTS chunk_dwell_segments (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+      chunk_id TEXT NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+      block_index INTEGER NOT NULL,
+      block_hash TEXT NOT NULL,
+      block_excerpt TEXT NOT NULL,
+      dwell_ms INTEGER NOT NULL DEFAULT 0,
+      revisit_count INTEGER NOT NULL DEFAULT 0,
+      last_seen_at TEXT NOT NULL,
+      UNIQUE(user_id, chunk_id, block_index)
+    );
+
+    CREATE TABLE IF NOT EXISTS knowledge_gaps (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+      chunk_id TEXT REFERENCES chunks(id) ON DELETE SET NULL,
+      block_index INTEGER,
+      concept_label TEXT NOT NULL,
+      gap_score REAL NOT NULL,
+      signals_json TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','practicing','resolved')),
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS tutor_sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+      chunk_id TEXT REFERENCES chunks(id) ON DELETE SET NULL,
+      mode TEXT NOT NULL CHECK(mode IN ('socratic_tutor','visual_solver','whiteboard','live_lecture')),
+      title TEXT NOT NULL,
+      problem_image_asset_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+      turns_json TEXT NOT NULL DEFAULT '[]',
+      diagnosed_mistakes_json TEXT NOT NULL DEFAULT '[]',
+      whiteboard_steps_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS bulk_link_queue (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      url TEXT NOT NULL,
+      normalized_url TEXT NOT NULL,
+      fetched_title TEXT,
+      fetched_description TEXT,
+      source_type TEXT NOT NULL DEFAULT 'webpage' CHECK(source_type IN ('webpage','youtube','pdf','other')),
+      suggested_subject_id TEXT REFERENCES subjects(id) ON DELETE SET NULL,
+      suggested_objective_id TEXT REFERENCES subject_objectives(id) ON DELETE SET NULL,
+      proposed_new_subject_title TEXT,
+      confidence REAL NOT NULL DEFAULT 0,
+      reasoning TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','classifying','ready_for_review','ingested','dismissed','failed')),
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+
+  const subjectColsAuth = db
+    .prepare("PRAGMA table_info(subjects)")
+    .all() as { name: string }[];
+  if (!subjectColsAuth.some((c) => c.name === "user_id")) {
+    db.exec(
+      "ALTER TABLE subjects ADD COLUMN user_id TEXT REFERENCES users(id) ON DELETE CASCADE;"
+    );
+  }
+  if (!subjectColsAuth.some((c) => c.name === "syllabus_text")) {
+    db.exec("ALTER TABLE subjects ADD COLUMN syllabus_text TEXT;");
+  }
+  if (!subjectColsAuth.some((c) => c.name === "syllabus_meta_json")) {
+    db.exec("ALTER TABLE subjects ADD COLUMN syllabus_meta_json TEXT;");
+  }
+  if (!subjectColsAuth.some((c) => c.name === "subject_mode")) {
+    db.exec(
+      "ALTER TABLE subjects ADD COLUMN subject_mode TEXT NOT NULL DEFAULT 'standard' CHECK(subject_mode IN ('standard','current_affairs'));"
+    );
+  }
+
+  // Phase 6 tables: Unified Goal Tracks, Universal Exam Engine, Calendar Current Affairs, Research & Work Tracks
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS goal_tracks (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      track_type TEXT NOT NULL CHECK(track_type IN ('exam','research','work')),
+      title TEXT NOT NULL,
+      objective_statement TEXT NOT NULL DEFAULT '',
+      target_date TEXT,
+      daily_minutes INTEGER NOT NULL DEFAULT 120,
+      config_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','completed','archived')),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS track_milestones (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      stage_id TEXT,
+      title TEXT NOT NULL,
+      event_date TEXT NOT NULL,
+      date_end TEXT,
+      badge_type TEXT NOT NULL DEFAULT 'milestone' CHECK(badge_type IN ('official','expected','milestone','deliverable','personal')),
+      is_completed INTEGER NOT NULL DEFAULT 0,
+      order_index INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS track_subjects (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+      role_label TEXT NOT NULL DEFAULT 'core',
+      weight REAL NOT NULL DEFAULT 1.0,
+      order_index INTEGER NOT NULL DEFAULT 0,
+      UNIQUE(track_id, subject_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS exam_stages (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      stage_kind TEXT NOT NULL CHECK(stage_kind IN ('objective','subjective','hybrid','adaptive','language_multimodal','oral_viva','practical_training')),
+      stage_date TEXT,
+      duration_minutes INTEGER,
+      timer_mode TEXT NOT NULL DEFAULT 'combined' CHECK(timer_mode IN ('combined','strict_sectional_lock','per_module_adaptive','multi_day_periods','untimed_log')),
+      gate_rules_json TEXT NOT NULL DEFAULT '{}',
+      order_index INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS exam_sections (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      stage_id TEXT NOT NULL REFERENCES exam_stages(id) ON DELETE CASCADE,
+      subject_id TEXT REFERENCES subjects(id) ON DELETE SET NULL,
+      title TEXT NOT NULL,
+      modalities_json TEXT NOT NULL DEFAULT '["mcq_single"]',
+      question_count INTEGER,
+      marks_weight REAL,
+      section_duration_minutes INTEGER,
+      scoring_rules_json TEXT NOT NULL DEFAULT '{}',
+      is_optional INTEGER NOT NULL DEFAULT 0,
+      is_exempt INTEGER NOT NULL DEFAULT 0,
+      order_index INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS exam_mock_attempts (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      stage_id TEXT REFERENCES exam_stages(id) ON DELETE SET NULL,
+      mode TEXT NOT NULL CHECK(mode IN ('full_stage','sectional','adaptive_sim','ca_date_range')),
+      raw_score REAL,
+      scaled_score REAL,
+      max_score REAL,
+      qualified INTEGER,
+      section_breakdown_json TEXT NOT NULL DEFAULT '{}',
+      responses_json TEXT NOT NULL DEFAULT '[]',
+      duration_used_sec INTEGER,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ca_sources (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+      material_id TEXT,
+      publication_name TEXT NOT NULL,
+      language TEXT NOT NULL DEFAULT 'en',
+      coverage_type TEXT NOT NULL DEFAULT 'daily' CHECK(coverage_type IN ('daily','weekly','monthly','clip')),
+      edition_date TEXT NOT NULL,
+      edition_end_date TEXT,
+      source_format TEXT NOT NULL CHECK(source_format IN ('pdf','url','image','text')),
+      file_name TEXT,
+      entry_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ca_issue_threads (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      theme TEXT NOT NULL,
+      first_date TEXT NOT NULL,
+      latest_date TEXT NOT NULL,
+      entry_count INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ca_entries (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+      ca_source_id TEXT NOT NULL REFERENCES ca_sources(id) ON DELETE CASCADE,
+      chunk_id TEXT REFERENCES chunks(id) ON DELETE SET NULL,
+      issue_thread_id TEXT REFERENCES ca_issue_threads(id) ON DELETE SET NULL,
+      event_date TEXT NOT NULL,
+      publication_name TEXT NOT NULL,
+      headline TEXT NOT NULL,
+      theme TEXT NOT NULL,
+      summary_markdown TEXT NOT NULL,
+      key_facts_json TEXT NOT NULL DEFAULT '[]',
+      relevance TEXT NOT NULL DEFAULT 'medium' CHECK(relevance IN ('high','medium','low')),
+      status TEXT NOT NULL DEFAULT 'unread' CHECK(status IN ('unread','reading','supposedly_consumed','needs_review','verified')),
+      last_tested_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TRIGGER IF NOT EXISTS ca_entries_ai AFTER INSERT ON ca_entries BEGIN
+      INSERT INTO search_index(entity_type, entity_id, subject_id, chunk_id, title, body)
+      VALUES ('ca_entry', NEW.id, NEW.subject_id, COALESCE(NEW.chunk_id, ''), NEW.headline || ' (' || NEW.publication_name || ' · ' || NEW.event_date || ')', NEW.summary_markdown);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS ca_entries_au AFTER UPDATE OF headline, publication_name, event_date, summary_markdown ON ca_entries BEGIN
+      DELETE FROM search_index WHERE entity_type = 'ca_entry' AND entity_id = OLD.id;
+      INSERT INTO search_index(entity_type, entity_id, subject_id, chunk_id, title, body)
+      VALUES ('ca_entry', NEW.id, NEW.subject_id, COALESCE(NEW.chunk_id, ''), NEW.headline || ' (' || NEW.publication_name || ' · ' || NEW.event_date || ')', NEW.summary_markdown);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS ca_entries_ad AFTER DELETE ON ca_entries BEGIN
+      DELETE FROM search_index WHERE entity_type = 'ca_entry' AND entity_id = OLD.id;
+    END;
+
+    CREATE TABLE IF NOT EXISTS research_approaches (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      hypothesis TEXT NOT NULL DEFAULT '',
+      methodology_markdown TEXT NOT NULL DEFAULT '',
+      assumptions_json TEXT NOT NULL DEFAULT '[]',
+      findings_markdown TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'exploring' CHECK(status IN ('exploring','active','validated','parked','refuted')),
+      order_index INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS track_vault_files (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      approach_id TEXT REFERENCES research_approaches(id) ON DELETE SET NULL,
+      file_name TEXT NOT NULL,
+      file_path TEXT NOT NULL,
+      file_category TEXT NOT NULL CHECK(file_category IN ('paper','dataset','code','notebook','media','document','other')),
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      summary_notes TEXT NOT NULL DEFAULT '',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS work_deliverables (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES goal_tracks(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      required_subject_ids_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'planned' CHECK(status IN ('planned','in_progress','blocked_by_theory','done')),
+      due_date TEXT,
+      order_index INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_goal_tracks_user ON goal_tracks(user_id, track_type, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_track_milestones_track ON track_milestones(track_id, event_date ASC, order_index ASC);
+    CREATE INDEX IF NOT EXISTS idx_track_subjects_track ON track_subjects(track_id, order_index ASC);
+    CREATE INDEX IF NOT EXISTS idx_track_subjects_subject ON track_subjects(subject_id);
+    CREATE INDEX IF NOT EXISTS idx_exam_stages_track ON exam_stages(track_id, order_index ASC);
+    CREATE INDEX IF NOT EXISTS idx_exam_sections_stage ON exam_sections(stage_id, order_index ASC);
+    CREATE INDEX IF NOT EXISTS idx_exam_mock_attempts_track ON exam_mock_attempts(track_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ca_sources_subject_date ON ca_sources(subject_id, edition_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_ca_entries_subject_date ON ca_entries(subject_id, event_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_ca_entries_thread ON ca_entries(issue_thread_id, event_date ASC);
+    CREATE INDEX IF NOT EXISTS idx_ca_threads_subject ON ca_issue_threads(subject_id, latest_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_research_approaches_track ON research_approaches(track_id, order_index ASC);
+    CREATE INDEX IF NOT EXISTS idx_track_vault_track ON track_vault_files(track_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_work_deliverables_track ON work_deliverables(track_id, order_index ASC);
+  `);
+
+  const objCols = db
+    .prepare("PRAGMA table_info(subject_objectives)")
+    .all() as { name: string }[];
+  if (!objCols.some((c) => c.name === "weight_marks")) {
+    db.exec("ALTER TABLE subject_objectives ADD COLUMN weight_marks REAL;");
+  }
+  if (!objCols.some((c) => c.name === "question_format")) {
+    db.exec(
+      "ALTER TABLE subject_objectives ADD COLUMN question_format TEXT;"
+    );
+  }
+
+  // Wave 0 / Objective-First Exam Intelligence Schema (Strictly Additive)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS exam_profiles (
+      id TEXT PRIMARY KEY,
+      slug TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      conducting_body TEXT NOT NULL DEFAULT '',
+      cycle_year INTEGER NOT NULL,
+      exam_date TEXT,
+      application_deadline TEXT,
+      is_recurring INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'verified')),
+      config_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS learning_nodes (
+      id TEXT PRIMARY KEY,
+      exam_profile_id TEXT NOT NULL REFERENCES exam_profiles(id) ON DELETE CASCADE,
+      parent_id TEXT REFERENCES learning_nodes(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('knowledge', 'competency')),
+      section_key TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      exam_weightage REAL NOT NULL DEFAULT 0 CHECK (exam_weightage >= 0 AND exam_weightage <= 100),
+      required_bloom_level TEXT NOT NULL DEFAULT 'understand',
+      estimated_minutes INTEGER NOT NULL DEFAULT 30,
+      sort_order INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS node_edges (
+      id TEXT PRIMARY KEY,
+      from_node_id TEXT NOT NULL REFERENCES learning_nodes(id) ON DELETE CASCADE,
+      to_node_id TEXT NOT NULL REFERENCES learning_nodes(id) ON DELETE CASCADE,
+      relation_type TEXT NOT NULL CHECK (relation_type IN ('prerequisite', 'maps_to', 'related'))
+    );
+
+    CREATE TABLE IF NOT EXISTS node_chunk_links (
+      id TEXT PRIMARY KEY,
+      node_id TEXT NOT NULL REFERENCES learning_nodes(id) ON DELETE CASCADE,
+      chunk_id TEXT NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+      provenance_layer TEXT NOT NULL DEFAULT 'verbatim' CHECK (provenance_layer IN ('verbatim', 'ai_cleaned', 'ai_generated')),
+      relevance_score REAL NOT NULL DEFAULT 1.0,
+      conflict_flag INTEGER NOT NULL DEFAULT 0 CHECK (conflict_flag IN (0, 1)),
+      conflict_note TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS node_mastery_fsrs (
+      node_id TEXT PRIMARY KEY REFERENCES learning_nodes(id) ON DELETE CASCADE,
+      state TEXT NOT NULL DEFAULT 'untested' CHECK (state IN ('untested', 'shaky', 'exam_ready', 'review_due')),
+      stability REAL NOT NULL DEFAULT 0,
+      difficulty REAL NOT NULL DEFAULT 0,
+      elapsed_days REAL NOT NULL DEFAULT 0,
+      scheduled_days REAL NOT NULL DEFAULT 0,
+      reps INTEGER NOT NULL DEFAULT 0,
+      lapses INTEGER NOT NULL DEFAULT 0,
+      last_review_at TEXT,
+      next_review_at TEXT,
+      evidence_count INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS time_events (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      exam_profile_id TEXT REFERENCES exam_profiles(id) ON DELETE SET NULL,
+      node_id TEXT REFERENCES learning_nodes(id) ON DELETE SET NULL,
+      activity_type TEXT NOT NULL CHECK (activity_type IN ('read', 'test', 'revise', 'ai_assist', 'voice')),
+      active_seconds INTEGER NOT NULL DEFAULT 0 CHECK (active_seconds >= 0),
+      started_at TEXT NOT NULL,
+      ended_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_learning_nodes_profile ON learning_nodes(exam_profile_id, section_key, sort_order ASC);
+    CREATE INDEX IF NOT EXISTS idx_learning_nodes_parent ON learning_nodes(parent_id);
+    CREATE INDEX IF NOT EXISTS idx_node_edges_from ON node_edges(from_node_id, relation_type);
+    CREATE INDEX IF NOT EXISTS idx_node_edges_to ON node_edges(to_node_id, relation_type);
+    CREATE INDEX IF NOT EXISTS idx_node_chunk_links_node ON node_chunk_links(node_id);
+    CREATE INDEX IF NOT EXISTS idx_node_chunk_links_chunk ON node_chunk_links(chunk_id);
+    CREATE INDEX IF NOT EXISTS idx_node_chunk_links_conflict ON node_chunk_links(conflict_flag);
+    CREATE INDEX IF NOT EXISTS idx_node_mastery_fsrs_due ON node_mastery_fsrs(state, next_review_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_time_events_profile_node ON time_events(exam_profile_id, node_id, started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_time_events_session ON time_events(session_id, started_at DESC);
+  `);
+
+  const ensureColumns = (
+    tableName: string,
+    columns: Array<{ name: string; ddl: string }>
+  ) => {
+    const existing = db
+      .prepare(`PRAGMA table_info(${tableName})`)
+      .all() as { name: string }[];
+    const existingSet = new Set(existing.map((c) => c.name));
+    for (const col of columns) {
+      if (!existingSet.has(col.name)) {
+        db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${col.ddl};`);
+      }
+    }
+  };
+
+  ensureColumns("chunks", [
+    { name: "raw_text", ddl: "raw_text TEXT" },
+    { name: "cleaned_text", ddl: "cleaned_text TEXT" },
+    { name: "provenance_type", ddl: "provenance_type TEXT DEFAULT 'verbatim'" },
+    { name: "source_page_ref", ddl: "source_page_ref TEXT" },
+    { name: "is_verified", ddl: "is_verified INTEGER NOT NULL DEFAULT 0" },
+  ]);
+  db.exec(
+    "UPDATE chunks SET raw_text = content_markdown WHERE raw_text IS NULL;"
+  );
+
+  const attemptTrackingColumns = [
+    { name: "exam_profile_id", ddl: "exam_profile_id TEXT" },
+    { name: "node_ids_json", ddl: "node_ids_json TEXT DEFAULT '[]'" },
+    { name: "question_origin", ddl: "question_origin TEXT DEFAULT 'ai_generated'" },
+    { name: "verification_status", ddl: "verification_status TEXT DEFAULT 'unverified'" },
+    { name: "confidence_level", ddl: "confidence_level TEXT" },
+    { name: "error_category", ddl: "error_category TEXT" },
+    { name: "time_spent_ms", ddl: "time_spent_ms INTEGER" },
+  ];
+  ensureColumns("evaluation_questions", attemptTrackingColumns);
+  ensureColumns("evaluations", attemptTrackingColumns);
+  ensureColumns("exam_mock_attempts", attemptTrackingColumns);
+
+  // Local single-user mode: preserve any API keys/settings previously stored in user_settings
+  db.exec(`
+    INSERT OR IGNORE INTO settings (key, value, updated_at)
+    SELECT key, value, updated_at
+    FROM user_settings
+    WHERE TRIM(value) != '';
+  `);
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, expires_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_subjects_user ON subjects(user_id, last_studied_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_dwell_subject_user ON chunk_dwell_segments(subject_id, user_id);
+    CREATE INDEX IF NOT EXISTS idx_dwell_chunk_user ON chunk_dwell_segments(chunk_id, user_id, block_index ASC);
+    CREATE INDEX IF NOT EXISTS idx_knowledge_gaps_subject ON knowledge_gaps(subject_id, user_id, status, gap_score DESC);
+    CREATE INDEX IF NOT EXISTS idx_tutor_sessions_subject ON tutor_sessions(subject_id, user_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_bulk_links_user ON bulk_link_queue(user_id, status, created_at DESC);
+  `);
+}
+
+function parseYoutubeVideoIdForDb(raw: string): string | null {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return null;
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+  try {
+    const u = new URL(trimmed);
+    const host = u.hostname.toLowerCase();
+    if (
+      host !== "youtube.com" &&
+      host !== "www.youtube.com" &&
+      host !== "m.youtube.com" &&
+      host !== "youtu.be" &&
+      host !== "www.youtube-nocookie.com"
+    ) {
+      return null;
+    }
+    let candidate: string | null = null;
+    if (host === "youtu.be") {
+      candidate = u.pathname.replace(/^\/+/, "").split("/")[0] || null;
+    } else if (u.searchParams.has("v")) {
+      candidate = u.searchParams.get("v");
+    } else {
+      const m = u.pathname.match(
+        /^\/(?:shorts|embed|live|v)\/([a-zA-Z0-9_-]{11})(?:\/|$)/
+      );
+      if (m) candidate = m[1];
+    }
+    return candidate && /^[a-zA-Z0-9_-]{11}$/.test(candidate)
+      ? candidate
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 export function getDb(): Database.Database {
@@ -615,17 +1353,135 @@ export function nowIso(): string {
 
 // ---------------- SETTINGS ----------------
 
-export function getSetting(key: string): string | null {
+export const LOCAL_GUEST_USER_ID = "__local__";
+
+const activeUserScopeStorage = new AsyncLocalStorage<string | null>();
+
+export function runWithUserScope<T>(userId: string | null, fn: () => T): T {
+  return activeUserScopeStorage.run(userId, fn);
+}
+
+function resolveEffectiveUserId(explicitUserId?: string | null): string | null | undefined {
+  if (explicitUserId !== undefined) return explicitUserId;
+  return activeUserScopeStorage.getStore();
+}
+
+function isScopedUserId(userId?: string | null): userId is string {
+  return Boolean(
+    typeof userId === "string" &&
+      userId.trim() &&
+      userId.trim() !== LOCAL_GUEST_USER_ID
+  );
+}
+
+export function countUsers(): number {
+  const row = getDb()
+    .prepare("SELECT COUNT(*) AS cnt FROM users")
+    .get() as { cnt: number };
+  return Number(row?.cnt ?? 0);
+}
+
+export function claimLegacyWorkspaceForFirstUser(userId: string): void {
   const db = getDb();
+  const tx = db.transaction(() => {
+    const userRow = db
+      .prepare("SELECT COUNT(*) AS cnt FROM users")
+      .get() as { cnt: number };
+    if (Number(userRow?.cnt ?? 0) > 1) {
+      return;
+    }
+
+    db.prepare(
+      "UPDATE subjects SET user_id = ? WHERE user_id IS NULL OR user_id = ?"
+    ).run(userId, LOCAL_GUEST_USER_ID);
+
+    const legacySettings = db
+      .prepare("SELECT key, value, updated_at FROM settings")
+      .all() as { key: string; value: string; updated_at: string }[];
+    const insertUserSetting = db.prepare(
+      `INSERT OR IGNORE INTO user_settings (user_id, key, value, updated_at)
+       VALUES (?, ?, ?, ?)`
+    );
+    for (const s of legacySettings) {
+      insertUserSetting.run(userId, s.key, s.value, s.updated_at);
+    }
+
+    db.prepare(
+      `DELETE FROM chunk_dwell_segments
+       WHERE user_id = ?
+         AND EXISTS (
+           SELECT 1 FROM chunk_dwell_segments cur
+           WHERE cur.user_id = ?
+             AND cur.chunk_id = chunk_dwell_segments.chunk_id
+             AND cur.block_index = chunk_dwell_segments.block_index
+         )`
+    ).run(LOCAL_GUEST_USER_ID, userId);
+    db.prepare(
+      "UPDATE chunk_dwell_segments SET user_id = ? WHERE user_id = ?"
+    ).run(userId, LOCAL_GUEST_USER_ID);
+
+    db.prepare(
+      "UPDATE knowledge_gaps SET user_id = ? WHERE user_id = ?"
+    ).run(userId, LOCAL_GUEST_USER_ID);
+    db.prepare(
+      "UPDATE tutor_sessions SET user_id = ? WHERE user_id = ?"
+    ).run(userId, LOCAL_GUEST_USER_ID);
+    db.prepare(
+      "UPDATE bulk_link_queue SET user_id = ? WHERE user_id = ?"
+    ).run(userId, LOCAL_GUEST_USER_ID);
+    db.prepare(
+      "UPDATE goal_tracks SET user_id = ? WHERE user_id = ?"
+    ).run(userId, LOCAL_GUEST_USER_ID);
+    db.prepare(
+      "UPDATE exam_mock_attempts SET user_id = ? WHERE user_id = ?"
+    ).run(userId, LOCAL_GUEST_USER_ID);
+    db.prepare(
+      "UPDATE ca_sources SET user_id = ? WHERE user_id = ?"
+    ).run(userId, LOCAL_GUEST_USER_ID);
+    db.prepare(
+      "UPDATE ca_issue_threads SET user_id = ? WHERE user_id = ?"
+    ).run(userId, LOCAL_GUEST_USER_ID);
+    db.prepare(
+      "UPDATE ca_entries SET user_id = ? WHERE user_id = ?"
+    ).run(userId, LOCAL_GUEST_USER_ID);
+    db.prepare(
+      "UPDATE track_vault_files SET user_id = ? WHERE user_id = ?"
+    ).run(userId, LOCAL_GUEST_USER_ID);
+  });
+  tx();
+}
+
+export function getSetting(key: string, userId?: string | null): string | null {
+  const effectiveUser = resolveEffectiveUserId(userId);
+  const db = getDb();
+  if (isScopedUserId(effectiveUser)) {
+    const uRow = db
+      .prepare("SELECT value FROM user_settings WHERE user_id = ? AND key = ?")
+      .get(effectiveUser, key) as { value: string } | undefined;
+    return uRow ? uRow.value : null;
+  }
   const row = db
     .prepare("SELECT value FROM settings WHERE key = ?")
     .get(key) as { value: string } | undefined;
   return row ? row.value : null;
 }
 
-export function setSetting(key: string, value: string): void {
+export function setSetting(
+  key: string,
+  value: string,
+  userId?: string | null
+): void {
+  const effectiveUser = resolveEffectiveUserId(userId);
   const db = getDb();
   const ts = nowIso();
+  if (isScopedUserId(effectiveUser)) {
+    db.prepare(
+      `INSERT INTO user_settings (user_id, key, value, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    ).run(effectiveUser, key, value, ts);
+    return;
+  }
   db.prepare(
     `INSERT INTO settings (key, value, updated_at)
      VALUES (?, ?, ?)
@@ -633,7 +1489,14 @@ export function setSetting(key: string, value: string): void {
   ).run(key, value, ts);
 }
 
-export function deleteSetting(key: string): void {
+export function deleteSetting(key: string, userId?: string | null): void {
+  const effectiveUser = resolveEffectiveUserId(userId);
+  if (isScopedUserId(effectiveUser)) {
+    getDb()
+      .prepare("DELETE FROM user_settings WHERE user_id = ? AND key = ?")
+      .run(effectiveUser, key);
+    return;
+  }
   getDb().prepare("DELETE FROM settings WHERE key = ?").run(key);
 }
 
@@ -656,8 +1519,8 @@ export function getProviderKeySettingName(provider: AIProviderId): string {
   }
 }
 
-export function getPublicSettings(): AppSettings {
-  const rawProvider = getSetting("ai_provider") || "gemini";
+export function getPublicSettings(userId?: string | null): AppSettings {
+  const rawProvider = getSetting("ai_provider", userId) || "gemini";
   const aiProvider: AIProviderId =
     rawProvider === "openai" ||
     rawProvider === "anthropic" ||
@@ -665,12 +1528,12 @@ export function getPublicSettings(): AppSettings {
       ? rawProvider
       : "gemini";
 
-  const geminiKey = (getSetting("gemini_api_key") || "").trim();
-  const openaiKey = (getSetting("openai_api_key") || "").trim();
-  const anthropicKey = (getSetting("anthropic_api_key") || "").trim();
-  const localKey = (getSetting("local_api_key") || "").trim();
+  const geminiKey = (getSetting("gemini_api_key", userId) || "").trim();
+  const openaiKey = (getSetting("openai_api_key", userId) || "").trim();
+  const anthropicKey = (getSetting("anthropic_api_key", userId) || "").trim();
+  const localKey = (getSetting("local_api_key", userId) || "").trim();
   const localBaseUrl =
-    (getSetting("local_base_url") || "http://localhost:11434/v1").trim();
+    (getSetting("local_base_url", userId) || "http://localhost:11434/v1").trim();
 
   const providerKeys: AppSettings["providerKeys"] = {
     gemini: { hasKey: geminiKey.length > 0, maskedKey: maskKey(geminiKey) },
@@ -699,15 +1562,19 @@ export function getPublicSettings(): AppSettings {
       ? localBaseUrl.length > 0
       : activeKey.length > 0;
 
-  const rawModel = getSetting("ai_model") || "gemini-4-hydrogen";
+  const rawModel = getSetting("ai_model", userId) || "gemini-4-hydrogen";
   const aiModel =
     aiProvider === "gemini"
       ? normalizeDeprecatedGeminiModel(rawModel)
       : rawModel;
-  const defaultLanguage = (getSetting("default_language") ||
+  const defaultLanguage = (getSetting("default_language", userId) ||
     "english") as LanguageMode;
-  const googleOauthClientId = getSetting("google_oauth_client_id") || "";
-  const driveConnectedEmail = getSetting("drive_connected_email") || "";
+  const googleOauthClientId =
+    getSetting("google_oauth_client_id", userId) || "";
+  const driveConnectedEmail =
+    getSetting("drive_connected_email", userId) || "";
+  const googleCloudProjectId =
+    getSetting("google_cloud_project_id", userId) || "";
 
   return {
     aiProvider,
@@ -719,65 +1586,277 @@ export function getPublicSettings(): AppSettings {
     providerKeys,
     googleOauthClientId,
     driveConnectedEmail,
+    googleCloudProjectId,
   };
 }
 
 // ---------------- SUBJECTS ----------------
 
-export function listSubjects(): Subject[] {
-  const db = getDb();
-  return db
-    .prepare(
-      `SELECT s.*,
-        (SELECT COUNT(*) FROM chunks c WHERE c.subject_id = s.id) AS total_chunks,
-        (SELECT COUNT(*) FROM chunks c WHERE c.subject_id = s.id AND c.status IN ('supposedly_consumed', 'verified')) AS consumed_chunks,
-        (SELECT COUNT(*) FROM chunks c WHERE c.subject_id = s.id AND c.status = 'needs_review') AS needs_review_chunks,
-        (SELECT COUNT(*) FROM chunks c WHERE c.subject_id = s.id AND c.status = 'verified') AS verified_chunks,
-        (SELECT COUNT(*) FROM anomalies a WHERE a.subject_id = s.id AND a.status = 'open') AS open_anomalies,
-        (SELECT e.overall_rating FROM evaluations e WHERE e.subject_id = s.id AND e.overall_rating IS NOT NULL ORDER BY e.completed_at DESC LIMIT 1) AS latest_rating
-       FROM subjects s
-       ORDER BY s.updated_at DESC`
-    )
-    .all() as Subject[];
+function mapRawVideoWatchRow(row: {
+  material_id: string;
+  subject_id: string;
+  video_id: string;
+  video_url: string;
+  duration_sec: number;
+  last_position_sec: number;
+  max_position_sec: number;
+  watched_ranges_json: string;
+  watched_seconds: number;
+  watch_percent: number;
+  completed: number;
+  playback_rate: number;
+  last_watched_at: string | null;
+  updated_at: string;
+}): VideoWatchState {
+  let ranges: VideoWatchRange[] = [];
+  try {
+    const parsed = JSON.parse(row.watched_ranges_json || "[]");
+    if (Array.isArray(parsed)) {
+      ranges = parsed.filter(
+        (r): r is VideoWatchRange =>
+          Array.isArray(r) &&
+          r.length >= 2 &&
+          typeof r[0] === "number" &&
+          typeof r[1] === "number"
+      );
+    }
+  } catch {
+    ranges = [];
+  }
+  return {
+    material_id: row.material_id,
+    subject_id: row.subject_id,
+    video_id: row.video_id,
+    video_url: row.video_url,
+    duration_sec: Number(row.duration_sec ?? 0),
+    last_position_sec: Number(row.last_position_sec ?? 0),
+    max_position_sec: Number(row.max_position_sec ?? 0),
+    watched_ranges: ranges,
+    watched_seconds: Number(row.watched_seconds ?? 0),
+    watch_percent: Number(row.watch_percent ?? 0),
+    completed: Boolean(row.completed),
+    playback_rate: Number(row.playback_rate ?? 1),
+    last_watched_at: row.last_watched_at ?? null,
+    updated_at: row.updated_at,
+  };
 }
 
-export function getSubject(id: string): Subject | null {
-  const db = getDb();
-  const row = db
+function enrichSubjectsWithProgress(
+  db: Database.Database,
+  subjects: Subject[]
+): Subject[] {
+  if (subjects.length === 0) return subjects;
+  const ids = subjects.map((s) => s.id);
+  const placeholders = ids.map(() => "?").join(",");
+
+  const chunkRows = db
     .prepare(
-      `SELECT s.*,
+      `SELECT id, subject_id, source_id, material_id, chapter_title, topic_title,
+              order_index, '' AS content_markdown, status, scroll_progress, last_read_at
+       FROM chunks WHERE subject_id IN (${placeholders})`
+    )
+    .all(...ids) as Chunk[];
+
+  const materialRows = db
+    .prepare(
+      `SELECT id, subject_id, title, source_type, file_name, chunk_count,
+              is_active, language_mode, encoding_status, created_at, updated_at
+       FROM study_materials WHERE subject_id IN (${placeholders})`
+    )
+    .all(...ids) as Array<{
+    id: string;
+    subject_id: string;
+    title: string;
+    source_type: string;
+    file_name: string | null;
+    chunk_count: number;
+    is_active: number;
+    language_mode: string;
+    encoding_status: string;
+    created_at: string;
+    updated_at: string;
+  }>;
+
+  const videoRows = db
+    .prepare(
+      `SELECT * FROM video_watch_states WHERE subject_id IN (${placeholders})
+       ORDER BY COALESCE(last_watched_at, updated_at) DESC, updated_at DESC`
+    )
+    .all(...ids) as Array<Parameters<typeof mapRawVideoWatchRow>[0]>;
+
+  const chunksBySubject = new Map<string, Chunk[]>();
+  for (const c of chunkRows) {
+    const list = chunksBySubject.get(c.subject_id) ?? [];
+    list.push(c);
+    chunksBySubject.set(c.subject_id, list);
+  }
+
+  const materialsBySubject = new Map<string, StudyMaterial[]>();
+  const materialTitleMap = new Map<string, string>();
+  for (const m of materialRows) {
+    materialTitleMap.set(m.id, m.title);
+    const list = materialsBySubject.get(m.subject_id) ?? [];
+    list.push({
+      id: m.id,
+      subject_id: m.subject_id,
+      title: m.title,
+      source_type: m.source_type,
+      file_name: m.file_name ?? null,
+      chunk_count: Number(m.chunk_count ?? 0),
+      is_active: Boolean(m.is_active),
+      language_mode:
+        m.language_mode === "english_only" || m.language_mode === "hindi_only"
+          ? m.language_mode
+          : "bilingual",
+      encoding_status:
+        m.encoding_status === "legacy_converted" ||
+        m.encoding_status === "ocr_fallback" ||
+        m.encoding_status === "mixed_repaired"
+          ? m.encoding_status
+          : "clean",
+      created_at: m.created_at || "",
+      updated_at: m.updated_at || "",
+    });
+    materialsBySubject.set(m.subject_id, list);
+  }
+
+  const videosBySubject = new Map<string, VideoWatchState[]>();
+  for (const vr of videoRows) {
+    const mapped = mapRawVideoWatchRow(vr);
+    const list = videosBySubject.get(mapped.subject_id) ?? [];
+    list.push(mapped);
+    videosBySubject.set(mapped.subject_id, list);
+  }
+
+  return subjects.map((subj) => {
+    const sChunks = chunksBySubject.get(subj.id) ?? [];
+    const sMaterials = materialsBySubject.get(subj.id) ?? [];
+    const sVideos = videosBySubject.get(subj.id) ?? [];
+    const summary = computeSubjectProgress(sChunks, sMaterials, sVideos);
+    const latestVideo =
+      sVideos.find((v) => v.last_watched_at || v.last_position_sec > 0) ??
+      sVideos[0] ??
+      null;
+    return {
+      ...subj,
+      study_percent: summary.studyPercent,
+      verified_percent: summary.verifiedPercent,
+      video_count: summary.videoCount,
+      video_watched_sec: summary.videoWatchedSec,
+      video_total_sec: summary.videoTotalSec,
+      last_video_title: latestVideo
+        ? (materialTitleMap.get(latestVideo.material_id) ?? null)
+        : null,
+      last_video_position_sec: latestVideo?.last_position_sec ?? 0,
+      last_video_duration_sec: latestVideo?.duration_sec ?? 0,
+    };
+  });
+}
+
+export function listSubjects(userId?: string | null): Subject[] {
+  const db = getDb();
+  // In local single-user mode (null / LOCAL_GUEST_USER_ID / undefined), expose all local subjects.
+  const whereClause = isScopedUserId(userId) ? "WHERE s.user_id = ?" : "";
+  const sql = `SELECT s.*,
         (SELECT COUNT(*) FROM chunks c WHERE c.subject_id = s.id) AS total_chunks,
         (SELECT COUNT(*) FROM chunks c WHERE c.subject_id = s.id AND c.status IN ('supposedly_consumed', 'verified')) AS consumed_chunks,
         (SELECT COUNT(*) FROM chunks c WHERE c.subject_id = s.id AND c.status = 'needs_review') AS needs_review_chunks,
         (SELECT COUNT(*) FROM chunks c WHERE c.subject_id = s.id AND c.status = 'verified') AS verified_chunks,
         (SELECT COUNT(*) FROM anomalies a WHERE a.subject_id = s.id AND a.status = 'open') AS open_anomalies,
-        (SELECT e.overall_rating FROM evaluations e WHERE e.subject_id = s.id AND e.overall_rating IS NOT NULL ORDER BY e.completed_at DESC LIMIT 1) AS latest_rating
+        (SELECT e.overall_rating FROM evaluations e WHERE e.subject_id = s.id AND e.overall_rating IS NOT NULL ORDER BY e.completed_at DESC LIMIT 1) AS latest_rating,
+        (SELECT c.topic_title FROM chunks c WHERE c.id = s.active_chunk_id LIMIT 1) AS active_chunk_title,
+        (SELECT o.title FROM subject_objectives o WHERE o.id = s.active_objective_id LIMIT 1) AS active_objective_title
        FROM subjects s
-       WHERE s.id = ?`
-    )
-    .get(id) as Subject | undefined;
-  return row ?? null;
+       ${whereClause}
+       ORDER BY COALESCE(s.last_studied_at, s.updated_at) DESC`;
+  const rows = (
+    isScopedUserId(userId)
+      ? db.prepare(sql).all(userId)
+      : db.prepare(sql).all()
+  ) as Subject[];
+  return enrichSubjectsWithProgress(db, rows);
+}
+
+export function getSubject(id: string, userId?: string | null): Subject | null {
+  const db = getDb();
+  const userClause = isScopedUserId(userId) ? "AND s.user_id = ?" : "";
+  const sql = `SELECT s.*,
+        (SELECT COUNT(*) FROM chunks c WHERE c.subject_id = s.id) AS total_chunks,
+        (SELECT COUNT(*) FROM chunks c WHERE c.subject_id = s.id AND c.status IN ('supposedly_consumed', 'verified')) AS consumed_chunks,
+        (SELECT COUNT(*) FROM chunks c WHERE c.subject_id = s.id AND c.status = 'needs_review') AS needs_review_chunks,
+        (SELECT COUNT(*) FROM chunks c WHERE c.subject_id = s.id AND c.status = 'verified') AS verified_chunks,
+        (SELECT COUNT(*) FROM anomalies a WHERE a.subject_id = s.id AND a.status = 'open') AS open_anomalies,
+        (SELECT e.overall_rating FROM evaluations e WHERE e.subject_id = s.id AND e.overall_rating IS NOT NULL ORDER BY e.completed_at DESC LIMIT 1) AS latest_rating,
+        (SELECT c.topic_title FROM chunks c WHERE c.id = s.active_chunk_id LIMIT 1) AS active_chunk_title,
+        (SELECT o.title FROM subject_objectives o WHERE o.id = s.active_objective_id LIMIT 1) AS active_objective_title
+       FROM subjects s
+       WHERE s.id = ? ${userClause}`;
+  const row = (
+    isScopedUserId(userId)
+      ? db.prepare(sql).get(id, userId)
+      : db.prepare(sql).get(id)
+  ) as Subject | undefined;
+  if (!row) return null;
+  return enrichSubjectsWithProgress(db, [row])[0];
 }
 
 export function createSubject(input: {
   title: string;
   objective: string;
   domain_category: DomainCategory;
+  subject_mode?: SubjectMode;
+  syllabus_text?: string | null;
+  syllabus_meta_json?: string | null;
+  user_id?: string | null;
 }): Subject {
   const db = getDb();
   const id = newId();
   const ts = nowIso();
+  const ownerId = isScopedUserId(input.user_id) ? input.user_id : null;
+  const subjectMode: SubjectMode =
+    input.subject_mode === "current_affairs" ? "current_affairs" : "standard";
+  const syllabusText =
+    typeof input.syllabus_text === "string" && input.syllabus_text.trim().length > 0
+      ? input.syllabus_text.trim()
+      : null;
+  const syllabusMetaJson =
+    typeof input.syllabus_meta_json === "string" &&
+    input.syllabus_meta_json.trim().length > 0
+      ? input.syllabus_meta_json.trim()
+      : null;
   db.prepare(
-    `INSERT INTO subjects (id, title, objective, domain_category, active_chunk_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, NULL, ?, ?)`
-  ).run(id, input.title.trim(), input.objective.trim(), input.domain_category, ts, ts);
+    `INSERT INTO subjects (id, user_id, title, objective, domain_category, subject_mode, syllabus_text, syllabus_meta_json, active_chunk_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+  ).run(
+    id,
+    ownerId,
+    input.title.trim(),
+    input.objective.trim(),
+    input.domain_category,
+    subjectMode,
+    syllabusText,
+    syllabusMetaJson,
+    ts,
+    ts
+  );
   return getSubject(id)!;
 }
 
 export function updateSubject(
   id: string,
   patch: Partial<
-    Pick<Subject, "title" | "objective" | "domain_category" | "active_chunk_id">
+    Pick<
+      Subject,
+      | "title"
+      | "objective"
+      | "domain_category"
+      | "subject_mode"
+      | "syllabus_text"
+      | "syllabus_meta_json"
+      | "active_chunk_id"
+      | "active_objective_id"
+      | "last_studied_at"
+    >
   >
 ): Subject | null {
   const existing = getSubject(id);
@@ -787,18 +1866,58 @@ export function updateSubject(
   const objective =
     patch.objective !== undefined ? patch.objective.trim() : existing.objective;
   const domain_category = patch.domain_category ?? existing.domain_category;
+  const subject_mode: SubjectMode =
+    patch.subject_mode === "current_affairs"
+      ? "current_affairs"
+      : patch.subject_mode === "standard"
+        ? "standard"
+        : (existing.subject_mode ?? "standard");
+  const syllabus_text =
+    patch.syllabus_text !== undefined
+      ? typeof patch.syllabus_text === "string" &&
+        patch.syllabus_text.trim().length > 0
+        ? patch.syllabus_text.trim()
+        : null
+      : (existing.syllabus_text ?? null);
+  const syllabus_meta_json =
+    patch.syllabus_meta_json !== undefined
+      ? typeof patch.syllabus_meta_json === "string" &&
+        patch.syllabus_meta_json.trim().length > 0
+        ? patch.syllabus_meta_json.trim()
+        : null
+      : (existing.syllabus_meta_json ?? null);
   const active_chunk_id =
     patch.active_chunk_id !== undefined
       ? patch.active_chunk_id
       : existing.active_chunk_id;
+  const active_objective_id =
+    patch.active_objective_id !== undefined
+      ? patch.active_objective_id
+      : (existing.active_objective_id ?? null);
+  const last_studied_at =
+    patch.last_studied_at !== undefined
+      ? patch.last_studied_at
+      : (existing.last_studied_at ?? null);
 
   getDb()
     .prepare(
       `UPDATE subjects
-       SET title = ?, objective = ?, domain_category = ?, active_chunk_id = ?, updated_at = ?
+       SET title = ?, objective = ?, domain_category = ?, subject_mode = ?, syllabus_text = ?, syllabus_meta_json = ?, active_chunk_id = ?, active_objective_id = ?, last_studied_at = ?, updated_at = ?
        WHERE id = ?`
     )
-    .run(title, objective, domain_category, active_chunk_id, nowIso(), id);
+    .run(
+      title,
+      objective,
+      domain_category,
+      subject_mode,
+      syllabus_text,
+      syllabus_meta_json,
+      active_chunk_id,
+      active_objective_id,
+      last_studied_at,
+      nowIso(),
+      id
+    );
 
   return getSubject(id);
 }
@@ -811,6 +1930,25 @@ export function deleteSubject(id: string): boolean {
         .prepare("SELECT id FROM chunks WHERE subject_id = ?")
         .all(id) as { id: string }[]
     ).map((r) => r.id);
+    db.prepare("DELETE FROM bulk_link_queue WHERE suggested_subject_id = ?").run(id);
+    db.prepare("DELETE FROM ca_entries WHERE subject_id = ?").run(id);
+    db.prepare("DELETE FROM ca_issue_threads WHERE subject_id = ?").run(id);
+    db.prepare("DELETE FROM ca_sources WHERE subject_id = ?").run(id);
+    db.prepare("DELETE FROM track_subjects WHERE subject_id = ?").run(id);
+    db.prepare("UPDATE exam_sections SET subject_id = NULL WHERE subject_id = ?").run(id);
+    db.prepare("DELETE FROM tutor_sessions WHERE subject_id = ?").run(id);
+    db.prepare("DELETE FROM knowledge_gaps WHERE subject_id = ?").run(id);
+    db.prepare("DELETE FROM chunk_dwell_segments WHERE subject_id = ?").run(id);
+    db.prepare("DELETE FROM notebook_source_links WHERE subject_id = ?").run(id);
+    db.prepare("DELETE FROM notebook_links WHERE subject_id = ?").run(id);
+    db.prepare("DELETE FROM studio_artifacts WHERE subject_id = ?").run(id);
+    db.prepare("DELETE FROM media_assets WHERE subject_id = ?").run(id);
+    db.prepare(
+      "DELETE FROM objective_items WHERE objective_id IN (SELECT id FROM subject_objectives WHERE subject_id = ?)"
+    ).run(id);
+    db.prepare("DELETE FROM subject_objectives WHERE subject_id = ?").run(id);
+    db.prepare("DELETE FROM video_bookmarks WHERE subject_id = ?").run(id);
+    db.prepare("DELETE FROM video_watch_states WHERE subject_id = ?").run(id);
     db.prepare("DELETE FROM highlights WHERE subject_id = ?").run(id);
     db.prepare("DELETE FROM study_materials WHERE subject_id = ?").run(id);
     db.prepare("DELETE FROM search_index WHERE subject_id = ?").run(id);
@@ -836,6 +1974,15 @@ export function deleteSubject(id: string): boolean {
       fs.existsSync(subjectVisualDir)
     ) {
       fs.rmSync(subjectVisualDir, { recursive: true, force: true });
+    }
+
+    const mediaRoot = path.resolve(MEDIA_DIR);
+    const subjectMediaDir = path.resolve(mediaRoot, safeId);
+    if (
+      subjectMediaDir.startsWith(mediaRoot + path.sep) &&
+      fs.existsSync(subjectMediaDir)
+    ) {
+      fs.rmSync(subjectMediaDir, { recursive: true, force: true });
     }
 
     if (chunkIds.length > 0 && fs.existsSync(AUDIO_DIR)) {
@@ -902,6 +2049,7 @@ export function getChunk(id: string): Chunk | null {
 }
 
 export function createSourceWithChunks(input: {
+  id?: string;
   subject_id: string;
   title: string;
   source_type: SourceType;
@@ -915,10 +2063,12 @@ export function createSourceWithChunks(input: {
     chapter_title: string;
     topic_title: string;
     content_markdown: string;
+    media_start_sec?: number | null;
+    media_end_sec?: number | null;
   }[];
 }): { source: Source; chunks: Chunk[] } {
   const db = getDb();
-  const sourceId = newId();
+  const sourceId = input.id?.trim() || newId();
   const ts = nowIso();
   const fileName =
     input.file_name !== undefined
@@ -971,8 +2121,8 @@ export function createSourceWithChunks(input: {
 
     let nextOrder = maxOrderRow.max_idx + 1;
     const insertChunk = db.prepare(
-      `INSERT INTO chunks (id, subject_id, source_id, material_id, chapter_title, topic_title, order_index, content_markdown, status, scroll_progress, last_read_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unopened', 0, NULL)`
+      `INSERT INTO chunks (id, subject_id, source_id, material_id, chapter_title, topic_title, order_index, content_markdown, status, scroll_progress, last_read_at, media_start_sec, media_end_sec)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unopened', 0, NULL, ?, ?)`
     );
 
     for (const ch of input.chunks) {
@@ -985,9 +2135,29 @@ export function createSourceWithChunks(input: {
         ch.chapter_title,
         ch.topic_title,
         nextOrder++,
-        ch.content_markdown
+        ch.content_markdown,
+        ch.media_start_sec ?? null,
+        ch.media_end_sec ?? null
       );
       createdChunkIds.push(chunkId);
+    }
+
+    if (input.source_type === "youtube") {
+      const videoId = parseYoutubeVideoIdForDb(input.original_ref) || "";
+      db.prepare(
+        `INSERT OR IGNORE INTO video_watch_states (
+          material_id, subject_id, video_id, video_url, duration_sec,
+          last_position_sec, max_position_sec, watched_ranges_json,
+          watched_seconds, watch_percent, completed, playback_rate,
+          last_watched_at, updated_at
+        ) VALUES (?, ?, ?, ?, 0, 0, 0, '[]', 0, 0, 0, 1.0, NULL, ?)`
+      ).run(
+        sourceId,
+        input.subject_id,
+        videoId,
+        input.original_ref || (videoId ? `https://www.youtube.com/watch?v=${videoId}` : ""),
+        ts
+      );
     }
 
     const subj = db
@@ -1026,6 +2196,8 @@ export function updateChunk(
       | "content_markdown"
       | "status"
       | "scroll_progress"
+      | "media_start_sec"
+      | "media_end_sec"
     >
   > & { setAsActive?: boolean }
 ): Chunk | null {
@@ -1057,13 +2229,21 @@ export function updateChunk(
     patch.scroll_progress !== undefined
       ? patch.scroll_progress
       : existing.scroll_progress;
+  const media_start_sec =
+    patch.media_start_sec !== undefined
+      ? patch.media_start_sec
+      : (existing.media_start_sec ?? null);
+  const media_end_sec =
+    patch.media_end_sec !== undefined
+      ? patch.media_end_sec
+      : (existing.media_end_sec ?? null);
   const ts = nowIso();
 
   const db = getDb();
   const tx = db.transaction(() => {
     db.prepare(
       `UPDATE chunks
-       SET chapter_title = ?, topic_title = ?, content_markdown = ?, status = ?, scroll_progress = ?, last_read_at = ?
+       SET chapter_title = ?, topic_title = ?, content_markdown = ?, status = ?, scroll_progress = ?, media_start_sec = ?, media_end_sec = ?, last_read_at = ?
        WHERE id = ?`
     ).run(
       chapter_title,
@@ -1071,19 +2251,20 @@ export function updateChunk(
       content_markdown,
       status,
       scroll_progress,
+      media_start_sec,
+      media_end_sec,
       ts,
       id
     );
 
     if (patch.setAsActive) {
       db.prepare(
-        "UPDATE subjects SET active_chunk_id = ?, updated_at = ? WHERE id = ?"
-      ).run(id, ts, existing.subject_id);
+        "UPDATE subjects SET active_chunk_id = ?, last_studied_at = ?, updated_at = ? WHERE id = ?"
+      ).run(id, ts, ts, existing.subject_id);
     } else {
-      db.prepare("UPDATE subjects SET updated_at = ? WHERE id = ?").run(
-        ts,
-        existing.subject_id
-      );
+      db.prepare(
+        "UPDATE subjects SET last_studied_at = ?, updated_at = ? WHERE id = ?"
+      ).run(ts, ts, existing.subject_id);
     }
   });
   tx();
@@ -1096,7 +2277,7 @@ export function updateChunk(
 export function listExplanationsByChunk(chunkId: string): Explanation[] {
   return getDb()
     .prepare(
-      "SELECT * FROM explanations WHERE chunk_id = ? ORDER BY created_at DESC"
+      "SELECT * FROM explanations WHERE chunk_id = ? ORDER BY is_pinned DESC, order_index ASC, created_at DESC"
     )
     .all(chunkId) as Explanation[];
 }
@@ -1228,7 +2409,7 @@ export function listNotesByChunk(chunkId: string): Note[] {
        FROM notes n
        LEFT JOIN chunks c ON c.id = n.chunk_id
        WHERE n.chunk_id = ?
-       ORDER BY n.updated_at DESC`
+       ORDER BY n.is_pinned DESC, n.order_index ASC, n.updated_at DESC`
     )
     .all(chunkId) as Note[];
 }
@@ -1240,7 +2421,7 @@ export function listNotesBySubject(subjectId: string): Note[] {
        FROM notes n
        LEFT JOIN chunks c ON c.id = n.chunk_id
        WHERE n.subject_id = ?
-       ORDER BY n.updated_at DESC`
+       ORDER BY n.is_pinned DESC, n.order_index ASC, n.updated_at DESC`
     )
     .all(subjectId) as Note[];
 }
@@ -1357,12 +2538,14 @@ function buildFtsQuery(rawQuery: string): string {
 export function searchFts(
   query: string,
   subjectId?: string,
-  limit = 30
+  limit = 30,
+  userId?: string | null
 ): SearchHit[] {
   const ftsQuery = buildFtsQuery(query);
   if (!ftsQuery) return [];
 
   const db = getDb();
+  const userClause = isScopedUserId(userId) ? "AND s.user_id = ?" : "";
   const baseSql = `
     SELECT
       si.entity_type,
@@ -1380,15 +2563,17 @@ export function searchFts(
     WHERE search_index MATCH ?
     AND (si.entity_type != 'chunk' OR COALESCE(m.is_active, 1) = 1)
     ${subjectId ? "AND si.subject_id = ?" : ""}
+    ${userClause}
     ORDER BY rank
     LIMIT ?
   `;
 
   try {
-    if (subjectId) {
-      return db.prepare(baseSql).all(ftsQuery, subjectId, limit) as SearchHit[];
-    }
-    return db.prepare(baseSql).all(ftsQuery, limit) as SearchHit[];
+    const params: unknown[] = [ftsQuery];
+    if (subjectId) params.push(subjectId);
+    if (isScopedUserId(userId)) params.push(userId);
+    params.push(limit);
+    return db.prepare(baseSql).all(...params) as SearchHit[];
   } catch {
     return [];
   }
@@ -1403,6 +2588,9 @@ interface VisualRow {
   mode: VisualMode;
   language_mode: LanguageMode;
   stages_json: string;
+  title?: string | null;
+  order_index?: number;
+  is_pinned?: number;
   created_at: string;
 }
 
@@ -1420,6 +2608,9 @@ function mapVisualRow(row: VisualRow): VisualExplanation {
     mode: row.mode,
     language_mode: row.language_mode,
     stages,
+    title: row.title ?? null,
+    order_index: row.order_index ?? 0,
+    is_pinned: Boolean(row.is_pinned),
     created_at: row.created_at,
   };
 }
@@ -1429,7 +2620,7 @@ export function listVisualExplanationsByChunk(
 ): VisualExplanation[] {
   const rows = getDb()
     .prepare(
-      "SELECT * FROM visual_explanations WHERE chunk_id = ? ORDER BY created_at DESC"
+      "SELECT * FROM visual_explanations WHERE chunk_id = ? ORDER BY is_pinned DESC, order_index ASC, created_at DESC"
     )
     .all(chunkId) as VisualRow[];
   return rows.map(mapVisualRow);

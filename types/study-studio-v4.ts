@@ -2,6 +2,8 @@
  * Shared TypeScript contracts for Study Studio Phase 4.
  */
 
+import type { VideoWatchState } from "./study-studio-v5";
+
 /** Ingestion / material language mode (distinct from AI explanation LanguageMode in lib/types.ts). */
 export type LanguageMode = "bilingual" | "english_only" | "hindi_only";
 
@@ -24,6 +26,8 @@ export interface StudyMaterial {
   title: string;
   source_type: string;
   file_name: string | null;
+  source_ref?: string | null;
+  video_progress?: VideoWatchState | null;
   chunk_count: number;
   is_active: boolean;
   language_mode: LanguageMode;

@@ -6,21 +6,46 @@ import {
   ArrowRight,
   BarChart3,
   CheckCircle2,
+  Clock,
+  Compass,
   ExternalLink,
   GraduationCap,
+  Layers,
   Mic,
+  Scale,
   ShieldAlert,
+  Target,
 } from "lucide-react";
 import { BLOOM_MAP, SIMULATION_PERSONA_MAP } from "@/lib/domains";
-import type { SubjectDashboardData } from "@/lib/types";
+import { KnowledgeGapsPanel } from "./KnowledgeGapsPanel";
+import type {
+  BloomLevel,
+  SubjectDashboardData,
+  SyllabusBlueprint,
+  SyllabusQuestionFormat,
+} from "@/lib/types";
+import type { KnowledgeGap, ObjectiveWithMetrics } from "@/types/study-studio-v5";
 
 interface SubjectDashboardProps {
+  subjectId?: string;
   subjectTitle: string;
+  syllabusMetaJson?: string | null;
   dashboard: SubjectDashboardData;
-  onJumpToChunk: (chunkId: string) => void;
+  objectives?: ObjectiveWithMetrics[];
+  gapRefreshNonce?: number;
+  onJumpToChunk: (chunkId: string, seekSec?: number) => void;
   onOpenAnomalies: () => void;
   onOpenEvaluation: (evalId: string | null) => void;
   onOpenSimulation: (sessionId: string | null) => void;
+  onOpenJourney?: () => void;
+  onTestObjective?: (
+    chunkIds: string[],
+    bloomLevel: BloomLevel,
+    title: string
+  ) => void;
+  onExplainGap?: (gap: KnowledgeGap) => void;
+  onLaunchTutor?: (gap: KnowledgeGap) => void;
+  onLaunchMiniQuiz?: (gap: KnowledgeGap) => void;
 }
 
 type HistoryFilter = "all" | "written" | "interviews";
@@ -35,13 +60,40 @@ function getSafeHttpsUrl(url: string | null | undefined): string | null {
   }
 }
 
+const FORMAT_TAG: Record<SyllabusQuestionFormat, string> = {
+  mcq: "MCQ",
+  subjective_short: "Short Subjective",
+  essay: "Essay",
+  mixed: "Mixed Subjective",
+  practical: "Practical",
+};
+
+function parseBlueprintSafe(raw?: string | null): SyllabusBlueprint | null {
+  if (!raw || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as SyllabusBlueprint;
+    return parsed && Array.isArray(parsed.parts) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export function SubjectDashboard({
+  subjectId,
   subjectTitle,
+  syllabusMetaJson,
   dashboard,
+  objectives = [],
+  gapRefreshNonce,
   onJumpToChunk,
   onOpenAnomalies,
   onOpenEvaluation,
   onOpenSimulation,
+  onOpenJourney,
+  onTestObjective,
+  onExplainGap,
+  onLaunchTutor,
+  onLaunchMiniQuiz,
 }: SubjectDashboardProps) {
   const tableCaptionId = useId();
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>("all");
@@ -259,6 +311,295 @@ export function SubjectDashboard({
         </div>
       </section>
 
+      {/* 1B. Mastery by Objective */}
+      <section className="rounded-xl border border-[#e5dfd5] bg-white p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-1.5 text-sm font-semibold text-[#1c1917]">
+              <Target className="h-4 w-4 text-[#9a3412]" />
+              Mastery by Objective ({objectives.length})
+            </h3>
+            <p className="text-xs text-[#57534e]">
+              Study completion vs. verified mastery tracked per planned learning objective.
+            </p>
+          </div>
+          {onOpenJourney && (
+            <button
+              type="button"
+              onClick={onOpenJourney}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#d6cbbd] bg-[#faf8f5] px-3 py-1.5 text-xs font-medium text-[#1c1917] hover:bg-[#f3efe9]"
+            >
+              <Compass className="h-3.5 w-3.5 text-[#9a3412]" />
+              Plan Journey
+            </button>
+          )}
+        </div>
+
+        {syllabusMetaJson &&
+          (() => {
+            const bp = parseBlueprintSafe(syllabusMetaJson);
+            if (!bp || bp.parts.length === 0) return null;
+            return (
+              <div className="mt-3 rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-3.5 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-[#1c1917]">
+                    <Layers className="h-3.5 w-3.5 text-[#9a3412]" />
+                    {bp.examName || subjectTitle} Syllabus Structure
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    {bp.durationMinutes && (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[#d6cbbd] bg-white px-2 py-0.5 font-medium text-[#57534e]">
+                        <Clock className="h-2.5 w-2.5 text-[#9a3412]" />
+                        {bp.durationMinutes} min
+                      </span>
+                    )}
+                    {bp.totalMarks && (
+                      <span className="rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 font-semibold text-[#0f766e]">
+                        {bp.totalMarks} Marks Total
+                      </span>
+                    )}
+                  </div>
+                </div>
+                {bp.tieBreakerRule && (
+                  <p className="mt-1.5 flex items-start gap-1.5 text-[11px] text-[#57534e]">
+                    <Scale className="mt-0.5 h-3 w-3 shrink-0 text-[#9a3412]" />
+                    <span>{bp.tieBreakerRule}</span>
+                  </p>
+                )}
+              </div>
+            );
+          })()}
+
+        {objectives.length === 0 ? (
+          <div className="mt-3 rounded-lg border border-dashed border-[#d6cbbd] bg-[#faf8f5] p-4 text-xs text-[#57534e]">
+            No structured objectives yet. Open the{" "}
+            <strong>Journey</strong> tab to break this subject into milestones
+            and link chunks or videos.
+          </div>
+        ) : (() => {
+            const byId = new Map(objectives.map((o) => [o.id, o]));
+            const childrenByParent = new Map<string, ObjectiveWithMetrics[]>();
+            for (const o of objectives) {
+              if (o.parent_id && byId.has(o.parent_id)) {
+                const list = childrenByParent.get(o.parent_id) ?? [];
+                list.push(o);
+                childrenByParent.set(o.parent_id, list);
+              }
+            }
+            const hasHierarchy = childrenByParent.size > 0;
+            const topLevel = hasHierarchy
+              ? objectives.filter((o) => !o.parent_id || !byId.has(o.parent_id))
+              : objectives;
+
+            const renderObjectiveCard = (
+              obj: ObjectiveWithMetrics,
+              compact = false
+            ) => {
+              const linkedChunkIds = Array.from(
+                new Set(
+                  obj.items
+                    .map((i) => i.chunk_id)
+                    .filter((cid): cid is string => Boolean(cid))
+                )
+              );
+              const fmtLabel = obj.question_format
+                ? FORMAT_TAG[obj.question_format]
+                : null;
+              return (
+                <div
+                  key={obj.id}
+                  className={`rounded-lg border p-3.5 ${
+                    compact
+                      ? "border-[#e5dfd5] bg-white"
+                      : "border-[#e5dfd5] bg-[#faf8f5]/70"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold text-[#1c1917]">
+                        {obj.title}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                        <span
+                          className={`rounded-full border px-2 py-0.2 font-medium capitalize ${
+                            BLOOM_MAP[obj.target_bloom_level]?.badgeClass || ""
+                          }`}
+                        >
+                          {obj.target_bloom_level}
+                        </span>
+                        {obj.weight_marks !== null &&
+                          obj.weight_marks !== undefined && (
+                            <span className="rounded border border-[#d6cbbd] bg-[#faf8f5] px-1.5 py-0.2 font-medium text-[#1c1917]">
+                              {obj.weight_marks} Marks
+                            </span>
+                          )}
+                        {fmtLabel && (
+                          <span className="rounded border border-[#e5dfd5] bg-white px-1.5 py-0.2 text-[#57534e]">
+                            {fmtLabel}
+                          </span>
+                        )}
+                        <span className="text-[#57534e]">
+                          {obj.verifiedChunkCount}/{obj.linkedChunkCount} chunks verified
+                        </span>
+                        {obj.avgEvaluationScore !== null && (
+                          <span className="font-semibold text-[#0f766e]">
+                            Avg {obj.avgEvaluationScore}%
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <span className="shrink-0 text-xs font-bold tabular-nums text-[#0f766e]">
+                      {obj.verifiedPercent}%
+                    </span>
+                  </div>
+
+                  <div className="mt-2.5 space-y-1">
+                    <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-[#e5dfd5]">
+                      {obj.verifiedPercent > 0 && (
+                        <div
+                          className="h-full bg-[#0f766e]"
+                          style={{ width: `${obj.verifiedPercent}%` }}
+                        />
+                      )}
+                      {obj.studyPercent > obj.verifiedPercent && (
+                        <div
+                          className="h-full bg-amber-500"
+                          style={{
+                            width: `${obj.studyPercent - obj.verifiedPercent}%`,
+                          }}
+                        />
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] text-[#78716c]">
+                      <span>Study {obj.studyPercent}%</span>
+                      <div className="flex items-center gap-2">
+                        {obj.nextChunkId && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onJumpToChunk(
+                                obj.nextChunkId!,
+                                obj.nextVideoTimestampSec ?? undefined
+                              )
+                            }
+                            className="font-semibold text-[#9a3412] hover:underline"
+                          >
+                            Study →
+                          </button>
+                        )}
+                        {onTestObjective && linkedChunkIds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onTestObjective(
+                                linkedChunkIds,
+                                obj.target_bloom_level,
+                                obj.title
+                              )
+                            }
+                            className="font-semibold text-[#0f766e] hover:underline"
+                          >
+                            Test
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            };
+
+            if (!hasHierarchy) {
+              return (
+                <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {topLevel.map((obj) => renderObjectiveCard(obj))}
+                </div>
+              );
+            }
+
+            return (
+              <div className="mt-4 space-y-4">
+                {topLevel.map((parent) => {
+                  const childTopics = childrenByParent.get(parent.id) ?? [];
+                  if (childTopics.length === 0) {
+                    return renderObjectiveCard(parent);
+                  }
+                  const fmtLabel = parent.question_format
+                    ? FORMAT_TAG[parent.question_format]
+                    : null;
+                  return (
+                    <div
+                      key={parent.id}
+                      className="rounded-xl border border-[#d6cbbd] bg-[#faf8f5]/80 p-4"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-bold text-[#1c1917]">
+                              {parent.title}
+                            </span>
+                            {parent.weight_marks !== null &&
+                              parent.weight_marks !== undefined && (
+                                <span className="rounded-full border border-[#d6cbbd] bg-white px-2 py-0.5 text-[10px] font-semibold text-[#1c1917]">
+                                  {parent.weight_marks} Marks
+                                </span>
+                              )}
+                            {fmtLabel && (
+                              <span className="rounded-full border border-[#e5dfd5] bg-white px-2 py-0.5 text-[10px] text-[#57534e]">
+                                {fmtLabel}
+                              </span>
+                            )}
+                            <span className="text-[11px] text-[#57534e]">
+                              {parent.completedChildCount ?? 0}/
+                              {childTopics.length} topics mastered
+                            </span>
+                          </div>
+                          {parent.description && (
+                            <p className="mt-1 text-[11px] text-[#57534e]">
+                              {parent.description}
+                            </p>
+                          )}
+                        </div>
+                        <div className="text-right">
+                          <div className="text-xs font-bold tabular-nums text-[#0f766e]">
+                            {parent.verifiedPercent}% Verified
+                          </div>
+                          <div className="text-[10px] tabular-nums text-[#9a3412]">
+                            {parent.studyPercent}% Studied
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="mt-2.5 flex h-2 w-full overflow-hidden rounded-full bg-[#e5dfd5]">
+                        {parent.verifiedPercent > 0 && (
+                          <div
+                            className="h-full bg-[#0f766e]"
+                            style={{ width: `${parent.verifiedPercent}%` }}
+                          />
+                        )}
+                        {parent.studyPercent > parent.verifiedPercent && (
+                          <div
+                            className="h-full bg-amber-500"
+                            style={{
+                              width: `${parent.studyPercent - parent.verifiedPercent}%`,
+                            }}
+                          />
+                        )}
+                      </div>
+
+                      <div className="mt-3 grid grid-cols-1 gap-2.5 border-t border-[#e5dfd5] pt-3 md:grid-cols-2">
+                        {childTopics.map((topic) =>
+                          renderObjectiveCard(topic, true)
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()}
+      </section>
+
       {/* 2. Bloom's Taxonomy Profile & Weak-Spot Queue */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <section className="rounded-xl border border-[#e5dfd5] bg-white p-5">
@@ -443,7 +784,7 @@ export function SubjectDashboard({
                       {item.modeLabel}
                     </td>
                     <td data-label="Date" className="py-2.5 px-3 text-[#57534e]">
-                      {new Date(item.startedAt).toLocaleDateString()}
+                      {String(item.startedAt || "").slice(0, 10)}
                     </td>
                     <td data-label="Bloom's" className="py-2.5 px-3">
                       <div className="flex flex-wrap gap-1">
@@ -508,6 +849,19 @@ export function SubjectDashboard({
           </div>
         )}
       </section>
+
+      {subjectId && (
+        <section className="rounded-xl border border-[#e5dfd5] bg-white p-5">
+          <KnowledgeGapsPanel
+            subjectId={subjectId}
+            refreshNonce={gapRefreshNonce}
+            onExplainGap={onExplainGap}
+            onLaunchTutor={onLaunchTutor}
+            onLaunchMiniQuiz={onLaunchMiniQuiz}
+            onJumpToChunk={(cid) => onJumpToChunk(cid)}
+          />
+        </section>
+      )}
     </div>
   );
 }

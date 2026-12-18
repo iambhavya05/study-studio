@@ -11,6 +11,7 @@ import {
   createFeedbackItem,
   listFeedbackItems,
 } from "@/lib/feedback/store";
+import { getErrorLogCounts } from "@/lib/errors/store";
 import {
   isFeedbackMark,
   isFeedbackSeverity,
@@ -75,11 +76,15 @@ export async function GET(req: NextRequest) {
       q: sp.get("q")?.trim() || null,
     });
 
+    const openErrorCount =
+      isOwner ? (await getErrorLogCounts()).open : 0;
+
     return NextResponse.json({
       items,
       isOwner,
       ownerLabel,
       counts,
+      openErrorCount,
     });
   } catch (err) {
     return errorResponse(err, 500);

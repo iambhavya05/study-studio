@@ -105,6 +105,7 @@ function needsPhase7Migration(db: Database.Database): boolean {
     "feedback_items",
     "feedback_prompts",
     "intake_upload_chunks",
+    "error_logs",
   ];
   if (requiredTables.some((t) => !existingTables.has(t))) {
     return true;
@@ -1911,6 +1912,31 @@ function initSchema(db: Database.Database) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_intake_upload_chunks_user ON intake_upload_chunks(user_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS error_logs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      source TEXT NOT NULL CHECK(source IN ('api_error', 'ai_fallback', 'runtime_error', 'unhandled_rejection', 'ui_error')),
+      status_code INTEGER,
+      http_method TEXT,
+      endpoint TEXT,
+      route TEXT NOT NULL DEFAULT '/',
+      feature TEXT,
+      message TEXT NOT NULL,
+      detail_json TEXT NOT NULL DEFAULT '{}',
+      fingerprint TEXT NOT NULL,
+      occurrence_count INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'acknowledged', 'resolved', 'ignored')),
+      owner_note TEXT,
+      first_seen_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_error_logs_status ON error_logs(status, last_seen_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_error_logs_user ON error_logs(user_id, last_seen_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_error_logs_fp ON error_logs(fingerprint, user_id, status);
   `);
 
   ensureColumns("users", [

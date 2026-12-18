@@ -33,6 +33,7 @@ import {
   PlusCircle,
   RefreshCw,
   Send,
+  ShieldAlert,
   Square,
   SquareDashed,
   StickyNote,
@@ -40,6 +41,10 @@ import {
   X,
 } from "lucide-react";
 import { GLITCH_FEATURE_KEY } from "@/lib/feedback/types";
+import {
+  shouldSkipClientErrorDuplicate,
+  type ReportClientErrorPayload,
+} from "@/lib/errors/client-reporter";
 
 type FeedbackMark = "clear" | "confusing" | "missing_needed" | "unwanted";
 type FeedbackTargetKind = "element" | "empty_space" | "session";
@@ -864,6 +869,7 @@ export function FeedbackWidget() {
   );
   const [isOwner, setIsOwner] = useState(false);
   const [ownerLabel, setOwnerLabel] = useState("Bhavya Choudhary");
+  const [openErrorCount, setOpenErrorCount] = useState(0);
   const [counts, setCounts] = useState<FeedbackCounts>({
     total: 0,
     clear: 0,
@@ -1135,10 +1141,14 @@ export function FeedbackWidget() {
           isOwner?: boolean;
           ownerLabel?: string;
           counts?: FeedbackCounts;
+          openErrorCount?: number;
         };
         setIsOwner(Boolean(data.isOwner));
         if (data.ownerLabel) setOwnerLabel(data.ownerLabel);
         if (data.counts) setCounts(data.counts);
+        if (typeof data.openErrorCount === "number") {
+          setOpenErrorCount(data.openErrorCount);
+        }
         if (Array.isArray(data.items)) setMyItems(data.items);
         setAuthState("ready");
       } catch {
@@ -1201,11 +1211,54 @@ export function FeedbackWidget() {
       });
     };
 
+    const originalFetch = window.fetch.bind(window);
+
+    const postAutoError = (payload: ReportClientErrorPayload) => {
+      try {
+        const msg = sanitizeText(payload.message || "", 900);
+        if (!msg) return;
+        const sig = `${payload.source}|${payload.statusCode ?? ""}|${
+          payload.endpoint ?? ""
+        }|${msg.slice(0, 140)}`;
+        if (shouldSkipClientErrorDuplicate(sig)) return;
+
+        void originalFetch("/api/errors", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          keepalive: true,
+          body: JSON.stringify({
+            source: payload.source,
+            statusCode: payload.statusCode ?? null,
+            httpMethod: payload.httpMethod ?? null,
+            endpoint: payload.endpoint ?? null,
+            route: sanitizeRouteOrPath(payload.route ?? pathRef.current),
+            feature: payload.feature ?? null,
+            message: msg,
+            detail: {
+              ...(payload.detail ?? {}),
+              recentEvents: eventsRef.current.slice(-6),
+            },
+          }),
+        }).catch(() => undefined);
+      } catch {
+        // Never disrupt UX when error telemetry fails.
+      }
+    };
+
     const onError = (e: ErrorEvent) => {
       const msg = e.message ? sanitizeText(e.message, 80) : "Runtime error";
       recordEvent({
         type: "error",
         label: `Error: ${msg}`,
+      });
+      postAutoError({
+        source: "runtime_error",
+        message: e.message || "Unhandled client runtime error",
+        detail: {
+          filename: e.filename ? sanitizeRouteOrPath(e.filename) : undefined,
+          lineno: e.lineno,
+          colno: e.colno,
+        },
       });
     };
 
@@ -1221,9 +1274,19 @@ export function FeedbackWidget() {
         type: "error",
         label: `Rejection: ${sanitizeText(raw, 80)}`,
       });
+      postAutoError({
+        source: "unhandled_rejection",
+        message: raw,
+      });
     };
 
-    const originalFetch = window.fetch.bind(window);
+    const onCustomErrorReport = (e: Event) => {
+      const detail = (e as CustomEvent<ReportClientErrorPayload>).detail;
+      if (detail && typeof detail.message === "string") {
+        postAutoError(detail);
+      }
+    };
+
     const wrappedFetch: typeof window.fetch = async (input, init) => {
       const rawUrl =
         typeof input === "string"
@@ -1236,10 +1299,44 @@ export function FeedbackWidget() {
         (input instanceof Request ? input.method : "GET")
       ).toUpperCase();
 
-      const res = await originalFetch(input, init);
+      let res: Response;
+      try {
+        res = await originalFetch(input, init);
+      } catch (networkErr) {
+        try {
+          const parsedPath = sanitizeRouteOrPath(rawUrl);
+          const isAborted =
+            networkErr instanceof Error && networkErr.name === "AbortError";
+          if (!isAborted && !parsedPath.startsWith("/api/errors")) {
+            const errMsg =
+              networkErr instanceof Error
+                ? networkErr.message
+                : "Network request failed";
+            recordEvent({
+              type: "api_error",
+              label: `${method} ${parsedPath} -> network error`,
+              meta: { method, path: parsedPath },
+            });
+            postAutoError({
+              source: "api_error",
+              httpMethod: method,
+              endpoint: parsedPath,
+              message: `${method} ${parsedPath} failed: ${errMsg}`,
+            });
+          }
+        } catch {
+          // Ignore
+        }
+        throw networkErr;
+      }
+
       try {
         const parsedPath = sanitizeRouteOrPath(rawUrl);
-        if (!res.ok && !parsedPath.startsWith("/api/feedback")) {
+        if (
+          !res.ok &&
+          !parsedPath.startsWith("/api/errors") &&
+          !parsedPath.startsWith("/api/feedback")
+        ) {
           recordEvent({
             type: "api_error",
             label: `${method} ${parsedPath} -> ${res.status}`,
@@ -1249,6 +1346,105 @@ export function FeedbackWidget() {
               status: res.status,
             },
           });
+
+          const cloned = res.clone();
+          void cloned
+            .text()
+            .then((bodyText) => {
+              let extracted = "";
+              const trimmed = bodyText.trim();
+              if (trimmed.startsWith("{")) {
+                try {
+                  const json = JSON.parse(trimmed) as {
+                    error?: unknown;
+                    message?: unknown;
+                  };
+                  if (typeof json.error === "string") extracted = json.error;
+                  else if (typeof json.message === "string")
+                    extracted = json.message;
+                } catch {
+                  // Ignore JSON parse errors
+                }
+              }
+              const summary =
+                extracted ||
+                sanitizeText(trimmed, 300) ||
+                `HTTP ${res.status} from ${method} ${parsedPath}`;
+              postAutoError({
+                source: "api_error",
+                statusCode: res.status,
+                httpMethod: method,
+                endpoint: parsedPath,
+                message: summary,
+              });
+            })
+            .catch(() => {
+              postAutoError({
+                source: "api_error",
+                statusCode: res.status,
+                httpMethod: method,
+                endpoint: parsedPath,
+                message: `HTTP ${res.status} from ${method} ${parsedPath}`,
+              });
+            });
+        } else if (
+          res.ok &&
+          parsedPath.startsWith("/api/") &&
+          !parsedPath.startsWith("/api/errors") &&
+          (res.headers.get("content-type") || "")
+            .toLowerCase()
+            .includes("application/json")
+        ) {
+          const cloned = res.clone();
+          void cloned
+            .json()
+            .then((payload: unknown) => {
+              if (!payload || typeof payload !== "object") return;
+              const obj = payload as Record<string, unknown>;
+              const resObj =
+                obj.result && typeof obj.result === "object"
+                  ? (obj.result as Record<string, unknown>)
+                  : obj;
+              const warnings = Array.isArray(resObj.warnings)
+                ? resObj.warnings.filter(
+                    (w): w is string => typeof w === "string" && w.length > 0
+                  )
+                : [];
+              const fallbackWarn = warnings.find((w) =>
+                /fallback|unavailable|503|429|rate.?limit|failed/i.test(w)
+              );
+              if (fallbackWarn) {
+                const codeMatch = fallbackWarn.match(/\b(429|503|502|500)\b/);
+                postAutoError({
+                  source: "ai_fallback",
+                  statusCode: codeMatch ? Number(codeMatch[1]) : null,
+                  httpMethod: method,
+                  endpoint: parsedPath,
+                  message: fallbackWarn,
+                  detail: { warnings: warnings.slice(0, 5) },
+                });
+                return;
+              }
+              const bundle =
+                obj.bundle && typeof obj.bundle === "object"
+                  ? (obj.bundle as Record<string, unknown>)
+                  : null;
+              if (
+                bundle &&
+                bundle.portalStatus === "offline" &&
+                typeof bundle.portalError === "string" &&
+                bundle.portalError
+              ) {
+                postAutoError({
+                  source: "ai_fallback",
+                  httpMethod: method,
+                  endpoint: parsedPath,
+                  feature: "exam_scout",
+                  message: bundle.portalError,
+                });
+              }
+            })
+            .catch(() => undefined);
         }
       } catch {
         // Never interfere with app fetches.
@@ -1259,12 +1455,17 @@ export function FeedbackWidget() {
     document.addEventListener("click", onClick, true);
     window.addEventListener("error", onError);
     window.addEventListener("unhandledrejection", onUnhandledRejection);
+    window.addEventListener("study-studio:report-error", onCustomErrorReport);
     window.fetch = wrappedFetch;
 
     return () => {
       document.removeEventListener("click", onClick, true);
       window.removeEventListener("error", onError);
       window.removeEventListener("unhandledrejection", onUnhandledRejection);
+      window.removeEventListener(
+        "study-studio:report-error",
+        onCustomErrorReport
+      );
       if (window.fetch === wrappedFetch) {
         window.fetch = originalFetch;
       }
@@ -2919,31 +3120,58 @@ export function FeedbackWidget() {
             </button>
 
             {isOwner && (
-              <Link
-                href="/feedback"
-                role="menuitem"
-                onClick={() => setPanel("closed")}
-                className="mt-0.5 flex w-full items-start gap-2.5 rounded-xl border border-[#e5dfd5] bg-[#faf8f5] px-2.5 py-2 text-left transition hover:border-[#9a3412]/40 hover:bg-[#fff7ed]/60"
-              >
-                <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#9a3412] text-white">
-                  <Inbox className="h-3.5 w-3.5" />
-                </span>
-                <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
-                  <span>
-                    <span className="block text-xs font-semibold text-[#1c1917]">
-                      Owner Inbox
-                    </span>
-                    <span className="block text-[11px] text-[#78716c]">
-                      Triage &amp; generate Helium prompt
-                    </span>
+              <>
+                <Link
+                  href="/feedback"
+                  role="menuitem"
+                  onClick={() => setPanel("closed")}
+                  className="mt-0.5 flex w-full items-start gap-2.5 rounded-xl border border-[#e5dfd5] bg-[#faf8f5] px-2.5 py-2 text-left transition hover:border-[#9a3412]/40 hover:bg-[#fff7ed]/60"
+                >
+                  <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#9a3412] text-white">
+                    <Inbox className="h-3.5 w-3.5" />
                   </span>
-                  {counts.open > 0 && (
-                    <span className="rounded-full bg-[#9a3412] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white">
-                      {counts.open}
+                  <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                    <span>
+                      <span className="block text-xs font-semibold text-[#1c1917]">
+                        Owner Inbox
+                      </span>
+                      <span className="block text-[11px] text-[#78716c]">
+                        Triage &amp; generate Helium prompt
+                      </span>
                     </span>
-                  )}
-                </span>
-              </Link>
+                    {counts.open > 0 && (
+                      <span className="rounded-full bg-[#9a3412] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white">
+                        {counts.open}
+                      </span>
+                    )}
+                  </span>
+                </Link>
+                <Link
+                  href="/errors"
+                  role="menuitem"
+                  onClick={() => setPanel("closed")}
+                  className="mt-0.5 flex w-full items-start gap-2.5 rounded-xl border border-rose-200/70 bg-rose-50/40 px-2.5 py-2 text-left transition hover:border-rose-400 hover:bg-rose-50"
+                >
+                  <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-rose-700 text-white">
+                    <ShieldAlert className="h-3.5 w-3.5" />
+                  </span>
+                  <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                    <span>
+                      <span className="block text-xs font-semibold text-[#1c1917]">
+                        Error Inbox
+                      </span>
+                      <span className="block text-[11px] text-[#78716c]">
+                        Auto-captured API &amp; runtime errors
+                      </span>
+                    </span>
+                    {openErrorCount > 0 && (
+                      <span className="rounded-full bg-rose-700 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white">
+                        {openErrorCount}
+                      </span>
+                    )}
+                  </span>
+                </Link>
+              </>
             )}
           </div>
 

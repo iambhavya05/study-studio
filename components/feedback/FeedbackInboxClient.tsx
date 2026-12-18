@@ -301,6 +301,7 @@ export function FeedbackInboxClient() {
   >("loading");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [ownerLabel, setOwnerLabel] = useState("Bhavya Choudhary");
+  const [openErrorCount, setOpenErrorCount] = useState(0);
   const [items, setItems] = useState<FeedbackItemRecord[]>([]);
   const [counts, setCounts] = useState<FeedbackCounts>({
     total: 0,
@@ -393,10 +394,14 @@ export function FeedbackInboxClient() {
           items?: FeedbackItemRecord[];
           ownerLabel?: string;
           counts?: FeedbackCounts;
+          openErrorCount?: number;
         };
         const nextItems = Array.isArray(data.items) ? data.items : [];
         setItems(nextItems);
         if (data.ownerLabel) setOwnerLabel(data.ownerLabel);
+        if (typeof data.openErrorCount === "number") {
+          setOpenErrorCount(data.openErrorCount);
+        }
         if (data.counts) {
           setCounts(data.counts);
         } else {
@@ -792,7 +797,19 @@ export function FeedbackInboxClient() {
             </h1>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              href="/errors"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50/80 px-3 py-1.5 text-xs font-semibold text-rose-800 transition hover:border-rose-400 hover:bg-rose-100"
+            >
+              <ShieldAlert className="h-3.5 w-3.5" />
+              <span>Error Inbox</span>
+              {openErrorCount > 0 && (
+                <span className="rounded-full bg-rose-700 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white">
+                  {openErrorCount}
+                </span>
+              )}
+            </Link>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-[#e5dfd5] bg-white px-3 py-1 font-mono text-[11px] font-medium text-[#57534e]">
               <Sparkles className="h-3 w-3 text-[#9a3412]" />
               Model: gemini-helium

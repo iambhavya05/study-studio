@@ -32,6 +32,7 @@ import {
   buildFileTooLargeMessage,
   formatBytesMb,
 } from "@/lib/exam/intake-constants";
+import { reportClientError } from "@/lib/errors/client-reporter";
 
 export interface MultimodalIntakeDropzoneProps {
   examName?: string;
@@ -191,7 +192,16 @@ export function MultimodalIntakeDropzone({
       return;
     }
     if (file.size > MAX_INTAKE_FILE_BYTES) {
-      setErrorMsg(buildFileTooLargeMessage(file.name, file.size));
+      const msg = buildFileTooLargeMessage(file.name, file.size);
+      setErrorMsg(msg);
+      reportClientError({
+        source: "ui_error",
+        statusCode: 413,
+        feature: "multimodal_intake",
+        endpoint: "/api/exam-catalog/parse-intake",
+        message: msg,
+        detail: { fileName: file.name, sizeBytes: file.size },
+      });
       return;
     }
 

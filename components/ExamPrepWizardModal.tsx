@@ -42,6 +42,7 @@ import {
   resolveEffectiveTimezone,
 } from "@/lib/clock/time-prefs";
 import { STUDY_DOMAINS } from "@/lib/domains";
+import { reportClientError } from "@/lib/errors/client-reporter";
 import type { DomainCategory, Subject } from "@/lib/types";
 import type {
   ClockPreferences,
@@ -568,6 +569,13 @@ function ExamPrepWizardInner({
           `Official portal scout returned HTTP ${res.status}; catalog defaults remain ready.`;
         setScoutError(msg);
         setScoutDatesMessage(msg);
+        reportClientError({
+          source: "ui_error",
+          statusCode: res.status,
+          feature: "exam_scout",
+          endpoint: "/api/exam-catalog/scout-preview",
+          message: msg,
+        });
         return;
       }
 
@@ -582,6 +590,12 @@ function ExamPrepWizardInner({
         "Offline / portal unreachable — catalog defaults remain intact and editable.";
       setScoutError(msg);
       setScoutDatesMessage(msg);
+      reportClientError({
+        source: "ui_error",
+        feature: "exam_scout",
+        endpoint: "/api/exam-catalog/scout-preview",
+        message: msg,
+      });
     } finally {
       setScoutingDates(false);
     }

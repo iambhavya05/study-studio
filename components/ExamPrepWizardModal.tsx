@@ -553,14 +553,19 @@ function ExamPrepWizardInner({
           forceRefresh,
         }),
       });
-      const data = (await res.json()) as {
-        bundle?: ExamScoutBundle;
-        error?: string;
-      };
-      if (!res.ok || !data.bundle) {
+      let data: { bundle?: ExamScoutBundle; error?: string } | null = null;
+      try {
+        data = (await res.json()) as {
+          bundle?: ExamScoutBundle;
+          error?: string;
+        };
+      } catch {
+        data = null;
+      }
+      if (!res.ok || !data?.bundle) {
         const msg =
-          data.error ||
-          "Official portal could not be queried live; catalog defaults remain ready.";
+          data?.error ||
+          `Official portal scout returned HTTP ${res.status}; catalog defaults remain ready.`;
         setScoutError(msg);
         setScoutDatesMessage(msg);
         return;

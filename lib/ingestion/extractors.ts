@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import dns from "node:dns/promises";
 import net from "node:net";
 import mammoth from "mammoth";
-import { JSDOM } from "jsdom";
+import { parseHtmlDocument } from "@/lib/html/parse-html";
 import { Readability } from "@mozilla/readability";
 import TurndownService from "turndown";
 import {
@@ -647,18 +647,18 @@ export async function extractWebsiteToMarkdown(
     clearTimeout(timer);
   }
 
-  const dom = new JSDOM(html, { url: finalUrl });
-  const reader = new Readability(dom.window.document);
+  const doc = parseHtmlDocument(html, finalUrl);
+  const reader = new Readability(doc);
   const article = reader.parse();
 
   if (!article || !article.content) {
     // Fallback to body text
-    const bodyText = (dom.window.document.body?.textContent || "").trim();
+    const bodyText = (doc.body?.textContent || "").trim();
     if (!bodyText) {
       throw new Error("Could not extract readable text from this webpage.");
     }
     return {
-      title: dom.window.document.title || currentUrl.hostname,
+      title: doc.title || currentUrl.hostname,
       markdown: bodyText,
       finalUrl,
       extractedMediaAssets: [],
@@ -679,8 +679,7 @@ export async function extractWebsiteToMarkdown(
       extractedMediaAssets = mediaResult.assets;
 
       if (Object.keys(mediaResult.urlToPublicMap).length > 0) {
-        const rewriteDom = new JSDOM(article.content, { url: finalUrl });
-        const doc = rewriteDom.window.document;
+        const doc = parseHtmlDocument(article.content, finalUrl);
         for (const img of Array.from(doc.querySelectorAll("img"))) {
           const rawCandidates = [
             img.getAttribute("src"),
@@ -710,7 +709,7 @@ export async function extractWebsiteToMarkdown(
   return {
     title: (
       article.title ||
-      dom.window.document.title ||
+      doc.title ||
       currentUrl.hostname
     ).trim(),
     markdown: `# ${article.title || currentUrl.hostname}\n\n${markdown}`,

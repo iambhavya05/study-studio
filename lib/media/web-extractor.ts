@@ -1,4 +1,4 @@
-import { JSDOM } from "jsdom";
+import { parseHtmlDocument } from "@/lib/html/parse-html";
 import { assertSafeExternalUrl } from "@/lib/ingestion/extractors";
 import {
   detectImageDimensions,
@@ -161,8 +161,7 @@ export function collectCandidateWebImages(
 ): WebImageCandidate[] {
   if (!html || !pageUrl) return [];
 
-  const dom = new JSDOM(html, { url: pageUrl });
-  const doc = dom.window.document;
+  const doc = parseHtmlDocument(html, pageUrl);
   const seenUrls = new Set<string>();
   const results: WebImageCandidate[] = [];
 

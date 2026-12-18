@@ -7,7 +7,6 @@ const nextConfig: NextConfig = {
   serverExternalPackages: [
     "better-sqlite3",
     "pdf-parse",
-    "jsdom",
     "@mozilla/readability",
     "pdfjs-dist",
     "@napi-rs/canvas",

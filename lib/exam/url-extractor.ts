@@ -1,6 +1,6 @@
 import path from "node:path";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
-import { JSDOM } from "jsdom";
+import { parseHtmlDocument } from "@/lib/html/parse-html";
 import { hasConfiguredApiKey } from "@/lib/ai/provider";
 import { getSetting } from "@/lib/db";
 import {
@@ -380,8 +380,7 @@ export function stripHtmlToCleanText(
   if (!html || !html.trim()) return "";
 
   try {
-    const dom = new JSDOM(html);
-    const doc = dom.window.document;
+    const doc = parseHtmlDocument(html);
     removeBoilerplateNodesFromDocument(doc);
 
     if (options?.preferMainContent) {
@@ -420,8 +419,7 @@ export function extractCandidateDocumentLinks(
   const seen = new Set<string>();
 
   try {
-    const dom = new JSDOM(html, { url: baseUrl });
-    const doc = dom.window.document;
+    const doc = parseHtmlDocument(html, baseUrl);
     for (const el of Array.from(
       doc.querySelectorAll("script, style, noscript, svg, template")
     )) {
@@ -485,8 +483,7 @@ export function extractCandidateDocumentLinks(
 
 function extractHtmlTitle(html: string, fallbackUrl: URL): string {
   try {
-    const dom = new JSDOM(html, { url: fallbackUrl.toString() });
-    const doc = dom.window.document;
+    const doc = parseHtmlDocument(html, fallbackUrl.toString());
     const rawTitle = (doc.title || "").replace(/\s+/g, " ").trim();
     if (rawTitle) return rawTitle;
     const heading = doc.querySelector("main h1, article h1, h1");

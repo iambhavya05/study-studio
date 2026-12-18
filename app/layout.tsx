@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Suspense } from "react";
 import { Geist, Geist_Mono, Newsreader, Noto_Sans_Devanagari } from "next/font/google";
 import { FeedbackWidget } from "@/components/feedback/FeedbackWidget";
+import { ThemeSyncBootstrap } from "@/components/ThemeSyncBootstrap";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -44,9 +45,19 @@ export default function RootLayout({
       suppressHydrationWarning
       className={`${geistSans.variable} ${geistMono.variable} ${newsreader.variable} ${notoDevanagari.variable} h-full antialiased`}
     >
+      <head>
+        <meta name="color-scheme" content="light dark" />
+        <script
+          dangerouslySetInnerHTML={{
+            __html:
+              '(function(){try{var v=localStorage.getItem("color-scheme");var m=document.querySelector(\'meta[name="color-scheme"]\');if(m&&(v==="light"||v==="dark")){m.setAttribute("content",v);}}catch(e){}})();',
+          }}
+        />
+      </head>
       <body className="min-h-full flex flex-col bg-[#faf8f5] text-[#1c1917]">
         {children}
         <Suspense fallback={null}>
+          <ThemeSyncBootstrap />
           <FeedbackWidget />
         </Suspense>
       </body>

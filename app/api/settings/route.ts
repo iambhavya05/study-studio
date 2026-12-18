@@ -8,6 +8,7 @@ import {
 } from "@/lib/db";
 import { isValidAIProvider } from "@/lib/ai/models";
 import { isValidLanguageMode } from "@/lib/domains";
+import { isValidColorSchemePreference } from "@/lib/ui/color-scheme";
 import { errorResponse } from "@/lib/api-helpers";
 import { withUserScope } from "@/lib/auth/guards";
 
@@ -33,6 +34,7 @@ export async function PUT(req: NextRequest) {
       aiModel?: string;
       localBaseUrl?: string;
       defaultLanguage?: string;
+      colorScheme?: string;
     };
 
     const targetProvider = isValidAIProvider(body.aiProvider)
@@ -82,6 +84,16 @@ export async function PUT(req: NextRequest) {
         );
       }
       await setSetting("default_language", body.defaultLanguage, scope);
+    }
+
+    if (body.colorScheme !== undefined) {
+      if (!isValidColorSchemePreference(body.colorScheme)) {
+        return NextResponse.json(
+          { error: "Invalid colorScheme. Expected 'system', 'light', or 'dark'." },
+          { status: 400 }
+        );
+      }
+      await setSetting("color_scheme", body.colorScheme, scope);
     }
 
     return NextResponse.json(await getPublicSettings(scope));

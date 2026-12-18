@@ -1,14 +1,18 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
+  Check,
   CheckCircle2,
   Cpu,
   KeyRound,
   Loader2,
+  Monitor,
+  Moon,
   Server,
   ShieldAlert,
   Sparkles,
+  Sun,
   Trash2,
 } from "lucide-react";
 import { ModalDialog } from "./ModalDialog";
@@ -22,6 +26,13 @@ import {
   type AIProviderId,
 } from "@/lib/ai/models";
 import { LANGUAGE_MODES } from "@/lib/domains";
+import {
+  applyColorSchemeToDocument,
+  normalizeColorSchemePreference,
+  readStoredColorScheme,
+  resolveSystemDarkMode,
+  type ColorSchemePreference,
+} from "@/lib/ui/color-scheme";
 import type { AppSettings, LanguageMode } from "@/lib/types";
 
 interface SettingsModalProps {
@@ -61,7 +72,51 @@ function SettingsForm({
   const [defaultLanguage, setDefaultLanguage] = useState<LanguageMode>(
     settings.defaultLanguage || "english"
   );
+  const [colorScheme, setColorScheme] = useState<ColorSchemePreference>(() => {
+    const stored = readStoredColorScheme();
+    return stored !== "system"
+      ? stored
+      : normalizeColorSchemePreference(settings.colorScheme);
+  });
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    resolveSystemDarkMode()
+  );
+  const [themeSavedNotice, setThemeSavedNotice] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const update = () => setSystemDark(mq.matches);
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
+
+  async function handleColorSchemeChange(next: ColorSchemePreference) {
+    setColorScheme(next);
+    applyColorSchemeToDocument(next, { persistLocal: true });
+    setThemeSavedNotice(false);
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ colorScheme: next }),
+      });
+      if (res.ok) {
+        const updated = (await res.json()) as AppSettings;
+        onSaved(updated);
+        setThemeSavedNotice(true);
+        window.setTimeout(() => setThemeSavedNotice(false), 1800);
+      }
+    } catch {
+      // LocalStorage/meta override already applied immediately
+    }
+  }
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{
     ok: boolean;
@@ -102,6 +157,7 @@ function SettingsForm({
           aiModel: effectiveModelId,
           localBaseUrl: localBaseUrl.trim(),
           defaultLanguage,
+          colorScheme,
         }),
       });
       const data = await res.json();
@@ -174,6 +230,71 @@ function SettingsForm({
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
       <div className="flex-1 space-y-4 overflow-y-auto px-6 py-4">
+      {/* Appearance / Dark Mode Switcher */}
+      <div className="rounded-xl border border-[#e5dfd5] bg-[#faf8f5] p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span className="block text-xs font-semibold uppercase tracking-wider text-[#57534e]">
+              Appearance (Theme)
+            </span>
+            <p className="mt-0.5 text-[11px] text-[#78716c]">
+              Follow system preference or pin Light / Dark mode across Study Studio.
+            </p>
+          </div>
+          {themeSavedNotice && (
+            <span
+              role="status"
+              className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800"
+            >
+              <Check className="h-3 w-3" />
+              Saved
+            </span>
+          )}
+        </div>
+        <div
+          role="group"
+          aria-label="Color scheme"
+          className="mt-2.5 grid grid-cols-3 gap-1.5"
+        >
+          {[
+            {
+              id: "system" as const,
+              label: `System (${systemDark ? "Dark" : "Light"})`,
+              icon: Monitor,
+            },
+            {
+              id: "light" as const,
+              label: "Light",
+              icon: Sun,
+            },
+            {
+              id: "dark" as const,
+              label: "Dark",
+              icon: Moon,
+            },
+          ].map((opt) => {
+            const Icon = opt.icon;
+            const active = colorScheme === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => void handleColorSchemeChange(opt.id)}
+                className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors ${
+                  active
+                    ? "border-[#9a3412] bg-[#fff7ed] text-[#9a3412]"
+                    : "border-[#e5dfd5] bg-white text-[#57534e] hover:bg-[#f3efe9]"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="truncate">{opt.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Provider Switcher */}
       <div>
         <span className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-[#57534e]">

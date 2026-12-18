@@ -192,6 +192,7 @@ export interface AppSettings {
   maskedApiKey: string;
   aiModel: string;
   defaultLanguage: LanguageMode;
+  colorScheme?: "system" | "light" | "dark";
   localBaseUrl: string;
   providerKeys: Record<AIProviderId, ProviderKeySummary>;
   googleOauthClientId: string;

@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import { getDbClient, type DbClient } from "./db/client";
+import { normalizeColorSchemePreference } from "./ui/color-scheme";
 import {
   normalizeDeprecatedGeminiModel,
   type AIProviderId,
@@ -2347,6 +2348,9 @@ export async function getPublicSettings(
       : rawModel;
   const defaultLanguage = ((await getSetting("default_language", userId)) ||
     "english") as LanguageMode;
+  const colorScheme = normalizeColorSchemePreference(
+    await getSetting("color_scheme", userId)
+  );
   const googleOauthClientId =
     (await getSetting("google_oauth_client_id", userId)) || "";
   const driveConnectedEmail =
@@ -2360,6 +2364,7 @@ export async function getPublicSettings(
     maskedApiKey: maskKey(activeKey),
     aiModel,
     defaultLanguage,
+    colorScheme,
     localBaseUrl,
     providerKeys,
     googleOauthClientId,

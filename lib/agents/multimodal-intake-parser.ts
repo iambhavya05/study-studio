@@ -20,7 +20,8 @@ import type {
   TopicWeightBoost,
 } from "@/types/study-studio-v6-5";
 
-export const MAX_INTAKE_FILE_BYTES = 15 * 1024 * 1024; // 15 MB
+import { MAX_INTAKE_FILE_BYTES } from "@/lib/exam/intake-constants";
+export { MAX_INTAKE_FILE_BYTES };
 const FAST_GEMINI_MODEL = "gemini-helium";
 
 export interface ParseMultimodalIntakeParams {

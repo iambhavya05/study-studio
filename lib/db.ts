@@ -104,6 +104,7 @@ function needsPhase7Migration(db: Database.Database): boolean {
     "feedback_sessions",
     "feedback_items",
     "feedback_prompts",
+    "intake_upload_chunks",
   ];
   if (requiredTables.some((t) => !existingTables.has(t))) {
     return true;
@@ -1895,6 +1896,21 @@ function initSchema(db: Database.Database) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_feedback_prompts_owner ON feedback_prompts(owner_user_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS intake_upload_chunks (
+      upload_id TEXT NOT NULL,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      chunk_index INTEGER NOT NULL,
+      total_chunks INTEGER NOT NULL,
+      file_name TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      byte_length INTEGER NOT NULL,
+      data_b64 TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (upload_id, chunk_index)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_intake_upload_chunks_user ON intake_upload_chunks(user_id, created_at);
   `);
 
   ensureColumns("users", [

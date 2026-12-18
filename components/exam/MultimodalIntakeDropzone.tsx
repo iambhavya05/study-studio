@@ -25,6 +25,13 @@ import type {
   IntakeKind,
   MultimodalIntakeResult,
 } from "@/types/study-studio-v6-5";
+import {
+  CHUNK_INTAKE_UPLOAD_BYTES,
+  DIRECT_INTAKE_UPLOAD_BYTES,
+  MAX_INTAKE_FILE_BYTES,
+  buildFileTooLargeMessage,
+  formatBytesMb,
+} from "@/lib/exam/intake-constants";
 
 export interface MultimodalIntakeDropzoneProps {
   examName?: string;
@@ -36,7 +43,6 @@ export interface MultimodalIntakeDropzoneProps {
 
 type DropzoneTab = Extract<IntakeKind, "syllabus" | "past_paper" | "timetable">;
 
-const MAX_FILE_BYTES = 15 * 1024 * 1024;
 const ACCEPTED_MIME_TYPES = new Set([
   "image/png",
   "image/jpeg",
@@ -44,6 +50,47 @@ const ACCEPTED_MIME_TYPES = new Set([
   "application/pdf",
 ]);
 const ACCEPTED_EXT_RE = /\.(png|jpe?g|webp|pdf)$/i;
+
+function createChunkUploadId(): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return `intake_${crypto.randomUUID().replace(/-/g, "")}`;
+  }
+  return `intake_${Date.now().toString(36)}_${Math.random()
+    .toString(36)
+    .slice(2, 12)}`;
+}
+
+async function readIntakeErrorMessage(
+  res: Response,
+  fallbackContext: string,
+  fileName?: string,
+  fileSizeBytes?: number | null
+): Promise<string> {
+  const rawText = await res.text().catch(() => "");
+  let parsedError: string | null = null;
+  const trimmed = rawText.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: unknown };
+      if (typeof parsed.error === "string" && parsed.error.trim()) {
+        parsedError = parsed.error.trim();
+      }
+    } catch {
+      // Ignore malformed JSON from upstream proxy error pages.
+    }
+  }
+  if (res.status === 413) {
+    return (
+      parsedError ||
+      buildFileTooLargeMessage(fileName || "file", fileSizeBytes)
+    );
+  }
+  if (parsedError) return parsedError;
+  return `${fallbackContext} (${res.status}).`;
+}
 
 const INTAKE_TABS: Array<{
   id: DropzoneTab;
@@ -119,67 +166,154 @@ export function MultimodalIntakeDropzone({
   const [submittingMode, setSubmittingMode] = useState<
     "file" | "url" | "text" | null
   >(null);
+  const [uploadProgress, setUploadProgress] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const fileUploadLockRef = useRef(false);
 
   const activeTabMeta =
     INTAKE_TABS.find((t) => t.id === activeTab) ?? INTAKE_TABS[0];
   const busy = submittingMode !== null;
 
   async function submitFile(file: File) {
+    if (fileUploadLockRef.current || busy) {
+      return;
+    }
+    setErrorMsg(null);
+
     if (!isSupportedFile(file)) {
       setErrorMsg(
         `Unsupported file "${file.name}". Please upload PNG, JPEG, WebP, or PDF.`
       );
       return;
     }
-    if (file.size > MAX_FILE_BYTES) {
-      setErrorMsg(
-        `File "${file.name}" exceeds the 15 MB intake limit.`
-      );
+    if (file.size <= 0) {
+      setErrorMsg(`File "${file.name}" is empty.`);
+      return;
+    }
+    if (file.size > MAX_INTAKE_FILE_BYTES) {
+      setErrorMsg(buildFileTooLargeMessage(file.name, file.size));
       return;
     }
 
+    fileUploadLockRef.current = true;
     setSubmittingMode("file");
-    setErrorMsg(null);
+    setUploadProgress(null);
+
+    let stagedUploadId: string | null = null;
     try {
-      const formData = new FormData();
-      formData.append("file", file);
-      formData.append("intakeKind", activeTab);
       const isPdf =
         file.type.toLowerCase() === "application/pdf" ||
         file.name.toLowerCase().endsWith(".pdf");
-      formData.append("sourceType", isPdf ? "pdf" : "image");
-      if (trackId) {
-        formData.append("trackId", trackId);
-      }
-      if (examName && examName.trim()) {
-        formData.append("examName", examName.trim());
-      }
+      const resolvedMime =
+        file.type || (isPdf ? "application/pdf" : "application/octet-stream");
 
-      const res = await fetch("/api/exam-catalog/parse-intake", {
-        method: "POST",
-        body: formData,
-      });
-      const data = (await res.json().catch(() => null)) as
-        | { result?: MultimodalIntakeResult; error?: string }
-        | null;
+      let res: Response;
+      if (file.size > DIRECT_INTAKE_UPLOAD_BYTES) {
+        const uploadId = createChunkUploadId();
+        stagedUploadId = uploadId;
+        const totalChunks = Math.ceil(file.size / CHUNK_INTAKE_UPLOAD_BYTES);
+
+        for (let idx = 0; idx < totalChunks; idx++) {
+          setUploadProgress(
+            `Uploading "${file.name}" (${formatBytesMb(file.size)}) · part ${
+              idx + 1
+            }/${totalChunks}…`
+          );
+          const start = idx * CHUNK_INTAKE_UPLOAD_BYTES;
+          const end = Math.min(file.size, start + CHUNK_INTAKE_UPLOAD_BYTES);
+          const chunkFd = new FormData();
+          chunkFd.append("uploadId", uploadId);
+          chunkFd.append("chunkIndex", String(idx));
+          chunkFd.append("totalChunks", String(totalChunks));
+          chunkFd.append("fileName", file.name);
+          chunkFd.append("mimeType", resolvedMime);
+          chunkFd.append("chunk", file.slice(start, end), file.name);
+
+          const chunkRes = await fetch("/api/exam-catalog/parse-intake/chunk", {
+            method: "POST",
+            body: chunkFd,
+          });
+          if (!chunkRes.ok) {
+            throw new Error(
+              await readIntakeErrorMessage(
+                chunkRes,
+                `Failed to upload part ${idx + 1} of "${file.name}"`,
+                file.name,
+                file.size
+              )
+            );
+          }
+        }
+
+        setUploadProgress(`Parsing "${file.name}" (${formatBytesMb(file.size)})…`);
+        res = await fetch("/api/exam-catalog/parse-intake", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            stagedUploadId: uploadId,
+            intakeKind: activeTab,
+            sourceType: isPdf ? "pdf" : "image",
+            fileName: file.name,
+            mimeType: resolvedMime,
+            ...(trackId ? { trackId } : {}),
+            ...(examName?.trim() ? { examName: examName.trim() } : {}),
+          }),
+        });
+        stagedUploadId = null;
+      } else {
+        setUploadProgress(`Parsing "${file.name}"…`);
+        const formData = new FormData();
+        formData.append("file", file);
+        formData.append("intakeKind", activeTab);
+        formData.append("sourceType", isPdf ? "pdf" : "image");
+        if (trackId) {
+          formData.append("trackId", trackId);
+        }
+        if (examName && examName.trim()) {
+          formData.append("examName", examName.trim());
+        }
+
+        res = await fetch("/api/exam-catalog/parse-intake", {
+          method: "POST",
+          body: formData,
+        });
+      }
 
       if (!res.ok) {
         throw new Error(
-          data?.error || `Failed to parse "${file.name}" (${res.status}).`
+          await readIntakeErrorMessage(
+            res,
+            `Failed to parse "${file.name}"`,
+            file.name,
+            file.size
+          )
         );
       }
+
+      const data = (await res.json().catch(() => null)) as
+        | { result?: MultimodalIntakeResult; error?: string }
+        | null;
       const parsed = unwrapIntakeResponse(data);
       if (!parsed) {
         throw new Error("Unexpected response from intake parser.");
       }
       onIntakeParsed(parsed);
     } catch (err: unknown) {
+      if (stagedUploadId) {
+        void fetch(
+          `/api/exam-catalog/parse-intake/chunk?uploadId=${encodeURIComponent(
+            stagedUploadId
+          )}`,
+          { method: "DELETE" }
+        ).catch(() => undefined);
+      }
       setErrorMsg(
         err instanceof Error ? err.message : "Could not parse uploaded file."
       );
     } finally {
+      fileUploadLockRef.current = false;
       setSubmittingMode(null);
+      setUploadProgress(null);
       if (fileInputRef.current) {
         fileInputRef.current.value = "";
       }
@@ -283,7 +417,8 @@ export function MultimodalIntakeDropzone({
   }
 
   function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
+    const file = event.target.files?.[0] ?? null;
+    event.target.value = "";
     if (file) {
       void submitFile(file);
     }
@@ -405,13 +540,28 @@ export function MultimodalIntakeDropzone({
             <button
               type="button"
               disabled={busy}
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => {
+                setErrorMsg(null);
+                if (fileInputRef.current) {
+                  fileInputRef.current.value = "";
+                  fileInputRef.current.click();
+                }
+              }}
               className="cursor-pointer font-semibold text-[#0f766e] hover:underline disabled:cursor-not-allowed disabled:opacity-50"
             >
               Choose a file
             </button>{" "}
             <span className="text-[#57534e]">or drag &amp; drop here</span>
           </div>
+          {uploadProgress && (
+            <p
+              role="status"
+              aria-live="polite"
+              className="text-[11px] font-medium text-[#9a3412]"
+            >
+              {uploadProgress}
+            </p>
+          )}
           <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-[#57534e]">
             <span className="inline-flex items-center gap-1">
               <FileImage className="h-3 w-3 text-[#9a3412]" aria-hidden="true" />

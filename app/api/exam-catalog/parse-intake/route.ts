@@ -9,6 +9,11 @@ import {
   MAX_INTAKE_FILE_BYTES,
   parseMultimodalIntake,
 } from "@/lib/agents/multimodal-intake-parser";
+import { buildFileTooLargeMessage } from "@/lib/exam/intake-constants";
+import {
+  IntakeChunkError,
+  assembleAndDeleteIntakeChunks,
+} from "@/lib/exam/intake-chunk-store";
 import type { IntakeKind, IntakeSourceType } from "@/types/study-studio-v6-5";
 
 const VALID_INTAKE_KINDS = new Set<IntakeKind>([
@@ -130,14 +135,14 @@ export async function POST(req: NextRequest) {
 
         const file = formData.get("file");
         if (file instanceof File && file.size > 0) {
+          fileName = file.name || "upload";
           if (file.size > MAX_INTAKE_FILE_BYTES) {
             return NextResponse.json(
-              { error: "Uploaded file exceeds the 15 MB limit." },
+              { error: buildFileTooLargeMessage(fileName, file.size) },
               { status: 413 }
             );
           }
 
-          fileName = file.name || "upload";
           const ext = getExtension(fileName);
           const normMime = (file.type || "").split(";")[0].trim().toLowerCase();
           const isGeneric = !normMime || normMime === "application/octet-stream";
@@ -161,7 +166,7 @@ export async function POST(req: NextRequest) {
           const buffer = Buffer.from(await file.arrayBuffer());
           if (buffer.byteLength > MAX_INTAKE_FILE_BYTES) {
             return NextResponse.json(
-              { error: "Uploaded file exceeds the 15 MB limit." },
+              { error: buildFileTooLargeMessage(fileName, buffer.byteLength) },
               { status: 413 }
             );
           }
@@ -189,6 +194,7 @@ export async function POST(req: NextRequest) {
           fileName?: unknown;
           mimeType?: unknown;
           base64Data?: unknown;
+          stagedUploadId?: unknown;
           sourceUrl?: unknown;
           rawText?: unknown;
           existingNodeTitles?: unknown;
@@ -229,6 +235,11 @@ export async function POST(req: NextRequest) {
           typeof rawBody.base64Data === "string" && rawBody.base64Data.trim()
             ? rawBody.base64Data.trim()
             : null;
+        const stagedUploadId =
+          typeof rawBody.stagedUploadId === "string" &&
+          rawBody.stagedUploadId.trim()
+            ? rawBody.stagedUploadId.trim()
+            : null;
         sourceUrl =
           typeof rawBody.sourceUrl === "string" && rawBody.sourceUrl.trim()
             ? rawBody.sourceUrl.trim()
@@ -249,12 +260,60 @@ export async function POST(req: NextRequest) {
             ? rawBody.persistUpload
             : undefined;
 
-        if (base64Data) {
+        if (stagedUploadId) {
+          const assembled = await assembleAndDeleteIntakeChunks(
+            stagedUploadId,
+            ctx.scope ?? LOCAL_GUEST_USER_ID
+          );
+          fileName = fileName || assembled.fileName;
+          const resolvedMime = (mimeType || assembled.mimeType || "")
+            .split(";")[0]
+            .trim()
+            .toLowerCase();
+          const ext = getExtension(fileName);
+          const isGeneric =
+            !resolvedMime || resolvedMime === "application/octet-stream";
+          const isPdf =
+            resolvedMime === "application/pdf" || (isGeneric && ext === "pdf");
+          const isImage =
+            ALLOWED_IMAGE_MIMES.has(resolvedMime) ||
+            (isGeneric && ALLOWED_IMAGE_EXTS.has(ext));
+
+          if (!isPdf && !isImage) {
+            return NextResponse.json(
+              {
+                error:
+                  "Unsupported file format. Upload a PNG, JPG, WebP image or PDF.",
+              },
+              { status: 400 }
+            );
+          }
+
+          if (isPdf) {
+            explicitSourceType = "pdf";
+            mimeType = "application/pdf";
+            pdfBuffer = assembled.buffer;
+          } else {
+            explicitSourceType = "image";
+            mimeType =
+              resolvedMime === "image/png" || ext === "png"
+                ? "image/png"
+                : resolvedMime === "image/webp" || ext === "webp"
+                  ? "image/webp"
+                  : "image/jpeg";
+            base64Data = assembled.buffer.toString("base64");
+          }
+        } else if (base64Data) {
           const cleanB64 = base64Data.replace(/^data:[^;]+;base64,/i, "");
           const decodedBytes = Buffer.byteLength(cleanB64, "base64");
           if (decodedBytes > MAX_INTAKE_FILE_BYTES) {
             return NextResponse.json(
-              { error: "Uploaded file exceeds the 15 MB limit." },
+              {
+                error: buildFileTooLargeMessage(
+                  fileName || "upload",
+                  decodedBytes
+                ),
+              },
               { status: 413 }
             );
           }
@@ -322,6 +381,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ result });
     });
   } catch (err) {
+    if (err instanceof IntakeChunkError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
+    }
     return errorResponse(err, 400);
   }
 }

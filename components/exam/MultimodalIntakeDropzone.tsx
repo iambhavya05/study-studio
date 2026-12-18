@@ -377,7 +377,7 @@ export function MultimodalIntakeDropzone({
         onDrop={handleDrop}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
-        className={`rounded-xl border-2 border-dashed p-4 text-center transition-colors ${
+        className={`relative rounded-xl border-2 border-dashed p-4 text-center transition-colors ${
           dragActive
             ? "border-[#0f766e] bg-teal-50/70"
             : "border-[#d6cfc4] bg-white hover:border-[#9a3412]/50"
@@ -390,7 +390,8 @@ export function MultimodalIntakeDropzone({
           accept="image/png,image/jpeg,image/webp,application/pdf,.png,.jpg,.jpeg,.webp,.pdf"
           onChange={handleFileChange}
           disabled={busy}
-          className="sr-only"
+          className="hidden"
+          tabIndex={-1}
         />
         <div className="mx-auto flex max-w-md flex-col items-center gap-2">
           <div className="flex h-9 w-9 items-center justify-center rounded-full border border-[#e5dfd5] bg-[#faf8f5] text-[#9a3412]">
@@ -401,12 +402,14 @@ export function MultimodalIntakeDropzone({
             )}
           </div>
           <div className="text-xs text-[#1c1917]">
-            <label
-              htmlFor={fileInputId}
-              className="cursor-pointer font-semibold text-[#0f766e] hover:underline"
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => fileInputRef.current?.click()}
+              className="cursor-pointer font-semibold text-[#0f766e] hover:underline disabled:cursor-not-allowed disabled:opacity-50"
             >
               Choose a file
-            </label>{" "}
+            </button>{" "}
             <span className="text-[#57534e]">or drag &amp; drop here</span>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-[#57534e]">

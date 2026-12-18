@@ -10,6 +10,12 @@ interface ModalDialogProps {
   subtitle?: string;
   maxWidthClass?: string;
   scrollableBody?: boolean;
+  /**
+   * When true (default), clicking the backdrop dismisses the dialog (`closedby="any"`).
+   * Set to false for multi-step wizards, uploads, and long forms so accidental outside clicks
+   * or switching windows/tabs never dismisses in-progress work (`closedby="closerequest"`).
+   */
+  closeOnBackdrop?: boolean;
   children: ReactNode;
 }
 
@@ -20,10 +26,16 @@ export function ModalDialog({
   subtitle,
   maxWidthClass = "max-w-xl",
   scrollableBody = true,
+  closeOnBackdrop = true,
   children,
 }: ModalDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const onCloseRef = useRef(onClose);
   const titleId = useId();
+
+  useLayoutEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useLayoutEffect(() => {
     const el = dialogRef.current;
@@ -31,13 +43,13 @@ export function ModalDialog({
 
     const handleClose = () => {
       el.returnValue = "";
-      onClose();
+      onCloseRef.current();
     };
     el.addEventListener("close", handleClose);
 
     // Fallback light-dismiss for browsers lacking <dialog closedby="any">
     let cleanupLightDismiss: (() => void) | undefined;
-    if (!("closedBy" in HTMLDialogElement.prototype)) {
+    if (closeOnBackdrop && !("closedBy" in HTMLDialogElement.prototype)) {
       let pressedOutside = false;
       const isOutside = (e: PointerEvent) => {
         const r = el.getBoundingClientRect();
@@ -69,7 +81,7 @@ export function ModalDialog({
       el.removeEventListener("close", handleClose);
       cleanupLightDismiss?.();
     };
-  }, [onClose]);
+  }, [closeOnBackdrop]);
 
   useLayoutEffect(() => {
     const el = dialogRef.current;
@@ -94,10 +106,17 @@ export function ModalDialog({
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
-      {...({ closedby: "any" } as Record<string, string>)}
-      className={`w-[calc(100vw-2rem)] ${maxWidthClass} overflow-hidden`}
+      {...({ closedby: closeOnBackdrop ? "any" : "closerequest" } as Record<
+        string,
+        string
+      >)}
+      onScroll={(e) => {
+        if (e.currentTarget.scrollTop !== 0) e.currentTarget.scrollTop = 0;
+        if (e.currentTarget.scrollLeft !== 0) e.currentTarget.scrollLeft = 0;
+      }}
+      className={`w-[calc(100vw-2rem)] ${maxWidthClass} overflow-clip`}
     >
-      <div className="flex max-h-[85vh] flex-col overflow-hidden bg-white">
+      <div className="flex min-h-0 w-full flex-1 flex-col overflow-hidden bg-white">
         <header className="flex shrink-0 items-start justify-between gap-4 border-b border-[#e5dfd5] px-6 py-4">
           <div>
             <h1

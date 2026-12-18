@@ -317,7 +317,7 @@ function SubjectForm({
               type="file"
               accept=".txt,.md,.markdown"
               onChange={handleSyllabusFilePick}
-              className="sr-only"
+              className="hidden"
               tabIndex={-1}
             />
             <button
@@ -597,6 +597,7 @@ export function SubjectModal({
     <ModalDialog
       open={open}
       onClose={onClose}
+      closeOnBackdrop={false}
       title={initialSubject ? "Edit Study Subject" : "New Study Subject"}
       subtitle="Set your target subject, concrete study objective, optional syllabus breakdown, and domain lens."
       maxWidthClass="max-w-2xl"

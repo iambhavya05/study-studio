@@ -46,6 +46,12 @@ dialog:modal {
   box-shadow: 0 24px 64px -12px rgb(28 25 23 / 0.22);
 }
 
+dialog[open]:modal {
+  display: flex;
+  flex-direction: column;
+  overflow: clip;
+}
+
 dialog::backdrop {
   background: rgb(28 25 23 / 0.45);
   backdrop-filter: blur(2px);

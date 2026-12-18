@@ -271,7 +271,8 @@ function CaUploadForm({
                 setFile(e.target.files?.[0] ?? null);
                 setLocalError(null);
               }}
-              className="sr-only"
+              className="hidden"
+              tabIndex={-1}
             />
             <button
               type="button"
@@ -610,6 +611,7 @@ export function CaUploadModal({
     <ModalDialog
       open={open}
       onClose={onClose}
+      closeOnBackdrop={false}
       title="Upload Newspaper, Compilation, or News Clip"
       subtitle="Automatically extracts dates, publications, themes, issue threads, diagrams, and full reader chunks."
       maxWidthClass="max-w-2xl"

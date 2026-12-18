@@ -1664,7 +1664,7 @@ function ExamPrepWizardInner({
                     const f = e.target.files?.[0] ?? null;
                     setSelectedFile(f);
                   }}
-                  className="sr-only"
+                  className="hidden"
                   tabIndex={-1}
                 />
                 <button
@@ -3428,19 +3428,34 @@ export function ExamPrepWizardModal({
   existingSubjects,
   onCreated,
 }: ExamPrepWizardModalProps) {
+  const [hasOpened, setHasOpened] = useState(open);
+  const [sessionKey, setSessionKey] = useState(0);
+
+  if (open && !hasOpened) {
+    setHasOpened(true);
+  }
+
+  function handleCreated(track: GoalTrack) {
+    setHasOpened(false);
+    setSessionKey((k) => k + 1);
+    onCreated?.(track);
+  }
+
   return (
     <ModalDialog
       open={open}
       onClose={onClose}
+      closeOnBackdrop={false}
       title="Universal Exam Preparation Wizard"
       subtitle="Compose any exam dynamically from stages, gates, timers, 10 question modalities, algebraic scoring, and optional Current Affairs."
       maxWidthClass="max-w-3xl"
     >
-      {open && (
+      {hasOpened && (
         <ExamPrepWizardInner
+          key={sessionKey}
           onClose={onClose}
           existingSubjects={existingSubjects}
-          onCreated={onCreated}
+          onCreated={onCreated ? handleCreated : undefined}
         />
       )}
     </ModalDialog>

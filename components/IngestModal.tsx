@@ -309,6 +309,7 @@ export function IngestModal({
     <ModalDialog
       open={open}
       onClose={onClose}
+      closeOnBackdrop={false}
       title={isReplaceMode ? "Replace Study Material" : "Ingest Study Material"}
       subtitle={
         isReplaceMode

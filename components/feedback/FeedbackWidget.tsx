@@ -9,7 +9,10 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -20,6 +23,7 @@ import {
   CheckCircle2,
   Crosshair,
   Flag,
+  GripVertical,
   HelpCircle,
   Inbox,
   ListChecks,
@@ -608,6 +612,222 @@ function buildAutoConsequenceSummary(steps: FeedbackInteractionEvent[]): string 
     .slice(-3)
     .map((s) => s.label)
     .join("; ");
+}
+
+interface DraggableSurfaceProps {
+  accessibleName: string;
+  defaultClassName: string;
+  initialAnchor?: { left: number; top: number } | null;
+  className: string;
+  dragEverywhere?: boolean;
+  role?: string;
+  ariaLive?: "polite" | "off";
+  ariaModal?: boolean;
+  ariaLabelledBy?: string;
+  children: ReactNode;
+}
+
+function DraggableSurface({
+  accessibleName,
+  defaultClassName,
+  initialAnchor,
+  className,
+  dragEverywhere = false,
+  role,
+  ariaLive,
+  ariaModal,
+  ariaLabelledBy,
+  children,
+}: DraggableSurfaceProps) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const dragOriginRef = useRef<{ offsetX: number; offsetY: number } | null>(
+    null
+  );
+  const announceTimerRef = useRef<number | null>(null);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+
+  const clampPosition = useCallback((rawLeft: number, rawTop: number) => {
+    const el = boxRef.current;
+    const width = el ? el.offsetWidth : 280;
+    const height = el ? el.offsetHeight : 44;
+    const margin = 8;
+    const maxLeft = Math.max(margin, window.innerWidth - width - margin);
+    const maxTop = Math.max(margin, window.innerHeight - height - margin);
+    return {
+      left: Math.round(Math.max(margin, Math.min(rawLeft, maxLeft))),
+      top: Math.round(Math.max(margin, Math.min(rawTop, maxTop))),
+    };
+  }, []);
+
+  const announceMove = useCallback(
+    (msg: string) => {
+      setAnnouncement(`${accessibleName} ${msg}`);
+      if (announceTimerRef.current !== null) {
+        window.clearTimeout(announceTimerRef.current);
+      }
+      announceTimerRef.current = window.setTimeout(() => {
+        setAnnouncement("");
+        announceTimerRef.current = null;
+      }, 1000);
+    },
+    [accessibleName]
+  );
+
+  useEffect(() => {
+    if (pos === null || typeof window === "undefined") return;
+    const onResize = () => {
+      setPos((prev) => (prev ? clampPosition(prev.left, prev.top) : prev));
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [pos, clampPosition]);
+
+  useEffect(() => {
+    return () => {
+      if (announceTimerRef.current !== null) {
+        window.clearTimeout(announceTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const targetEl = e.target as Element | null;
+    const interactive = targetEl?.closest("button, input, select, textarea, a");
+    if (interactive && !interactive.hasAttribute("data-drag-handle")) {
+      return;
+    }
+    if (
+      !dragEverywhere &&
+      !targetEl?.closest("[data-drag-zone='true'], [data-drag-handle='true']")
+    ) {
+      return;
+    }
+    const el = boxRef.current;
+    if (!el) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = el.getBoundingClientRect();
+    dragOriginRef.current = {
+      offsetX: e.clientX - rect.left,
+      offsetY: e.clientY - rect.top,
+    };
+    setDragging(true);
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture is unsupported
+    }
+  };
+
+  const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const origin = dragOriginRef.current;
+    const el = boxRef.current;
+    if (!origin || !el) return;
+    if (
+      typeof el.hasPointerCapture === "function" &&
+      !el.hasPointerCapture(e.pointerId)
+    ) {
+      return;
+    }
+    setPos(
+      clampPosition(e.clientX - origin.offsetX, e.clientY - origin.offsetY)
+    );
+  };
+
+  const endDrag = () => {
+    if (dragOriginRef.current) {
+      dragOriginRef.current = null;
+      setDragging(false);
+    }
+  };
+
+  const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const targetEl = e.target as Element | null;
+    if (!targetEl?.closest("[data-drag-handle='true']")) return;
+    const step = 16;
+    let dx = 0;
+    let dy = 0;
+    let dirLabel = "";
+    if (e.key === "ArrowLeft") {
+      dx = -step;
+      dirLabel = "moved left";
+    } else if (e.key === "ArrowRight") {
+      dx = step;
+      dirLabel = "moved right";
+    } else if (e.key === "ArrowUp") {
+      dy = -step;
+      dirLabel = "moved up";
+    } else if (e.key === "ArrowDown") {
+      dy = step;
+      dirLabel = "moved down";
+    } else {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    const el = boxRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    setPos(clampPosition(rect.left + dx, rect.top + dy));
+    announceMove(dirLabel);
+  };
+
+  const resolvedAnchor = pos ?? initialAnchor ?? null;
+  const cursorStyle = dragEverywhere
+    ? dragging
+      ? "grabbing"
+      : "grab"
+    : undefined;
+
+  return (
+    <div
+      ref={boxRef}
+      role={role}
+      aria-live={ariaLive}
+      aria-modal={ariaModal}
+      aria-labelledby={ariaLabelledBy}
+      data-drag-handle={dragEverywhere ? "true" : undefined}
+      data-dragging={dragging ? "true" : "false"}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
+      onLostPointerCapture={endDrag}
+      onKeyDown={handleKeyDown}
+      style={
+        resolvedAnchor
+          ? {
+              left: `${resolvedAnchor.left}px`,
+              top: `${resolvedAnchor.top}px`,
+              ...(dragEverywhere
+                ? {
+                    touchAction: "none",
+                    WebkitUserSelect: "none",
+                    userSelect: "none",
+                    cursor: cursorStyle,
+                  }
+                : {}),
+            }
+          : dragEverywhere
+          ? {
+              touchAction: "none",
+              WebkitUserSelect: "none",
+              userSelect: "none",
+              cursor: cursorStyle,
+            }
+          : undefined
+      }
+      className={`${className} ${resolvedAnchor ? "" : defaultClassName}`}
+    >
+      <div className="sr-only" aria-live="polite">
+        {announcement}
+      </div>
+      {children}
+    </div>
+  );
 }
 
 export function FeedbackWidget() {
@@ -1880,6 +2100,14 @@ export function FeedbackWidget() {
           body.feedback-inspecting [data-feedback-ignore="true"] * {
             cursor: pointer !important;
           }
+          body.feedback-inspecting [data-feedback-ignore="true"] [data-drag-handle="true"],
+          body.feedback-inspecting [data-feedback-ignore="true"] [data-drag-handle="true"] * {
+            cursor: grab !important;
+          }
+          body.feedback-inspecting [data-feedback-ignore="true"] [data-dragging="true"],
+          body.feedback-inspecting [data-feedback-ignore="true"] [data-dragging="true"] * {
+            cursor: grabbing !important;
+          }
         `}</style>
       )}
 
@@ -1935,13 +2163,31 @@ export function FeedbackWidget() {
         </div>
       )}
 
-      {/* Inspect Mode HUD */}
+      {/* Inspect Mode HUD (draggable so nothing behind top center stays hidden) */}
       {inspecting && (
-        <div
+        <DraggableSurface
+          accessibleName="Pin Mode bar"
+          dragEverywhere
           role="status"
-          aria-live="polite"
-          className="pointer-events-auto fixed left-1/2 top-4 z-[70] flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-3 rounded-full border border-[#d6cbbd] bg-[#1c1917] px-4 py-2 text-xs text-[#faf8f5] shadow-xl"
+          ariaLive="polite"
+          defaultClassName="left-1/2 top-4 -translate-x-1/2"
+          className="pointer-events-auto fixed z-[70] flex max-w-[calc(100vw-2rem)] items-center gap-2.5 rounded-full border border-[#d6cbbd] bg-[#1c1917] px-3 py-2 text-xs text-[#faf8f5] shadow-xl"
         >
+          <button
+            type="button"
+            data-drag-handle="true"
+            aria-label="Pin Mode bar handle. Drag or use arrow keys to move."
+            title="Drag or use arrow keys to move"
+            style={{
+              touchAction: "none",
+              WebkitUserSelect: "none",
+              userSelect: "none",
+              cursor: "grab",
+            }}
+            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[#a8a29e] hover:bg-white/10 hover:text-white"
+          >
+            <GripVertical className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
           <Crosshair className="h-3.5 w-3.5 shrink-0 text-[#fdba74]" />
           <span className="truncate font-medium">
             Pin Mode · Click an element or empty space ·{" "}
@@ -1961,16 +2207,34 @@ export function FeedbackWidget() {
             <X className="h-3 w-3" />
             Exit
           </button>
-        </div>
+        </DraggableSurface>
       )}
 
-      {/* Live Glitch Recorder HUD */}
+      {/* Live Glitch Recorder HUD (draggable) */}
       {glitchActive && (
-        <div
+        <DraggableSurface
+          accessibleName="Glitch Recorder bar"
+          dragEverywhere
           role="status"
-          aria-live="polite"
-          className="pointer-events-auto fixed left-1/2 top-4 z-[72] flex max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-wrap items-center gap-2 rounded-full border border-rose-400/50 bg-[#1c1917] px-3.5 py-2 text-xs text-[#faf8f5] shadow-xl"
+          ariaLive="polite"
+          defaultClassName="left-1/2 top-4 -translate-x-1/2"
+          className="pointer-events-auto fixed z-[72] flex max-w-[calc(100vw-2rem)] flex-wrap items-center gap-2 rounded-full border border-rose-400/50 bg-[#1c1917] px-3 py-2 text-xs text-[#faf8f5] shadow-xl"
         >
+          <button
+            type="button"
+            data-drag-handle="true"
+            aria-label="Glitch Recorder bar handle. Drag or use arrow keys to move."
+            title="Drag or use arrow keys to move"
+            style={{
+              touchAction: "none",
+              WebkitUserSelect: "none",
+              userSelect: "none",
+              cursor: "grab",
+            }}
+            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-rose-300/80 hover:bg-white/10 hover:text-white"
+          >
+            <GripVertical className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
           <span className="inline-flex items-center gap-1.5 font-semibold text-rose-300">
             <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
             Recording Glitch
@@ -2008,29 +2272,50 @@ export function FeedbackWidget() {
           >
             <X className="h-3.5 w-3.5" />
           </button>
-        </div>
+        </DraggableSurface>
       )}
 
-      {/* Composer Popover (anchored inside viewport for pins, bottom-right/center for session note) */}
+      {/* Composer Popover (anchored inside viewport for pins, draggable from header) */}
       {panel === "composer" && pinnedTarget && (
-        <div
-          role="dialog"
-          aria-modal="false"
-          aria-labelledby={headingId}
-          className={`pointer-events-auto fixed z-[75] w-[min(368px,calc(100vw-2rem))] rounded-2xl border border-[#e5dfd5] bg-[#faf8f5] shadow-2xl shadow-[#1c1917]/20 ${
-            popoverAnchor ? "" : "bottom-16 right-5"
+        <DraggableSurface
+          key={`${pinnedTarget.targetKind}-${popoverAnchor?.left ?? "d"}-${
+            popoverAnchor?.top ?? "d"
           }`}
-          style={
-            popoverAnchor
-              ? {
-                  left: `${popoverAnchor.left}px`,
-                  top: `${popoverAnchor.top}px`,
-                }
-              : undefined
-          }
+          accessibleName="Feedback composer"
+          role="dialog"
+          ariaModal={false}
+          ariaLabelledBy={headingId}
+          initialAnchor={popoverAnchor}
+          defaultClassName="bottom-16 right-5"
+          className="pointer-events-auto fixed z-[75] w-[min(368px,calc(100vw-2rem))] rounded-2xl border border-[#e5dfd5] bg-[#faf8f5] shadow-2xl shadow-[#1c1917]/20"
         >
-          <div className="flex items-start justify-between gap-2 border-b border-[#e5dfd5] bg-white px-4 py-3 rounded-t-2xl">
-            <div className="min-w-0">
+          <div
+            data-drag-zone="true"
+            style={{
+              touchAction: "none",
+              WebkitUserSelect: "none",
+              userSelect: "none",
+              cursor: "grab",
+            }}
+            className="flex items-start justify-between gap-2 rounded-t-2xl border-b border-[#e5dfd5] bg-white px-4 py-3"
+          >
+            <div className="flex min-w-0 items-start gap-1.5">
+              <button
+                type="button"
+                data-drag-handle="true"
+                aria-label="Feedback composer handle. Drag or use arrow keys to move."
+                title="Drag or use arrow keys to move"
+                style={{
+                  touchAction: "none",
+                  WebkitUserSelect: "none",
+                  userSelect: "none",
+                  cursor: "grab",
+                }}
+                className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[#a8a29e] hover:bg-[#f3efe9] hover:text-[#57534e]"
+              >
+                <GripVertical className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <div className="min-w-0">
               <div className="flex items-center gap-1.5">
                 <span
                   className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
@@ -2072,6 +2357,7 @@ export function FeedbackWidget() {
                 </p>
               )}
             </div>
+            </div>
             <button
               type="button"
               onClick={() => {
@@ -2079,7 +2365,7 @@ export function FeedbackWidget() {
                 setPanel("closed");
               }}
               aria-label="Close feedback composer"
-              className="rounded-lg p-1 text-[#78716c] hover:bg-[#f3efe9] hover:text-[#1c1917]"
+              className="shrink-0 rounded-lg p-1 text-[#78716c] hover:bg-[#f3efe9] hover:text-[#1c1917]"
             >
               <X className="h-4 w-4" />
             </button>
@@ -2258,19 +2544,46 @@ export function FeedbackWidget() {
               </span>
             </button>
           </div>
-        </div>
+        </DraggableSurface>
       )}
 
-      {/* Glitch Combo Composer */}
+      {/* Glitch Combo Composer (draggable from header) */}
       {panel === "glitch_composer" && (
-        <div
+        <DraggableSurface
+          accessibleName="Glitch composer"
           role="dialog"
-          aria-modal="false"
-          aria-labelledby={glitchHeadingId}
-          className="pointer-events-auto fixed bottom-16 right-5 z-[75] max-h-[min(560px,calc(100dvh-6rem))] w-[min(410px,calc(100vw-2rem))] overflow-y-auto rounded-2xl border border-rose-200 bg-[#faf8f5] shadow-2xl shadow-[#1c1917]/20"
+          ariaModal={false}
+          ariaLabelledBy={glitchHeadingId}
+          defaultClassName="bottom-16 right-5"
+          className="pointer-events-auto fixed z-[75] max-h-[min(560px,calc(100dvh-6rem))] w-[min(410px,calc(100vw-2rem))] overflow-y-auto rounded-2xl border border-rose-200 bg-[#faf8f5] shadow-2xl shadow-[#1c1917]/20"
         >
-          <div className="flex items-start justify-between gap-2 rounded-t-2xl border-b border-rose-200/80 bg-white px-4 py-3">
-            <div className="min-w-0">
+          <div
+            data-drag-zone="true"
+            style={{
+              touchAction: "none",
+              WebkitUserSelect: "none",
+              userSelect: "none",
+              cursor: "grab",
+            }}
+            className="flex items-start justify-between gap-2 rounded-t-2xl border-b border-rose-200/80 bg-white px-4 py-3"
+          >
+            <div className="flex min-w-0 items-start gap-1.5">
+              <button
+                type="button"
+                data-drag-handle="true"
+                aria-label="Glitch composer handle. Drag or use arrow keys to move."
+                title="Drag or use arrow keys to move"
+                style={{
+                  touchAction: "none",
+                  WebkitUserSelect: "none",
+                  userSelect: "none",
+                  cursor: "grab",
+                }}
+                className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[#a8a29e] hover:bg-[#f3efe9] hover:text-[#57534e]"
+              >
+                <GripVertical className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-rose-800">
                   <Bug className="h-2.5 w-2.5" />
@@ -2293,6 +2606,7 @@ export function FeedbackWidget() {
                 Combination &rarr; Unintended Consequence
               </h2>
             </div>
+            </div>
             <button
               type="button"
               onClick={() => {
@@ -2300,7 +2614,7 @@ export function FeedbackWidget() {
                 setPanel("closed");
               }}
               aria-label="Discard glitch report"
-              className="rounded-lg p-1 text-[#78716c] hover:bg-[#f3efe9] hover:text-[#1c1917]"
+              className="shrink-0 rounded-lg p-1 text-[#78716c] hover:bg-[#f3efe9] hover:text-[#1c1917]"
             >
               <X className="h-4 w-4" />
             </button>
@@ -2485,7 +2799,7 @@ export function FeedbackWidget() {
               </button>
             </div>
           </div>
-        </div>
+        </DraggableSurface>
       )}
 
       {/* Compact Popover Menu */}

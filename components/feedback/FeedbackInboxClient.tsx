@@ -12,6 +12,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowLeft,
+  Bug,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -34,6 +35,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { GLITCH_FEATURE_KEY } from "@/lib/feedback/types";
 
 type FeedbackMark = "clear" | "confusing" | "missing_needed" | "unwanted";
 type FeedbackTargetKind = "element" | "empty_space" | "session";
@@ -46,7 +48,7 @@ type FeedbackItemStatus =
   | "dismissed";
 
 interface FeedbackInteractionEvent {
-  type: "route" | "click" | "error" | "api_error" | "mark";
+  type: "route" | "click" | "error" | "api_error" | "mark" | "glitch" | "state";
   label: string;
   route: string;
   ts: string;
@@ -314,7 +316,9 @@ export function FeedbackInboxClient() {
   const [refreshing, setRefreshing] = useState(false);
 
   // Filters
-  const [markFilter, setMarkFilter] = useState<FeedbackMark | "all">("all");
+  const [markFilter, setMarkFilter] = useState<FeedbackMark | "glitch" | "all">(
+    "all"
+  );
   const [statusFilter, setStatusFilter] = useState<FeedbackItemStatus | "all">(
     "all"
   );
@@ -464,26 +468,33 @@ export function FeedbackInboxClient() {
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return items.filter((item) => {
-      if (markFilter !== "all" && item.element_mark !== markFilter) return false;
-      if (statusFilter !== "all" && item.status !== statusFilter) return false;
-      if (routeFilter !== "all" && item.route !== routeFilter) return false;
-      if (q) {
-        const hay = [
-          item.element_label,
-          item.element_selector,
-          item.route,
-          item.note,
-          item.owner_note,
-          item.author_name,
-          item.author_email,
-          item.feature_key,
-        ]
-          .filter(Boolean)
-          .join(" ")
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
+      if (
+        markFilter === "all" ||
+        (markFilter === "glitch"
+          ? item.feature_key === "glitch_recording"
+          : item.element_mark === markFilter)
+      ) {
+        if (statusFilter !== "all" && item.status !== statusFilter) return false;
+        if (routeFilter !== "all" && item.route !== routeFilter) return false;
+        if (q) {
+          const hay = [
+            item.element_label,
+            item.element_selector,
+            item.route,
+            item.note,
+            item.owner_note,
+            item.author_name,
+            item.author_email,
+            item.feature_key,
+          ]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
       }
-      return true;
+      return false;
     });
   }, [items, markFilter, statusFilter, routeFilter, searchQuery]);
 
@@ -1078,6 +1089,18 @@ export function FeedbackInboxClient() {
                 </button>
               );
             })}
+            <button
+              type="button"
+              onClick={() => setMarkFilter("glitch")}
+              className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition ${
+                markFilter === "glitch"
+                  ? "border-rose-700 bg-rose-700 text-white"
+                  : "border-rose-200 bg-rose-50/70 text-rose-800 hover:bg-rose-100"
+              }`}
+            >
+              <Bug className="h-3 w-3" />
+              Glitch Combos
+            </button>
           </div>
 
           <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-[180px_220px_minmax(0,1fr)_auto]">
@@ -1216,6 +1239,13 @@ export function FeedbackInboxClient() {
                               <MarkIcon className="h-3 w-3" />
                               {markMeta.label}
                             </span>
+
+                            {item.feature_key === GLITCH_FEATURE_KEY && (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-rose-300 bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-800">
+                                <Bug className="h-3 w-3" />
+                                Glitch Combo
+                              </span>
+                            )}
 
                             <span className="inline-flex items-center gap-1 rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-2 py-0.5 text-[11px] font-medium text-[#57534e]">
                               {item.target_kind === "empty_space" ? (

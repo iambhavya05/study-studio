@@ -6,15 +6,20 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   Activity,
+  AlertTriangle,
+  Bug,
   Check,
   CheckCircle2,
   Crosshair,
+  Flag,
   HelpCircle,
   Inbox,
   ListChecks,
@@ -24,11 +29,13 @@ import {
   PlusCircle,
   RefreshCw,
   Send,
+  Square,
   SquareDashed,
   StickyNote,
   Trash2,
   X,
 } from "lucide-react";
+import { GLITCH_FEATURE_KEY } from "@/lib/feedback/types";
 
 type FeedbackMark = "clear" | "confusing" | "missing_needed" | "unwanted";
 type FeedbackTargetKind = "element" | "empty_space" | "session";
@@ -41,7 +48,7 @@ type FeedbackItemStatus =
   | "dismissed";
 
 interface FeedbackInteractionEvent {
-  type: "route" | "click" | "error" | "api_error" | "mark";
+  type: "route" | "click" | "error" | "api_error" | "mark" | "glitch" | "state";
   label: string;
   route: string;
   ts: string;
@@ -98,11 +105,21 @@ interface HoverPreview {
   rect: { left: number; top: number; width: number; height: number };
 }
 
-type WidgetPanel = "closed" | "menu" | "composer" | "mine";
+type WidgetPanel = "closed" | "menu" | "composer" | "glitch_composer" | "mine";
+
+interface GlitchRecordingStorage {
+  active: boolean;
+  startedAtMs: number;
+  steps: FeedbackInteractionEvent[];
+  anomalyCount: number;
+  primarySelector: string | null;
+}
 
 const MAX_EVENTS = 40;
+const MAX_GLITCH_STEPS = 50;
 const MAX_LABEL_LEN = 60;
 const SESSION_STORAGE_KEY = "study_studio_feedback_session_id";
+const GLITCH_STORAGE_KEY = "study_studio_glitch_recording_v1";
 const EMPTY_SPACE_MIN_AREA = 25000;
 const EMPTY_SPACE_MAX_DIRECT_TEXT = 20;
 const STRUCTURAL_TAGS = new Set([
@@ -504,11 +521,123 @@ function formatShortTime(iso: string): string {
   });
 }
 
+function findTopmostOpenModalDialog(): HTMLDialogElement | null {
+  if (typeof document === "undefined") return null;
+  const dialogs = Array.from(document.querySelectorAll("dialog[open]"));
+  const modals = dialogs.filter((node): node is HTMLDialogElement => {
+    if (!(node instanceof HTMLDialogElement)) return false;
+    try {
+      return node.matches(":modal");
+    } catch {
+      return node.open;
+    }
+  });
+  return modals.length > 0 ? modals[modals.length - 1] : null;
+}
+
+function getDialogHeadingLabel(dialog: HTMLDialogElement): string {
+  const labelledBy = dialog.getAttribute("aria-labelledby");
+  if (labelledBy) {
+    const heading = document.getElementById(labelledBy);
+    if (heading?.textContent) {
+      return sanitizeText(heading.textContent, 50);
+    }
+  }
+  const ariaLabel = dialog.getAttribute("aria-label");
+  if (ariaLabel) return sanitizeText(ariaLabel, 50);
+  const firstHeading = dialog.querySelector("h1,h2,h3");
+  if (firstHeading?.textContent) {
+    return sanitizeText(firstHeading.textContent, 50);
+  }
+  return "modal dialog";
+}
+
+function loadGlitchStorage(): GlitchRecordingStorage | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(GLITCH_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<GlitchRecordingStorage>;
+    if (!parsed || !Array.isArray(parsed.steps)) return null;
+    return {
+      active: Boolean(parsed.active),
+      startedAtMs:
+        typeof parsed.startedAtMs === "number" ? parsed.startedAtMs : Date.now(),
+      steps: parsed.steps.slice(-MAX_GLITCH_STEPS),
+      anomalyCount:
+        typeof parsed.anomalyCount === "number" ? parsed.anomalyCount : 0,
+      primarySelector:
+        typeof parsed.primarySelector === "string"
+          ? parsed.primarySelector
+          : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveGlitchStorage(state: GlitchRecordingStorage | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (!state) {
+      window.sessionStorage.removeItem(GLITCH_STORAGE_KEY);
+    } else {
+      window.sessionStorage.setItem(GLITCH_STORAGE_KEY, JSON.stringify(state));
+    }
+  } catch {
+    // Ignore private-mode / quota errors.
+  }
+}
+
+function buildComboSummaryFromSteps(steps: FeedbackInteractionEvent[]): string {
+  const actions = steps
+    .filter(
+      (s) => s.type === "click" || s.type === "state" || s.type === "route"
+    )
+    .slice(-5)
+    .map((s) => s.label);
+  return actions.length > 0 ? actions.join(" -> ") : "";
+}
+
+function buildAutoConsequenceSummary(steps: FeedbackInteractionEvent[]): string {
+  const anomalies = steps.filter(
+    (s) => s.type === "glitch" || s.type === "error" || s.type === "api_error"
+  );
+  if (anomalies.length === 0) return "";
+  return anomalies
+    .slice(-3)
+    .map((s) => s.label)
+    .join("; ");
+}
+
 export function FeedbackWidget() {
   const pathname = usePathname();
   const suppressed = isSuppressedPath(pathname);
   const noteInputId = useId();
   const headingId = useId();
+  const glitchComboInputId = useId();
+  const glitchConsequenceInputId = useId();
+  const glitchHeadingId = useId();
+
+  const [portalTarget, setPortalTarget] = useState<HTMLElement | null>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
+  const portalHostRef = useRef<HTMLDivElement | null>(null);
+
+  const [glitchActive, setGlitchActive] = useState(false);
+  const [glitchSteps, setGlitchSteps] = useState<FeedbackInteractionEvent[]>(
+    []
+  );
+  const [glitchAnomalyCount, setGlitchAnomalyCount] = useState(0);
+  const [glitchDurationSec, setGlitchDurationSec] = useState(0);
+  const [glitchComboText, setGlitchComboText] = useState("");
+  const [glitchConsequenceText, setGlitchConsequenceText] = useState("");
+  const [glitchMark, setGlitchMark] = useState<FeedbackMark>("confusing");
+  const [glitchSeverity, setGlitchSeverity] =
+    useState<FeedbackSeverity>("high");
+  const [glitchTimelineExpanded, setGlitchTimelineExpanded] = useState(false);
+
+  const glitchStateRef = useRef<GlitchRecordingStorage | null>(null);
+  const lastBlurAtMsRef = useRef<number>(0);
 
   const [authState, setAuthState] = useState<"checking" | "ready" | "hidden">(
     "checking"
@@ -582,6 +711,48 @@ export function FeedbackWidget() {
     };
   }, []);
 
+  const appendGlitchStep = useCallback(
+    (
+      step: Omit<FeedbackInteractionEvent, "ts" | "route"> & {
+        route?: string;
+      },
+      options?: { isAnomaly?: boolean; selector?: string | null }
+    ) => {
+      const current = glitchStateRef.current;
+      if (!current || !current.active) return;
+
+      const offsetMs = Math.max(0, Date.now() - current.startedAtMs);
+      const offsetLabel = `+${(offsetMs / 1000).toFixed(1)}s`;
+      const nextStep: FeedbackInteractionEvent = {
+        type: step.type,
+        label: sanitizeText(step.label, 120),
+        route: sanitizeRouteOrPath(step.route ?? pathRef.current),
+        ts: new Date().toISOString(),
+        meta: {
+          ...(step.meta ?? {}),
+          offset: offsetLabel,
+        },
+      };
+
+      const nextSteps = [...current.steps, nextStep].slice(-MAX_GLITCH_STEPS);
+      const nextAnomalies = current.anomalyCount + (options?.isAnomaly ? 1 : 0);
+      const nextSelector = current.primarySelector || options?.selector || null;
+
+      const updated: GlitchRecordingStorage = {
+        active: true,
+        startedAtMs: current.startedAtMs,
+        steps: nextSteps,
+        anomalyCount: nextAnomalies,
+        primarySelector: nextSelector,
+      };
+      glitchStateRef.current = updated;
+      saveGlitchStorage(updated);
+      setGlitchSteps(nextSteps);
+      setGlitchAnomalyCount(nextAnomalies);
+    },
+    []
+  );
+
   const recordEvent = useCallback(
     (
       event: Omit<FeedbackInteractionEvent, "ts" | "route"> & {
@@ -598,15 +769,126 @@ export function FeedbackWidget() {
       const next = [...eventsRef.current, nextEvent].slice(-MAX_EVENTS);
       eventsRef.current = next;
       setEventCount(next.length);
+
+      if (
+        glitchStateRef.current?.active &&
+        (event.type === "route" ||
+          event.type === "error" ||
+          event.type === "api_error")
+      ) {
+        appendGlitchStep(event, {
+          isAnomaly: event.type === "error" || event.type === "api_error",
+        });
+      }
     },
-    []
+    [appendGlitchStep]
   );
 
-  // Initialize session ID lazily on client.
+  // Initialize session ID & any active glitch recording lazily on client.
   useEffect(() => {
     if (typeof window === "undefined") return;
     sessionIdRef.current = getOrCreateSessionId();
+    const saved = loadGlitchStorage();
+    if (saved && saved.active) {
+      glitchStateRef.current = saved;
+      void Promise.resolve().then(() => {
+        setGlitchActive(true);
+        setGlitchSteps(saved.steps);
+        setGlitchAnomalyCount(saved.anomalyCount);
+        setGlitchDurationSec(0);
+      });
+    }
   }, []);
+
+  // Track topmost open <dialog> modal so Feedback stays inside the active non-inert layer.
+  useEffect(() => {
+    if (suppressed || authState !== "ready" || typeof document === "undefined") {
+      return;
+    }
+
+    const syncPortalHost = () => {
+      const modal = findTopmostOpenModalDialog();
+      if (modal) {
+        let host = portalHostRef.current;
+        if (!host) {
+          host = document.createElement("div");
+          host.setAttribute("data-feedback-portal-host", "true");
+          host.setAttribute("data-feedback-ignore", "true");
+          portalHostRef.current = host;
+        }
+        if (host.parentElement !== modal) {
+          modal.appendChild(host);
+        }
+        setPortalTarget((prev) => (prev === host ? prev : host));
+      } else {
+        if (portalHostRef.current?.parentElement) {
+          portalHostRef.current.remove();
+        }
+        setPortalTarget((prev) => (prev === null ? prev : null));
+      }
+    };
+
+    syncPortalHost();
+
+    const observer = new MutationObserver(() => {
+      syncPortalHost();
+    });
+    observer.observe(document.documentElement, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["open"],
+    });
+
+    return () => {
+      observer.disconnect();
+      if (portalHostRef.current?.parentElement) {
+        portalHostRef.current.remove();
+      }
+    };
+  }, [suppressed, authState]);
+
+  // Promote Feedback overlay into the browser Top Layer above modals and sticky chrome.
+  useLayoutEffect(() => {
+    if (suppressed || authState !== "ready") return;
+    const el = overlayRef.current;
+    if (!el || typeof el.showPopover !== "function") return;
+
+    el.setAttribute("popover", "manual");
+
+    const ensureTopLayer = () => {
+      try {
+        if (el.matches(":popover-open")) {
+          el.hidePopover();
+        }
+        el.showPopover();
+      } catch {
+        // Ignore transient DOM detachment races.
+      }
+    };
+
+    ensureTopLayer();
+
+    const onToggle = (e: Event) => {
+      const toggleEvt = e as ToggleEvent;
+      if (toggleEvt.newState === "closed" && el.isConnected) {
+        window.requestAnimationFrame(() => {
+          try {
+            if (el.isConnected && !el.matches(":popover-open")) {
+              el.showPopover();
+            }
+          } catch {
+            // Ignore
+          }
+        });
+      }
+    };
+    el.addEventListener("toggle", onToggle);
+
+    return () => {
+      el.removeEventListener("toggle", onToggle);
+    };
+  }, [portalTarget, suppressed, authState]);
 
   // Load caller feedback metadata & detect 401/owner status.
   const refreshMetadata = useCallback(
@@ -815,6 +1097,553 @@ export function FeedbackWidget() {
     setPanel("composer");
   }, []);
 
+  const resetGlitchDraft = useCallback(() => {
+    glitchStateRef.current = null;
+    saveGlitchStorage(null);
+    setGlitchActive(false);
+    setGlitchSteps([]);
+    setGlitchAnomalyCount(0);
+    setGlitchDurationSec(0);
+    setGlitchComboText("");
+    setGlitchConsequenceText("");
+    setGlitchMark("confusing");
+    setGlitchSeverity("high");
+    setGlitchTimelineExpanded(false);
+    setSubmitError(null);
+  }, []);
+
+  const checkOpenDialogAnomalies = useCallback(() => {
+    if (typeof document === "undefined" || !glitchStateRef.current?.active) {
+      return;
+    }
+    const openDialogs = Array.from(document.querySelectorAll("dialog[open]"));
+    for (const node of openDialogs) {
+      if (!(node instanceof HTMLDialogElement)) continue;
+      const heading = getDialogHeadingLabel(node);
+      const rect = node.getBoundingClientRect();
+      if (node.scrollTop > 2) {
+        appendGlitchStep(
+          {
+            type: "glitch",
+            label: `Anomaly: "${heading}" scrolled internally (scrollTop=${Math.round(
+              node.scrollTop
+            )}px)`,
+          },
+          { isAnomaly: true }
+        );
+      } else if (rect.top < -2) {
+        appendGlitchStep(
+          {
+            type: "glitch",
+            label: `Anomaly: "${heading}" header clipped above viewport (top=${Math.round(
+              rect.top
+            )}px)`,
+          },
+          { isAnomaly: true }
+        );
+      }
+    }
+  }, [appendGlitchStep]);
+
+  const startGlitchRecording = useCallback(() => {
+    setInspecting(false);
+    setHoverPreview(null);
+    resetComposer();
+    setGlitchComboText("");
+    setGlitchConsequenceText("");
+    setGlitchMark("confusing");
+    setGlitchSeverity("high");
+    setGlitchTimelineExpanded(false);
+    setSubmitError(null);
+    setPanel("closed");
+
+    const nowMs = Date.now();
+    const openDialogCount =
+      typeof document !== "undefined"
+        ? document.querySelectorAll("dialog[open]").length
+        : 0;
+    const initStep: FeedbackInteractionEvent = {
+      type: "state",
+      label: `Started glitch recording on ${sanitizeRouteOrPath(
+        pathRef.current
+      )}${openDialogCount > 0 ? ` (${openDialogCount} modal open)` : ""}`,
+      route: sanitizeRouteOrPath(pathRef.current),
+      ts: new Date(nowMs).toISOString(),
+      meta: { offset: "+0.0s" },
+    };
+
+    const initial: GlitchRecordingStorage = {
+      active: true,
+      startedAtMs: nowMs,
+      steps: [initStep],
+      anomalyCount: 0,
+      primarySelector: null,
+    };
+    glitchStateRef.current = initial;
+    saveGlitchStorage(initial);
+    setGlitchDurationSec(0);
+    setGlitchSteps([initStep]);
+    setGlitchAnomalyCount(0);
+    setGlitchActive(true);
+    showToast("Recording glitch — reproduce the combo now");
+  }, [resetComposer, showToast]);
+
+  const markGlitchMoment = useCallback(() => {
+    if (!glitchStateRef.current?.active) return;
+    checkOpenDialogAnomalies();
+    appendGlitchStep(
+      {
+        type: "glitch",
+        label: `Tester marked unintended consequence @ ${sanitizeRouteOrPath(
+          pathRef.current
+        )}`,
+      },
+      { isAnomaly: true }
+    );
+    showToast("Marked unintended consequence moment");
+  }, [appendGlitchStep, checkOpenDialogAnomalies, showToast]);
+
+  const finishGlitchRecording = useCallback(() => {
+    checkOpenDialogAnomalies();
+    const current = glitchStateRef.current;
+    const capturedSteps = current?.steps ?? [];
+    const stopped: GlitchRecordingStorage | null = current
+      ? { ...current, active: false }
+      : null;
+    glitchStateRef.current = stopped;
+    saveGlitchStorage(null);
+    setGlitchActive(false);
+    setGlitchDurationSec(
+      current?.startedAtMs
+        ? Math.max(1, Math.round((Date.now() - current.startedAtMs) / 1000))
+        : 0
+    );
+
+    if (!glitchComboText.trim()) {
+      setGlitchComboText(buildComboSummaryFromSteps(capturedSteps));
+    }
+    if (!glitchConsequenceText.trim()) {
+      const autoCons = buildAutoConsequenceSummary(capturedSteps);
+      if (autoCons) setGlitchConsequenceText(autoCons);
+    }
+    setSubmitError(null);
+    setPanel("glitch_composer");
+  }, [checkOpenDialogAnomalies, glitchComboText, glitchConsequenceText]);
+
+  // Capture combination steps & anomalies while Glitch Recorder is active.
+  useEffect(() => {
+    if (
+      !glitchActive ||
+      suppressed ||
+      authState !== "ready" ||
+      typeof window === "undefined"
+    ) {
+      return;
+    }
+
+    let trackedModals = new Map<HTMLDialogElement, string>();
+    for (const node of document.querySelectorAll("dialog[open]")) {
+      if (node instanceof HTMLDialogElement) {
+        trackedModals.set(node, getDialogHeadingLabel(node));
+      }
+    }
+
+    const onClickCapture = (e: MouseEvent) => {
+      const target = e.target as Element | null;
+      if (!target || typeof target.closest !== "function") return;
+      if (target.closest("[data-feedback-ignore='true']")) return;
+
+      const interactive = target.closest(INTERACTIVE_SELECTOR) ?? target;
+      const tag = interactive.tagName.toLowerCase();
+      const label = getSafeElementLabel(interactive);
+      const selector = buildElementSelector(interactive);
+
+      const isFileTrigger =
+        (interactive instanceof HTMLInputElement &&
+          interactive.type === "file") ||
+        (interactive instanceof HTMLLabelElement &&
+          Boolean(
+            interactive.control instanceof HTMLInputElement &&
+              interactive.control.type === "file"
+          ));
+
+      appendGlitchStep(
+        {
+          type: "click",
+          label: isFileTrigger
+            ? `Clicked file browse (${label})`
+            : `Clicked ${tag}: ${label}`,
+          meta: { tag },
+        },
+        { selector }
+      );
+
+      window.requestAnimationFrame(() => {
+        window.setTimeout(() => {
+          checkOpenDialogAnomalies();
+        }, 60);
+      });
+    };
+
+    const onKeyDownCapture = (e: KeyboardEvent) => {
+      const hasModifier = e.ctrlKey || e.altKey || e.metaKey;
+      const specialKeys = new Set([
+        "Escape",
+        "Enter",
+        "Tab",
+        "Backspace",
+        "ArrowUp",
+        "ArrowDown",
+        "ArrowLeft",
+        "ArrowRight",
+      ]);
+      if (!hasModifier && !specialKeys.has(e.key)) return;
+      if (e.repeat) return;
+
+      const parts: string[] = [];
+      if (e.ctrlKey) parts.push("Ctrl");
+      if (e.altKey) parts.push("Alt");
+      if (e.shiftKey && e.key !== "Shift") parts.push("Shift");
+      if (e.metaKey) parts.push("Meta");
+      parts.push(e.key);
+
+      appendGlitchStep({
+        type: "state",
+        label: `Key combo: ${parts.join("+")}`,
+      });
+    };
+
+    const onChangeCapture = (e: Event) => {
+      const target = e.target as Element | null;
+      if (!target || target.closest?.("[data-feedback-ignore='true']")) return;
+      if (target instanceof HTMLInputElement) {
+        if (target.type === "file") {
+          appendGlitchStep({
+            type: "state",
+            label: "Selected file in OS picker",
+          });
+        } else if (target.type === "checkbox" || target.type === "radio") {
+          appendGlitchStep({
+            type: "state",
+            label: `Toggled ${target.type}: ${getSafeElementLabel(target)}`,
+          });
+        }
+      } else if (target instanceof HTMLSelectElement) {
+        appendGlitchStep({
+          type: "state",
+          label: `Changed select: ${getSafeElementLabel(target)}`,
+        });
+      }
+      window.requestAnimationFrame(() => checkOpenDialogAnomalies());
+    };
+
+    const onScrollCapture = (e: Event) => {
+      const target = e.target;
+      if (target instanceof HTMLDialogElement && target.open) {
+        if (target.scrollTop > 2) {
+          const heading = getDialogHeadingLabel(target);
+          appendGlitchStep(
+            {
+              type: "glitch",
+              label: `Anomaly: "${heading}" container scrolled (scrollTop=${Math.round(
+                target.scrollTop
+              )}px)`,
+            },
+            { isAnomaly: true }
+          );
+        }
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        lastBlurAtMsRef.current = Date.now();
+        appendGlitchStep({
+          type: "state",
+          label: "Browser tab switched / hidden",
+        });
+      } else {
+        appendGlitchStep({
+          type: "state",
+          label: "Returned to browser tab",
+        });
+        window.requestAnimationFrame(() => checkOpenDialogAnomalies());
+      }
+    };
+
+    const onWindowBlur = () => {
+      lastBlurAtMsRef.current = Date.now();
+      appendGlitchStep({
+        type: "state",
+        label: "Window lost focus (tab/OS dialog switch)",
+      });
+    };
+
+    const onWindowFocus = () => {
+      appendGlitchStep({
+        type: "state",
+        label: "Window regained focus",
+      });
+      window.requestAnimationFrame(() => checkOpenDialogAnomalies());
+    };
+
+    const dialogObserver = new MutationObserver(() => {
+      const nextModals = new Map<HTMLDialogElement, string>();
+      for (const node of document.querySelectorAll("dialog[open]")) {
+        if (node instanceof HTMLDialogElement) {
+          nextModals.set(node, getDialogHeadingLabel(node));
+        }
+      }
+
+      for (const [dlg, title] of nextModals.entries()) {
+        if (!trackedModals.has(dlg)) {
+          appendGlitchStep({
+            type: "state",
+            label: `Modal opened: ${title}`,
+          });
+          window.requestAnimationFrame(() => checkOpenDialogAnomalies());
+        }
+      }
+
+      for (const [dlg, title] of trackedModals.entries()) {
+        if (!nextModals.has(dlg)) {
+          const msSinceBlur = Date.now() - lastBlurAtMsRef.current;
+          const closedOnBlur = msSinceBlur >= 0 && msSinceBlur <= 800;
+          appendGlitchStep(
+            {
+              type: closedOnBlur ? "glitch" : "state",
+              label: closedOnBlur
+                ? `Anomaly: Modal "${title}" closed right after focus/tab switch`
+                : `Modal closed: ${title}`,
+            },
+            { isAnomaly: closedOnBlur }
+          );
+        }
+      }
+
+      trackedModals = nextModals;
+    });
+    dialogObserver.observe(document.documentElement, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["open"],
+    });
+
+    let layoutShiftObserver: PerformanceObserver | null = null;
+    if (typeof PerformanceObserver !== "undefined") {
+      try {
+        layoutShiftObserver = new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) {
+            const shift = entry as PerformanceEntry & {
+              value?: number;
+              hadRecentInput?: boolean;
+            };
+            if (!shift.hadRecentInput && (shift.value ?? 0) >= 0.08) {
+              appendGlitchStep(
+                {
+                  type: "glitch",
+                  label: `Anomaly: Unexpected layout shift (CLS +${(
+                    shift.value ?? 0
+                  ).toFixed(2)})`,
+                },
+                { isAnomaly: true }
+              );
+            }
+          }
+        });
+        layoutShiftObserver.observe({
+          type: "layout-shift",
+          buffered: false,
+        } as PerformanceObserverInit);
+      } catch {
+        layoutShiftObserver = null;
+      }
+    }
+
+    window.addEventListener("click", onClickCapture, true);
+    window.addEventListener("keydown", onKeyDownCapture, true);
+    window.addEventListener("change", onChangeCapture, true);
+    document.addEventListener("scroll", onScrollCapture, true);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("focus", onWindowFocus);
+
+    return () => {
+      dialogObserver.disconnect();
+      layoutShiftObserver?.disconnect();
+      window.removeEventListener("click", onClickCapture, true);
+      window.removeEventListener("keydown", onKeyDownCapture, true);
+      window.removeEventListener("change", onChangeCapture, true);
+      document.removeEventListener("scroll", onScrollCapture, true);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("focus", onWindowFocus);
+    };
+  }, [
+    glitchActive,
+    suppressed,
+    authState,
+    appendGlitchStep,
+    checkOpenDialogAnomalies,
+  ]);
+
+  const syncSessionToServer = useCallback(
+    async (silent = true): Promise<string | null> => {
+      const currentId = sessionIdRef.current || getOrCreateSessionId();
+      sessionIdRef.current = currentId;
+      if (!silent) {
+        setSyncingSession(true);
+        setSessionSyncNotice(null);
+      }
+      try {
+        const res = await fetch("/api/feedback/session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: currentId,
+            currentRoute: sanitizeRouteOrPath(pathRef.current),
+            userAgent:
+              typeof navigator !== "undefined"
+                ? navigator.userAgent.slice(0, 200)
+                : undefined,
+            viewportJson: getViewportPayload(),
+            events: eventsRef.current.slice(-MAX_EVENTS),
+          }),
+        });
+        if (!res.ok) {
+          if (!silent) setSessionSyncNotice("Sync failed");
+          return null;
+        }
+        const data = (await res.json()) as {
+          sessionId?: string;
+          eventCount?: number;
+        };
+        if (data.sessionId) {
+          sessionIdRef.current = data.sessionId;
+          persistSessionId(data.sessionId);
+        }
+        if (!silent) {
+          setSessionSyncNotice(
+            `Synced ${data.eventCount ?? eventsRef.current.length} events`
+          );
+          window.setTimeout(() => setSessionSyncNotice(null), 2500);
+        }
+        return data.sessionId ?? currentId;
+      } catch {
+        if (!silent) setSessionSyncNotice("Sync unavailable");
+        return null;
+      } finally {
+        if (!silent) setSyncingSession(false);
+      }
+    },
+    []
+  );
+
+  const handleSubmitGlitch = useCallback(async () => {
+    if (submitting) return;
+    if (!glitchComboText.trim() && !glitchConsequenceText.trim()) {
+      setSubmitError(
+        "Describe either the combination you ran or the unintended consequence."
+      );
+      return;
+    }
+
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      const syncedSessionId = await syncSessionToServer(true);
+      const combo =
+        glitchComboText.trim() ||
+        buildComboSummaryFromSteps(glitchSteps) ||
+        "Recorded interaction combination";
+      const consequence =
+        glitchConsequenceText.trim() ||
+        buildAutoConsequenceSummary(glitchSteps) ||
+        "Unintended UI/state behavior observed";
+
+      const timelineLines = glitchSteps.map((s, idx) => {
+        const offset =
+          typeof s.meta?.offset === "string" ? s.meta.offset : `#${idx + 1}`;
+        return `${idx + 1}. [${offset}] (${s.type}) ${s.label}`;
+      });
+
+      const formattedNote = [
+        `Trigger Combination: ${combo}`,
+        `Unintended Consequence: ${consequence}`,
+        timelineLines.length > 0
+          ? `\nCaptured Sequence (${timelineLines.length} steps):\n${timelineLines.join(
+              "\n"
+            )}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const res = await fetch("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          route: sanitizeRouteOrPath(pathRef.current),
+          elementMark: glitchMark,
+          targetKind: "session",
+          elementLabel: sanitizeText(`Glitch: ${consequence}`, 180),
+          elementSelector: glitchStateRef.current?.primarySelector ?? undefined,
+          featureKey: GLITCH_FEATURE_KEY,
+          note: formattedNote,
+          severity: glitchSeverity,
+          viewportJson: getViewportPayload(),
+          sessionId: syncedSessionId ?? (sessionIdRef.current || undefined),
+          recentEvents: glitchSteps.slice(-MAX_GLITCH_STEPS),
+        }),
+      });
+
+      if (res.status === 401) {
+        setAuthState("hidden");
+        resetGlitchDraft();
+        setPanel("closed");
+        return;
+      }
+      if (!res.ok) {
+        const errPayload = (await res.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        setSubmitError(errPayload?.error || "Could not send glitch report.");
+        return;
+      }
+
+      const data = (await res.json()) as { ownerLabel?: string };
+      const resolvedOwner = data.ownerLabel || ownerLabel;
+      if (data.ownerLabel) setOwnerLabel(data.ownerLabel);
+
+      recordEvent({
+        type: "glitch",
+        label: `Reported glitch: ${sanitizeText(consequence, 60)}`,
+      });
+      resetGlitchDraft();
+      setPanel("closed");
+      showToast(`Glitch sent to ${resolvedOwner}`);
+      void refreshMetadata(false);
+    } catch {
+      setSubmitError("Network error while sending glitch report.");
+    } finally {
+      setSubmitting(false);
+    }
+  }, [
+    submitting,
+    syncSessionToServer,
+    glitchComboText,
+    glitchConsequenceText,
+    glitchSteps,
+    glitchMark,
+    glitchSeverity,
+    ownerLabel,
+    recordEvent,
+    resetGlitchDraft,
+    showToast,
+    refreshMetadata,
+  ]);
+
   const enterInspectMode = useCallback(() => {
     resetComposer();
     setPanel("closed");
@@ -903,14 +1732,17 @@ export function FeedbackWidget() {
     };
   }, [inspecting, suppressed, computePopoverAnchor]);
 
-  // Global Esc shortcut for Pin Mode and popovers.
+  // Global Esc shortcut for Pin Mode and popovers (capture phase so underlying <dialog> stays open).
   useEffect(() => {
     if (!inspecting && panel === "closed") return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
+      e.stopPropagation();
       if (panel === "composer") {
         resetComposer();
+        setPanel("closed");
+      } else if (panel === "glitch_composer") {
         setPanel("closed");
       } else if (inspecting) {
         setInspecting(false);
@@ -919,61 +1751,9 @@ export function FeedbackWidget() {
         setPanel("closed");
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [inspecting, panel, resetComposer]);
-
-  const syncSessionToServer = useCallback(
-    async (silent = true): Promise<string | null> => {
-      const currentId = sessionIdRef.current || getOrCreateSessionId();
-      sessionIdRef.current = currentId;
-      if (!silent) {
-        setSyncingSession(true);
-        setSessionSyncNotice(null);
-      }
-      try {
-        const res = await fetch("/api/feedback/session", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            id: currentId,
-            currentRoute: sanitizeRouteOrPath(pathRef.current),
-            userAgent:
-              typeof navigator !== "undefined"
-                ? navigator.userAgent.slice(0, 200)
-                : undefined,
-            viewportJson: getViewportPayload(),
-            events: eventsRef.current.slice(-MAX_EVENTS),
-          }),
-        });
-        if (!res.ok) {
-          if (!silent) setSessionSyncNotice("Sync failed");
-          return null;
-        }
-        const data = (await res.json()) as {
-          sessionId?: string;
-          eventCount?: number;
-        };
-        if (data.sessionId) {
-          sessionIdRef.current = data.sessionId;
-          persistSessionId(data.sessionId);
-        }
-        if (!silent) {
-          setSessionSyncNotice(
-            `Synced ${data.eventCount ?? eventsRef.current.length} events`
-          );
-          window.setTimeout(() => setSessionSyncNotice(null), 2500);
-        }
-        return data.sessionId ?? currentId;
-      } catch {
-        if (!silent) setSessionSyncNotice("Sync unavailable");
-        return null;
-      } finally {
-        if (!silent) setSyncingSession(false);
-      }
-    },
-    []
-  );
 
   const handleSubmit = useCallback(async () => {
     if (!pinnedTarget || !selectedMark || submitting) return;
@@ -1083,8 +1863,12 @@ export function FeedbackWidget() {
     return null;
   }
 
-  return (
-    <div data-feedback-ignore="true">
+  const overlayUi = (
+    <div
+      ref={overlayRef}
+      data-feedback-ignore="true"
+      className="feedback-top-layer-overlay"
+    >
       {/* Force crisp crosshair cursor across interactive elements while inspecting */}
       {inspecting && (
         <style>{`
@@ -1156,7 +1940,7 @@ export function FeedbackWidget() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed left-1/2 top-4 z-[70] flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-3 rounded-full border border-[#d6cbbd] bg-[#1c1917] px-4 py-2 text-xs text-[#faf8f5] shadow-xl"
+          className="pointer-events-auto fixed left-1/2 top-4 z-[70] flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-3 rounded-full border border-[#d6cbbd] bg-[#1c1917] px-4 py-2 text-xs text-[#faf8f5] shadow-xl"
         >
           <Crosshair className="h-3.5 w-3.5 shrink-0 text-[#fdba74]" />
           <span className="truncate font-medium">
@@ -1180,13 +1964,60 @@ export function FeedbackWidget() {
         </div>
       )}
 
+      {/* Live Glitch Recorder HUD */}
+      {glitchActive && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-auto fixed left-1/2 top-4 z-[72] flex max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-wrap items-center gap-2 rounded-full border border-rose-400/50 bg-[#1c1917] px-3.5 py-2 text-xs text-[#faf8f5] shadow-xl"
+        >
+          <span className="inline-flex items-center gap-1.5 font-semibold text-rose-300">
+            <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
+            Recording Glitch
+          </span>
+          <span className="font-mono text-[11px] text-[#e7e5e4]">
+            {glitchSteps.length} step{glitchSteps.length === 1 ? "" : "s"}
+          </span>
+          {glitchAnomalyCount > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+              <AlertTriangle className="h-3 w-3" />
+              {glitchAnomalyCount} anomaly
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={markGlitchMoment}
+            className="inline-flex items-center gap-1 rounded-full border border-white/20 bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/20"
+          >
+            <Flag className="h-3 w-3 text-amber-300" />
+            Mark Consequence
+          </button>
+          <button
+            type="button"
+            onClick={finishGlitchRecording}
+            className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
+          >
+            <Square className="h-2.5 w-2.5 fill-current" />
+            Finish &amp; Report
+          </button>
+          <button
+            type="button"
+            onClick={resetGlitchDraft}
+            aria-label="Discard glitch recording"
+            className="inline-flex items-center rounded-full p-1 text-[#d6d3d1] hover:bg-white/15 hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Composer Popover (anchored inside viewport for pins, bottom-right/center for session note) */}
       {panel === "composer" && pinnedTarget && (
         <div
           role="dialog"
           aria-modal="false"
           aria-labelledby={headingId}
-          className={`fixed z-[75] w-[min(368px,calc(100vw-2rem))] rounded-2xl border border-[#e5dfd5] bg-[#faf8f5] shadow-2xl shadow-[#1c1917]/20 ${
+          className={`pointer-events-auto fixed z-[75] w-[min(368px,calc(100vw-2rem))] rounded-2xl border border-[#e5dfd5] bg-[#faf8f5] shadow-2xl shadow-[#1c1917]/20 ${
             popoverAnchor ? "" : "bottom-16 right-5"
           }`}
           style={
@@ -1430,12 +2261,239 @@ export function FeedbackWidget() {
         </div>
       )}
 
+      {/* Glitch Combo Composer */}
+      {panel === "glitch_composer" && (
+        <div
+          role="dialog"
+          aria-modal="false"
+          aria-labelledby={glitchHeadingId}
+          className="pointer-events-auto fixed bottom-16 right-5 z-[75] max-h-[min(560px,calc(100dvh-6rem))] w-[min(410px,calc(100vw-2rem))] overflow-y-auto rounded-2xl border border-rose-200 bg-[#faf8f5] shadow-2xl shadow-[#1c1917]/20"
+        >
+          <div className="flex items-start justify-between gap-2 rounded-t-2xl border-b border-rose-200/80 bg-white px-4 py-3">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-rose-800">
+                  <Bug className="h-2.5 w-2.5" />
+                  Glitch Combo Report
+                </span>
+                <span className="rounded-full bg-[#f3efe9] px-2 py-0.5 font-mono text-[10px] text-[#57534e]">
+                  {glitchSteps.length} step{glitchSteps.length === 1 ? "" : "s"}
+                </span>
+                {glitchAnomalyCount > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-800">
+                    <AlertTriangle className="h-2.5 w-2.5" />
+                    {glitchAnomalyCount} anomaly
+                  </span>
+                )}
+              </div>
+              <h2
+                id={glitchHeadingId}
+                className="mt-1 text-sm font-semibold text-[#1c1917]"
+              >
+                Combination &rarr; Unintended Consequence
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                resetGlitchDraft();
+                setPanel("closed");
+              }}
+              aria-label="Discard glitch report"
+              className="rounded-lg p-1 text-[#78716c] hover:bg-[#f3efe9] hover:text-[#1c1917]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="space-y-3 p-4">
+            <div>
+              <label
+                htmlFor={glitchComboInputId}
+                className="mb-1 block text-[11px] font-medium text-[#57534e]"
+              >
+                Trigger Combination (what sequence you ran)
+              </label>
+              <textarea
+                id={glitchComboInputId}
+                rows={2}
+                value={glitchComboText}
+                onChange={(e) => {
+                  setGlitchComboText(e.target.value);
+                  setSubmitError(null);
+                }}
+                placeholder="e.g., Opened wizard modal -> clicked Browse -> switched tab while scouting"
+                maxLength={1200}
+                className="w-full resize-none rounded-xl border border-[#e5dfd5] bg-white px-3 py-2 text-xs text-[#1c1917] placeholder:text-[#a8a29e] focus:border-rose-600 focus:outline-none focus:ring-2 focus:ring-rose-600/15"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor={glitchConsequenceInputId}
+                className="mb-1 block text-[11px] font-medium text-[#57534e]"
+              >
+                Unintended Consequence (what broke or behaved weirdly)
+              </label>
+              <textarea
+                id={glitchConsequenceInputId}
+                rows={2}
+                value={glitchConsequenceText}
+                onChange={(e) => {
+                  setGlitchConsequenceText(e.target.value);
+                  setSubmitError(null);
+                }}
+                placeholder="e.g., Modal header jumped out of view, white blank area appeared, or dialog vanished"
+                maxLength={1500}
+                className="w-full resize-none rounded-xl border border-[#e5dfd5] bg-white px-3 py-2 text-xs text-[#1c1917] placeholder:text-[#a8a29e] focus:border-rose-600 focus:outline-none focus:ring-2 focus:ring-rose-600/15"
+              />
+            </div>
+
+            <div>
+              <p className="mb-1.5 text-[11px] font-medium uppercase tracking-wider text-[#57534e]">
+                Tag this glitch
+              </p>
+              <div className="grid grid-cols-2 gap-1.5">
+                {MARK_OPTIONS.map((opt) => {
+                  const Icon = opt.icon;
+                  const active = glitchMark === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setGlitchMark(opt.value)}
+                      className={`flex items-start gap-2 rounded-xl border px-2.5 py-2 text-left transition ${
+                        active ? opt.activeClass : opt.idleClass
+                      }`}
+                    >
+                      <Icon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span className="min-w-0">
+                        <span className="block text-xs font-semibold leading-tight">
+                          {opt.label}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-[#57534e]">
+                Severity
+              </span>
+              <div
+                role="group"
+                aria-label="Glitch severity"
+                className="inline-flex rounded-lg border border-[#e5dfd5] bg-white p-0.5"
+              >
+                {SEVERITY_OPTIONS.map((opt) => {
+                  const active = glitchSeverity === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setGlitchSeverity(opt.value)}
+                      className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                        active
+                          ? "bg-[#1c1917] text-[#faf8f5]"
+                          : "text-[#57534e] hover:text-[#1c1917]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-[#e5dfd5] bg-[#f3efe9]/65 px-2.5 py-2">
+              <button
+                type="button"
+                onClick={() => setGlitchTimelineExpanded((v) => !v)}
+                className="flex w-full items-center justify-between gap-2 text-left text-[11px] text-[#57534e]"
+              >
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  <Activity className="h-3 w-3 shrink-0 text-rose-700" />
+                  <span className="truncate">
+                    Captured sequence ({glitchSteps.length} steps
+                    {glitchDurationSec > 0 ? ` · ${glitchDurationSec}s` : ""})
+                  </span>
+                </span>
+                <span className="shrink-0 text-[10px] font-medium text-rose-700">
+                  {glitchTimelineExpanded ? "Hide" : "Inspect"}
+                </span>
+              </button>
+              {glitchTimelineExpanded && (
+                <ul className="mt-2 max-h-32 space-y-1 overflow-y-auto border-t border-[#e5dfd5] pt-2 font-mono text-[10px] text-[#57534e]">
+                  {glitchSteps.length === 0 ? (
+                    <li>No interaction steps captured.</li>
+                  ) : (
+                    glitchSteps.map((ev, idx) => (
+                      <li
+                        key={`${ev.ts}-${idx}`}
+                        className={`truncate ${
+                          ev.type === "glitch" ||
+                          ev.type === "error" ||
+                          ev.type === "api_error"
+                            ? "font-semibold text-rose-700"
+                            : ""
+                        }`}
+                      >
+                        {typeof ev.meta?.offset === "string"
+                          ? `[${ev.meta.offset}] `
+                          : ""}
+                        <span className="uppercase">{ev.type}</span> · {ev.label}
+                      </li>
+                    ))
+                  )}
+                </ul>
+              )}
+            </div>
+
+            {submitError && (
+              <p
+                role="alert"
+                className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800"
+              >
+                {submitError}
+              </p>
+            )}
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={startGlitchRecording}
+                className="rounded-xl border border-[#e5dfd5] bg-white px-3 py-2 text-xs font-medium text-[#57534e] hover:bg-[#f3efe9]"
+              >
+                Re-record
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => void handleSubmitGlitch()}
+                className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-rose-700 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-rose-800 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {submitting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Send className="h-3.5 w-3.5" />
+                )}
+                <span>Send Glitch to {ownerLabel}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Compact Popover Menu */}
       {panel === "menu" && (
         <div
           role="menu"
           aria-label="Beta feedback menu"
-          className="fixed bottom-16 right-5 z-50 w-72 overflow-hidden rounded-2xl border border-[#e5dfd5] bg-white shadow-2xl shadow-[#1c1917]/15"
+          className="pointer-events-auto fixed bottom-16 right-5 z-50 w-72 overflow-hidden rounded-2xl border border-[#e5dfd5] bg-white shadow-2xl shadow-[#1c1917]/15"
         >
           <div className="flex items-center justify-between border-b border-[#e5dfd5] bg-[#faf8f5] px-3.5 py-2.5">
             <div>
@@ -1472,6 +2530,31 @@ export function FeedbackWidget() {
                 </span>
                 <span className="block text-[11px] text-[#78716c]">
                   Inspect &amp; tag UI or missing spots
+                </span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={glitchActive ? finishGlitchRecording : startGlitchRecording}
+              className="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-rose-50/70"
+            >
+              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-rose-200 bg-rose-50 text-rose-700">
+                {glitchActive ? (
+                  <Square className="h-3 w-3 fill-current" />
+                ) : (
+                  <Bug className="h-3.5 w-3.5" />
+                )}
+              </span>
+              <span className="min-w-0">
+                <span className="block text-xs font-semibold text-[#1c1917]">
+                  {glitchActive
+                    ? "Stop & Report Glitch"
+                    : "Record Glitch (Combo Repro)"}
+                </span>
+                <span className="block text-[11px] text-[#78716c]">
+                  Capture steps causing unintended consequences
                 </span>
               </span>
             </button>
@@ -1575,7 +2658,7 @@ export function FeedbackWidget() {
           role="dialog"
           aria-modal="false"
           aria-label="My submitted feedback"
-          className="fixed bottom-16 right-5 z-50 flex max-h-[min(460px,calc(100vh-6rem))] w-[min(340px,calc(100vw-2rem))] flex-col overflow-hidden rounded-2xl border border-[#e5dfd5] bg-white shadow-2xl shadow-[#1c1917]/15"
+          className="pointer-events-auto fixed bottom-16 right-5 z-50 flex max-h-[min(460px,calc(100vh-6rem))] w-[min(340px,calc(100vw-2rem))] flex-col overflow-hidden rounded-2xl border border-[#e5dfd5] bg-white shadow-2xl shadow-[#1c1917]/15"
         >
           <div className="flex items-center justify-between border-b border-[#e5dfd5] bg-[#faf8f5] px-3.5 py-2.5">
             <div className="flex items-center gap-2">
@@ -1684,55 +2767,92 @@ export function FeedbackWidget() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-16 right-5 z-[80] flex items-center gap-2 rounded-full border border-emerald-700/20 bg-[#1c1917] px-3.5 py-2 text-xs font-medium text-[#faf8f5] shadow-lg"
+          className="pointer-events-auto fixed bottom-16 right-5 z-[80] flex items-center gap-2 rounded-full border border-emerald-700/20 bg-[#1c1917] px-3.5 py-2 text-xs font-medium text-[#faf8f5] shadow-lg"
         >
           <Check className="h-3.5 w-3.5 text-emerald-400" />
           <span>{toast}</span>
         </div>
       )}
 
-      {/* Sleek Floating Pill anchored bottom-right */}
-      <button
-        type="button"
-        onClick={() => {
-          if (inspecting) {
-            setInspecting(false);
-            setHoverPreview(null);
-            return;
+      {/* Always-on-top Floating Dock anchored bottom-right */}
+      <div className="pointer-events-auto fixed bottom-5 right-5 z-40 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            if (glitchActive) {
+              finishGlitchRecording();
+            } else {
+              startGlitchRecording();
+            }
+          }}
+          aria-pressed={glitchActive}
+          aria-label={
+            glitchActive
+              ? "Stop glitch recording and report unintended consequences"
+              : "Record glitch combination"
           }
-          if (panel === "composer") {
-            resetComposer();
-            setPanel("closed");
-            return;
-          }
-          setPanel((prev) => (prev === "closed" ? "menu" : "closed"));
-        }}
-        aria-expanded={panel !== "closed"}
-        aria-label={
-          inspecting ? "Exit feedback pin mode" : "Open beta feedback menu"
-        }
-        className={`fixed bottom-5 right-5 z-40 inline-flex items-center gap-2 rounded-full border px-3 py-2 text-xs font-medium shadow-md shadow-[#1c1917]/10 backdrop-blur transition ${
-          inspecting
-            ? "border-[#9a3412] bg-[#9a3412] text-white"
-            : panel !== "closed"
-            ? "border-[#1c1917] bg-[#1c1917] text-[#faf8f5]"
-            : "border-[#e5dfd5] bg-white/95 text-[#1c1917] hover:border-[#9a3412]/50 hover:text-[#9a3412]"
-        }`}
-      >
-        {inspecting ? (
-          <Crosshair className="h-3.5 w-3.5" />
-        ) : (
-          <MessageSquarePlus className="h-3.5 w-3.5 text-[#9a3412]" />
-        )}
-        <span className="hidden sm:inline">
-          {inspecting ? "Pinning…" : "Feedback"}
-        </span>
-        {isOwner && counts.open > 0 && !inspecting && panel === "closed" && (
-          <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#9a3412] px-1 font-mono text-[10px] font-semibold text-white">
-            {counts.open > 99 ? "99+" : counts.open}
+          className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-2 text-xs font-medium shadow-md shadow-[#1c1917]/10 backdrop-blur transition ${
+            glitchActive
+              ? "border-rose-700 bg-rose-700 text-white"
+              : "border-rose-200 bg-white/95 text-rose-800 hover:border-rose-400 hover:bg-rose-50"
+          }`}
+        >
+          {glitchActive ? (
+            <Square className="h-3 w-3 fill-current" />
+          ) : (
+            <Bug className="h-3.5 w-3.5 text-rose-700" />
+          )}
+          <span className="hidden sm:inline">
+            {glitchActive
+              ? `Stop Glitch (${glitchSteps.length})`
+              : "Record Glitch"}
           </span>
-        )}
-      </button>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            if (inspecting) {
+              setInspecting(false);
+              setHoverPreview(null);
+              return;
+            }
+            if (panel === "composer") {
+              resetComposer();
+              setPanel("closed");
+              return;
+            }
+            setPanel((prev) => (prev === "closed" ? "menu" : "closed"));
+          }}
+          aria-expanded={panel !== "closed"}
+          aria-label={
+            inspecting ? "Exit feedback pin mode" : "Open beta feedback menu"
+          }
+          className={`inline-flex items-center gap-2 rounded-full border px-3 py-2 text-xs font-medium shadow-md shadow-[#1c1917]/10 backdrop-blur transition ${
+            inspecting
+              ? "border-[#9a3412] bg-[#9a3412] text-white"
+              : panel !== "closed"
+              ? "border-[#1c1917] bg-[#1c1917] text-[#faf8f5]"
+              : "border-[#e5dfd5] bg-white/95 text-[#1c1917] hover:border-[#9a3412]/50 hover:text-[#9a3412]"
+          }`}
+        >
+          {inspecting ? (
+            <Crosshair className="h-3.5 w-3.5" />
+          ) : (
+            <MessageSquarePlus className="h-3.5 w-3.5 text-[#9a3412]" />
+          )}
+          <span className="hidden sm:inline">
+            {inspecting ? "Pinning…" : "Feedback"}
+          </span>
+          {isOwner && counts.open > 0 && !inspecting && panel === "closed" && (
+            <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#9a3412] px-1 font-mono text-[10px] font-semibold text-white">
+              {counts.open > 99 ? "99+" : counts.open}
+            </span>
+          )}
+        </button>
+      </div>
     </div>
   );
+
+  return portalTarget ? createPortal(overlayUi, portalTarget) : overlayUi;
 }

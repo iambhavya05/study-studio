@@ -11,10 +11,11 @@ import {
   saveFeedbackPrompt,
   selectFeedbackItemsForPrompt,
 } from "@/lib/feedback/store";
-import type {
-  FeedbackItemRecord,
-  FeedbackPromptRecord,
-  GenerateFeedbackPromptInput,
+import {
+  GLITCH_FEATURE_KEY,
+  type FeedbackItemRecord,
+  type FeedbackPromptRecord,
+  type GenerateFeedbackPromptInput,
 } from "@/lib/feedback/types";
 
 export const HELIUM_FEEDBACK_MODEL = "gemini-helium";
@@ -74,11 +75,15 @@ export function buildFeedbackRawContext(
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
+    const isGlitch = item.feature_key === GLITCH_FEATURE_KEY;
     const block: string[] = [
-      `### [${i + 1}] id=${item.id} | mark=${item.element_mark} | kind=${item.target_kind} | severity=${item.severity} | status=${item.status}`,
+      `### [${i + 1}] id=${item.id} | mark=${item.element_mark} | kind=${isGlitch ? "glitch_combo_repro" : item.target_kind} | severity=${item.severity} | status=${item.status}`,
       `Route: ${item.route}`,
       `Reporter: ${item.author_name}`,
     ];
+    if (isGlitch) {
+      block.push("Type: GLITCH_COMBO_REPRO (interaction combination triggered unintended consequence)");
+    }
     if (item.element_label) block.push(`Element label: ${item.element_label}`);
     if (item.element_tag) block.push(`Tag: ${item.element_tag}`);
     if (item.element_selector) block.push(`Selector: ${item.element_selector}`);
@@ -97,9 +102,9 @@ export function buildFeedbackRawContext(
     block.push(`Note: ${item.note || "(no note provided)"}`);
     if (item.owner_note) block.push(`Owner note: ${item.owner_note}`);
 
-    const tailEvents = item.recent_events.slice(-8);
+    const tailEvents = item.recent_events.slice(isGlitch ? -16 : -8);
     if (tailEvents.length > 0) {
-      block.push("Recent events:");
+      block.push(isGlitch ? "Recorded combination sequence:" : "Recent events:");
       for (const ev of tailEvents) {
         block.push(`  - [${ev.ts}] ${ev.type} @ ${ev.route}: ${ev.label}`);
       }
@@ -125,6 +130,7 @@ const SYSTEM_INSTRUCTION = [
   "- `confusing`: Improve clarity, copy, hierarchy, visual affordance, or UX flow.",
   "- `missing_needed`: Add missing controls/states/guidance requested (especially on empty_space pins).",
   "- `unwanted`: Remove, simplify, or hide clutter and distracting elements.",
+  "- `GLITCH_COMBO_REPRO` (`feature_key=glitch_recording`): A tester recorded a specific interaction combination that triggered unintended consequences (e.g., modal clipping, state loss, focus/tab bugs, runtime/API failures). Diagnose the exact step sequence and fix the race condition, event handler, or layout bug.",
   "Return STRICT JSON with keys: `title` (short string), `summary` (2-3 sentence summary), and `prompt_markdown` (complete structured markdown engineering prompt with Context, Preserve List, Prioritized Fixes grouped by route/feature, Acceptance Criteria, and Verification Steps). Do not invent bugs not supported by the feedback.",
 ].join("\n");
 

@@ -52,6 +52,29 @@ dialog[open]:modal {
   overflow: clip;
 }
 
+/* Always-on-top Popover layer for Beta Feedback & Glitch Recorder */
+.feedback-top-layer-overlay,
+.feedback-top-layer-overlay:popover-open {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 2147483000;
+}
+
+.feedback-top-layer-overlay::backdrop {
+  background: transparent;
+  pointer-events: none;
+}
+
 dialog::backdrop {
   background: rgb(28 25 23 / 0.45);
   backdrop-filter: blur(2px);

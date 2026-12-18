@@ -25,12 +25,16 @@ export const FEEDBACK_STATUSES = [
 ] as const;
 export type FeedbackItemStatus = (typeof FEEDBACK_STATUSES)[number];
 
+export const GLITCH_FEATURE_KEY = "glitch_recording";
+
 export const FEEDBACK_EVENT_TYPES = [
   "route",
   "click",
   "error",
   "api_error",
   "mark",
+  "glitch",
+  "state",
 ] as const;
 export type FeedbackInteractionEventType = (typeof FEEDBACK_EVENT_TYPES)[number];
 

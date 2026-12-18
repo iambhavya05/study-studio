@@ -52,6 +52,10 @@ export function ModalDialog({
     if (closeOnBackdrop && !("closedBy" in HTMLDialogElement.prototype)) {
       let pressedOutside = false;
       const isOutside = (e: PointerEvent) => {
+        const targetEl = e.target as Element | null;
+        if (targetEl?.closest?.("[data-feedback-ignore='true']")) {
+          return false;
+        }
         const r = el.getBoundingClientRect();
         return (
           e.clientX < r.left ||

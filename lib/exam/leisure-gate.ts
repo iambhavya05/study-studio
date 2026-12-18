@@ -1,5 +1,5 @@
-import type Database from "better-sqlite3";
-import { getDb, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
+import { nowIso } from "@/lib/db";
 import type { LeisureChallengeOffer } from "@/types/study-studio-v6-7";
 
 export class LeisureGateError extends Error {
@@ -108,20 +108,21 @@ function buildStretchPrompts(params: {
  * Evaluates the 100% daily cadence completion gate before unlocking an optional,
  * non-coercive Bloom Level 5–6 stretch synthesis challenge.
  */
-export function evaluateLeisureGate(
+export async function evaluateLeisureGate(
   trackId: string,
   opts?: { asOfDate?: string },
-  dbOverride?: Database.Database
-): LeisureChallengeOffer {
-  const db = dbOverride ?? getDb();
+  dbOverride?: DbClient
+): Promise<LeisureChallengeOffer> {
+  const db = dbOverride ?? (await getDbClient());
   const cleanTrackId = (trackId || "").trim();
   if (!cleanTrackId) {
     throw new LeisureGateError("trackId is required.", 400, "MISSING_TRACK_ID");
   }
 
-  const track = db
-    .prepare("SELECT id, title FROM goal_tracks WHERE id = ? LIMIT 1")
-    .get(cleanTrackId) as GoalTrackRow | undefined;
+  const track = await db.queryOne<GoalTrackRow>(
+    "SELECT id, title FROM goal_tracks WHERE id = ? LIMIT 1",
+    [cleanTrackId]
+  );
   if (!track) {
     throw new LeisureGateError("Goal track not found.", 404, "TRACK_NOT_FOUND");
   }
@@ -132,29 +133,27 @@ export function evaluateLeisureGate(
     ? normalizeIsoDateStrict(opts!.asOfDate!)
     : nowIso().slice(0, 10);
 
-  let activeDailyRows = db
-    .prepare(
+  let activeDailyRows = await db.query<CadenceDailyRow>(
+    `SELECT id, scheduled_date, planned_minutes, actual_minutes, syllabus_node_ids_json, status
+     FROM cadence_blocks
+     WHERE track_id = ?
+       AND horizon = 'daily'
+       AND scheduled_date = ?
+       AND status != 'rolled_over'
+     ORDER BY id ASC`,
+    [cleanTrackId, targetDate]
+  );
+
+  if (activeDailyRows.length === 0 && !hasExplicitDate) {
+    activeDailyRows = await db.query<CadenceDailyRow>(
       `SELECT id, scheduled_date, planned_minutes, actual_minutes, syllabus_node_ids_json, status
        FROM cadence_blocks
        WHERE track_id = ?
          AND horizon = 'daily'
-         AND scheduled_date = ?
          AND status != 'rolled_over'
-       ORDER BY rowid ASC`
-    )
-    .all(cleanTrackId, targetDate) as CadenceDailyRow[];
-
-  if (activeDailyRows.length === 0 && !hasExplicitDate) {
-    activeDailyRows = db
-      .prepare(
-        `SELECT id, scheduled_date, planned_minutes, actual_minutes, syllabus_node_ids_json, status
-         FROM cadence_blocks
-         WHERE track_id = ?
-           AND horizon = 'daily'
-           AND status != 'rolled_over'
-         ORDER BY scheduled_date DESC, rowid ASC`
-      )
-      .all(cleanTrackId) as CadenceDailyRow[];
+       ORDER BY scheduled_date DESC, id ASC`,
+      [cleanTrackId]
+    );
   }
 
   const dailyBlocksTotal = activeDailyRows.length;
@@ -200,13 +199,12 @@ export function evaluateLeisureGate(
     dailyBlocksTotal > 0 && dailyBlocksCompleted >= dailyBlocksTotal;
 
   // Select highest-weight leaf node (preferring recently studied / daily-block nodes on tie)
-  const allNodes = db
-    .prepare(
-      `SELECT id, parent_id, title, description, node_kind, weight, maturity_level, order_index, updated_at
-       FROM syllabus_nodes
-       WHERE track_id = ?`
-    )
-    .all(cleanTrackId) as SyllabusNodeRow[];
+  const allNodes = await db.query<SyllabusNodeRow>(
+    `SELECT id, parent_id, title, description, node_kind, weight, maturity_level, order_index, updated_at
+     FROM syllabus_nodes
+     WHERE track_id = ?`,
+    [cleanTrackId]
+  );
 
   const parentIds = new Set<string>();
   for (const node of allNodes) {

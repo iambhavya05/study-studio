@@ -15,8 +15,8 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withTrackAccess(req, id, () => {
-      const graph = getTrackSyllabusGraph(id);
+    return await withTrackAccess(req, id, async () => {
+      const graph = await getTrackSyllabusGraph(id);
       return NextResponse.json(graph);
     });
   } catch (err) {
@@ -71,7 +71,7 @@ export async function POST(
       }
 
       if (resolvedKind === "edge") {
-        const result = createSyllabusNodeOrEdge({
+        const result = await createSyllabusNodeOrEdge({
           kind: "edge",
           trackId: id,
           from_node_id: body.from_node_id ?? "",
@@ -88,7 +88,7 @@ export async function POST(
         );
       }
 
-      const result = createSyllabusNodeOrEdge({
+      const result = await createSyllabusNodeOrEdge({
         kind: "node",
         trackId: id,
         title: body.title ?? "",
@@ -165,7 +165,7 @@ export async function PATCH(
           }
         : undefined;
 
-      const result = updateSyllabusNodeOrStageTarget({
+      const result = await updateSyllabusNodeOrStageTarget({
         trackId: id,
         nodeId,
         title: body.title,
@@ -214,7 +214,7 @@ export async function DELETE(
         edgeId = body?.edgeId?.trim() || "";
       }
 
-      const result = deleteSyllabusNodeOrEdge({
+      const result = await deleteSyllabusNodeOrEdge({
         trackId: id,
         nodeId: nodeId || undefined,
         edgeId: edgeId || undefined,

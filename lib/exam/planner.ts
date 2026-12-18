@@ -1,4 +1,4 @@
-import { getDb } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import { syncDueReviewStates } from "@/lib/exam/fsrs";
 import type {
   DeadlineMode,
@@ -86,31 +86,27 @@ export function parseExamConfig(raw: string | null | undefined): ExamConfig {
   }
 }
 
-export function resolveExamProfile(
+export async function resolveExamProfile(
   examProfileId?: string | null
-): (ExamProfile & { config: ExamConfig }) | null {
-  const db = getDb();
+): Promise<(ExamProfile & { config: ExamConfig }) | null> {
+  const db = await getDbClient();
   const trimmed = (examProfileId || "").trim();
 
-  const row = (
-    trimmed
-      ? db
-          .prepare("SELECT * FROM exam_profiles WHERE id = ? LIMIT 1")
-          .get(trimmed)
-      : (db
-          .prepare(
-            "SELECT * FROM exam_profiles WHERE slug = 'nlsat-llb-2027' LIMIT 1"
-          )
-          .get() ??
-        db
-          .prepare(
-            `SELECT * FROM exam_profiles
-             ORDER BY CASE WHEN status = 'verified' THEN 0 ELSE 1 END,
-                      created_at ASC
-             LIMIT 1`
-          )
-          .get())
-  ) as ExamProfileRow | undefined;
+  const row = trimmed
+    ? ((await db.queryOne<ExamProfileRow>(
+        "SELECT * FROM exam_profiles WHERE id = ? LIMIT 1",
+        [trimmed]
+      )) ?? undefined)
+    : ((await db.queryOne<ExamProfileRow>(
+        "SELECT * FROM exam_profiles WHERE slug = 'nlsat-llb-2027' LIMIT 1"
+      )) ??
+      (await db.queryOne<ExamProfileRow>(
+        `SELECT * FROM exam_profiles
+         ORDER BY CASE WHEN status = 'verified' THEN 0 ELSE 1 END,
+                  created_at ASC
+         LIMIT 1`
+      )) ??
+      undefined);
 
   if (!row) return null;
 
@@ -255,39 +251,51 @@ export function isQuestionRowIncorrect(row: {
   return false;
 }
 
-function loadDangerousMisconceptionCounts(
+async function loadDangerousMisconceptionCounts(
   examProfileId: string
-): Map<string, number> {
-  const db = getDb();
+): Promise<Map<string, number>> {
+  const db = await getDbClient();
   const counts = new Map<string, number>();
 
-  const cols = db
-    .prepare("PRAGMA table_info(evaluation_questions)")
-    .all() as Array<{ name: string }>;
-  const hasIsCorrect = cols.some((c) => c.name === "is_correct");
+  let hasIsCorrect = false;
+  if (db.dialect === "sqlite") {
+    const cols = await db.query<{ name: string }>(
+      "PRAGMA table_info(evaluation_questions)"
+    );
+    hasIsCorrect = cols.some((c) => c.name === "is_correct");
+  } else {
+    const col = await db.queryOne<{ column_name: string }>(
+      `SELECT column_name
+       FROM information_schema.columns
+       WHERE table_schema = 'public'
+         AND table_name = 'evaluation_questions'
+         AND column_name = 'is_correct'
+       LIMIT 1`
+    );
+    hasIsCorrect = Boolean(col);
+  }
 
   const seenQuestionIds = new Set<string>();
-  const qRows = db
-    .prepare(
-      `SELECT eq.id,
-              eq.node_ids_json,
-              eq.ai_score,
-              eq.question_type,
-              eq.confidence_level
-              ${hasIsCorrect ? ", eq.is_correct" : ""}
-       FROM evaluation_questions eq
-       LEFT JOIN evaluations e ON e.id = eq.evaluation_id
-       WHERE COALESCE(eq.exam_profile_id, e.exam_profile_id) = ?
-         AND LOWER(COALESCE(eq.confidence_level, '')) = 'high'`
-    )
-    .all(examProfileId) as Array<{
+  const qRows = await db.query<{
     id: string;
     node_ids_json: string | null;
     ai_score: number | null;
     question_type: string | null;
     confidence_level: string | null;
     is_correct?: unknown;
-  }>;
+  }>(
+    `SELECT eq.id,
+            eq.node_ids_json,
+            eq.ai_score,
+            eq.question_type,
+            eq.confidence_level
+            ${hasIsCorrect ? ", eq.is_correct" : ""}
+     FROM evaluation_questions eq
+     LEFT JOIN evaluations e ON e.id = eq.evaluation_id
+     WHERE COALESCE(eq.exam_profile_id, e.exam_profile_id) = ?
+       AND LOWER(COALESCE(eq.confidence_level, '')) = 'high'`,
+    [examProfileId]
+  );
 
   for (const row of qRows) {
     seenQuestionIds.add(row.id);
@@ -299,13 +307,12 @@ function loadDangerousMisconceptionCounts(
   }
 
   // Fallback for mock attempts whose items are stored solely in responses_json.
-  const mockRows = db
-    .prepare(
-      `SELECT responses_json
-       FROM exam_mock_attempts
-       WHERE exam_profile_id = ?`
-    )
-    .all(examProfileId) as Array<{ responses_json: string }>;
+  const mockRows = await db.query<{ responses_json: string }>(
+    `SELECT responses_json
+     FROM exam_mock_attempts
+     WHERE exam_profile_id = ?`,
+    [examProfileId]
+  );
 
   for (const mock of mockRows) {
     try {
@@ -471,19 +478,19 @@ function buildLeisureChallenge(
  * Generates today's calm, ROI-ranked Next Best Action plan with prerequisite backtracking,
  * zero-backlog rebalancing, and the leisure-time difficulty gate.
  */
-export function buildNextBestActionPlan(
+export async function buildNextBestActionPlan(
   examProfileId: string,
   nowDate?: Date
-): NextBestAction {
+): Promise<NextBestAction> {
   const now = nowDate ?? new Date();
-  const profile = resolveExamProfile(examProfileId);
+  const profile = await resolveExamProfile(examProfileId);
   if (!profile) {
     throw new Error(`Exam profile "${examProfileId}" not found.`);
   }
 
-  syncDueReviewStates(profile.id, now);
+  await syncDueReviewStates(profile.id, now);
 
-  const db = getDb();
+  const db = await getDbClient();
   const config = profile.config;
   const dailyTargetMinutes =
     typeof config.daily_target_minutes === "number" &&
@@ -503,62 +510,59 @@ export function buildNextBestActionPlan(
     Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
   ).toISOString();
 
-  const timeRow = db
-    .prepare(
-      `SELECT COALESCE(SUM(active_seconds), 0) AS total_sec
-       FROM time_events
-       WHERE exam_profile_id = ?
-         AND started_at >= ?`
-    )
-    .get(profile.id, todayUtcStart) as { total_sec: number } | undefined;
+  const timeRow = await db.queryOne<{ total_sec: number }>(
+    `SELECT COALESCE(SUM(active_seconds), 0) AS total_sec
+     FROM time_events
+     WHERE exam_profile_id = ?
+       AND started_at >= ?`,
+    [profile.id, todayUtcStart]
+  );
 
   const todayActiveMinutes =
     Math.round(((Number(timeRow?.total_sec ?? 0) / 60) * 10)) / 10;
   const dailyGoalMet = todayActiveMinutes >= dailyTargetMinutes;
 
-  const nodeRows = db
-    .prepare(
-      `SELECT n.*,
-              m.state AS fsrs_state,
-              m.stability AS fsrs_stability,
-              m.difficulty AS fsrs_difficulty,
-              m.elapsed_days AS fsrs_elapsed_days,
-              m.scheduled_days AS fsrs_scheduled_days,
-              m.reps AS fsrs_reps,
-              m.lapses AS fsrs_lapses,
-              m.last_review_at AS fsrs_last_review_at,
-              m.next_review_at AS fsrs_next_review_at,
-              m.evidence_count AS fsrs_evidence_count,
-              COALESCE(l.chunk_cnt, 0) AS linked_chunk_count,
-              COALESCE(l.conflict_cnt, 0) AS conflict_count
-       FROM learning_nodes n
-       LEFT JOIN node_mastery_fsrs m ON m.node_id = n.id
-       LEFT JOIN (
-         SELECT node_id,
-                COUNT(*) AS chunk_cnt,
-                SUM(CASE WHEN conflict_flag = 1 THEN 1 ELSE 0 END) AS conflict_cnt
-         FROM node_chunk_links
-         GROUP BY node_id
-       ) l ON l.node_id = n.id
-       WHERE n.exam_profile_id = ?
-       ORDER BY n.sort_order ASC`
-    )
-    .all(profile.id) as NodeWithMasteryRow[];
+  const nodeRows = await db.query<NodeWithMasteryRow>(
+    `SELECT n.*,
+            m.state AS fsrs_state,
+            m.stability AS fsrs_stability,
+            m.difficulty AS fsrs_difficulty,
+            m.elapsed_days AS fsrs_elapsed_days,
+            m.scheduled_days AS fsrs_scheduled_days,
+            m.reps AS fsrs_reps,
+            m.lapses AS fsrs_lapses,
+            m.last_review_at AS fsrs_last_review_at,
+            m.next_review_at AS fsrs_next_review_at,
+            m.evidence_count AS fsrs_evidence_count,
+            COALESCE(l.chunk_cnt, 0) AS linked_chunk_count,
+            COALESCE(l.conflict_cnt, 0) AS conflict_count
+     FROM learning_nodes n
+     LEFT JOIN node_mastery_fsrs m ON m.node_id = n.id
+     LEFT JOIN (
+       SELECT node_id,
+              COUNT(*) AS chunk_cnt,
+              SUM(CASE WHEN conflict_flag = 1 THEN 1 ELSE 0 END) AS conflict_cnt
+       FROM node_chunk_links
+       GROUP BY node_id
+     ) l ON l.node_id = n.id
+     WHERE n.exam_profile_id = ?
+     ORDER BY n.sort_order ASC`,
+    [profile.id]
+  );
 
   const nodes = nodeRows.map(mapNodeRow);
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
 
-  const edges = db
-    .prepare(
-      `SELECT e.id, e.from_node_id, e.to_node_id, e.relation_type
-       FROM node_edges e
-       JOIN learning_nodes fn ON fn.id = e.from_node_id
-       JOIN learning_nodes tn ON tn.id = e.to_node_id
-       WHERE fn.exam_profile_id = ?
-         AND tn.exam_profile_id = ?
-         AND e.relation_type = 'prerequisite'`
-    )
-    .all(profile.id, profile.id) as NodeEdge[];
+  const edges = await db.query<NodeEdge>(
+    `SELECT e.id, e.from_node_id, e.to_node_id, e.relation_type
+     FROM node_edges e
+     JOIN learning_nodes fn ON fn.id = e.from_node_id
+     JOIN learning_nodes tn ON tn.id = e.to_node_id
+     WHERE fn.exam_profile_id = ?
+       AND tn.exam_profile_id = ?
+       AND e.relation_type = 'prerequisite'`,
+    [profile.id, profile.id]
+  );
 
   const prereqsByTarget = new Map<string, string[]>();
   const downstreamCount = new Map<string, number>();
@@ -572,7 +576,7 @@ export function buildNextBestActionPlan(
     );
   }
 
-  const dangerousCounts = loadDangerousMisconceptionCounts(profile.id);
+  const dangerousCounts = await loadDangerousMisconceptionCounts(profile.id);
 
   const candidates: Array<Omit<NextBestActionItem, "rank">> = [];
   const queuedNodeIds = new Set<string>();

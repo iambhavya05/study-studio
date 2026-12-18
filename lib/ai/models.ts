@@ -30,10 +30,10 @@ export const AI_PROVIDERS: {
     label: "Google Gemini",
     shortLabel: "Gemini",
     description:
-      "Full multimodal support: Gemini 4 reasoning (1M context), Vision OCR, Natural TTS (3.8), Storyboard Images (3.1), and Gemini 4 Live Voice.",
+      "Full multimodal support: Gemini Helium & Gemini 4 reasoning (1M context), Vision OCR, Natural TTS (3.8), Storyboard Images (3.1), and Gemini 4 Live Voice.",
     requiresKey: true,
     keyPlaceholder: "AIza...",
-    defaultModel: "gemini-4-hydrogen",
+    defaultModel: "gemini-helium",
   },
   {
     id: "openai",
@@ -68,12 +68,12 @@ export const AI_PROVIDERS: {
 ];
 
 export const MODEL_CATALOG: ModelCatalogEntry[] = [
-  // Gemini 4 Family
+  // Gemini Helium & Gemini 4 Family
   {
-    id: "gemini-4-hydrogen",
+    id: "gemini-helium",
     provider: "gemini",
-    family: "Gemini 4 Family",
-    label: "Gemini 4 Hydrogen (Fast Everyday)",
+    family: "Gemini 4 & Helium Family",
+    label: "Gemini Helium (Fast Everyday)",
     contextLimit: "1,048,576 tokens (1M)",
     outputLimit: "65,536 tokens (64K)",
     tier: "Speed & Everyday",
@@ -90,7 +90,7 @@ export const MODEL_CATALOG: ModelCatalogEntry[] = [
   {
     id: "gemini-4-neon",
     provider: "gemini",
-    family: "Gemini 4 Family",
+    family: "Gemini 4 & Helium Family",
     label: "Gemini 4 Neon (Balanced Depth)",
     contextLimit: "1,048,576 tokens (1M)",
     outputLimit: "65,536 tokens (64K)",
@@ -108,7 +108,7 @@ export const MODEL_CATALOG: ModelCatalogEntry[] = [
   {
     id: "gemini-4-carbon",
     provider: "gemini",
-    family: "Gemini 4 Family",
+    family: "Gemini 4 & Helium Family",
     label: "Gemini 4 Carbon (Flagship Reasoning)",
     contextLimit: "1,048,576 tokens (1M)",
     outputLimit: "65,536 tokens (64K)",
@@ -289,9 +289,11 @@ export const LOCAL_ENDPOINT_PRESETS = [
 
 export function normalizeDeprecatedGeminiModel(modelId?: string | null): string {
   const trimmed = (modelId || "").trim();
-  if (!trimmed) return "gemini-4-hydrogen";
+  if (!trimmed) return "gemini-helium";
   if (trimmed === "gemini-2.5-pro") return "gemini-4-carbon";
-  if (trimmed.startsWith("gemini-2.5-")) return "gemini-4-hydrogen";
+  if (trimmed === "gemini-4-hydrogen" || trimmed.startsWith("gemini-2.5-")) {
+    return "gemini-helium";
+  }
   return trimmed;
 }
 

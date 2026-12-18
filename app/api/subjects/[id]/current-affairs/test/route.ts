@@ -3,7 +3,8 @@ import { NextRequest, NextResponse, connection } from "next/server";
 import { errorResponse } from "@/lib/api-helpers";
 import { completeStructuredJson, hasConfiguredApiKey } from "@/lib/ai/provider";
 import { withSubjectAccess } from "@/lib/auth/guards";
-import { getDb, LOCAL_GUEST_USER_ID, newId, nowIso } from "@/lib/db";
+import { LOCAL_GUEST_USER_ID, newId, nowIso } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import { isValidBloomLevel } from "@/lib/domains";
 import {
   estimateDeterministicRubricScore,
@@ -106,8 +107,11 @@ function parseKeyFacts(raw: string): string[] {
   return [];
 }
 
-function queryFilteredCaEntries(subjectId: string, filter: CaTestFilter): CaEntry[] {
-  const db = getDb();
+async function queryFilteredCaEntries(
+  subjectId: string,
+  filter: CaTestFilter
+): Promise<CaEntry[]> {
+  const db = await getDbClient();
   const conditions: string[] = ["e.subject_id = ?"];
   const params: unknown[] = [subjectId];
 
@@ -160,7 +164,7 @@ function queryFilteredCaEntries(subjectId: string, filter: CaTestFilter): CaEntr
     ORDER BY e.event_date DESC, e.created_at DESC
   `;
 
-  return db.prepare(sql).all(...params) as CaEntry[];
+  return db.query<CaEntry>(sql, params);
 }
 
 function buildDeterministicCaQuestions(params: {
@@ -530,19 +534,17 @@ export async function GET(
   try {
     await connection();
     const { id: subjectId } = await context.params;
-    return await withSubjectAccess(req, subjectId, () => {
-      const db = getDb();
-      const rows = db
-        .prepare(
-          `SELECT publication_name, theme, event_date, status
-           FROM ca_entries
-           WHERE subject_id = ?
-           ORDER BY event_date ASC`
-        )
-        .all(subjectId) as Pick<
-        CaEntry,
-        "publication_name" | "theme" | "event_date" | "status"
-      >[];
+    return await withSubjectAccess(req, subjectId, async () => {
+      const db = await getDbClient();
+      const rows = await db.query<
+        Pick<CaEntry, "publication_name" | "theme" | "event_date" | "status">
+      >(
+        `SELECT publication_name, theme, event_date, status
+         FROM ca_entries
+         WHERE subject_id = ?
+         ORDER BY event_date ASC`,
+        [subjectId]
+      );
 
       const publications = Array.from(
         new Set(rows.map((r) => r.publication_name.trim()).filter(Boolean))
@@ -627,7 +629,7 @@ export async function POST(
       };
 
       // Strict filter query — ZERO out-of-range leakage
-      const matchedEntries = queryFilteredCaEntries(subjectId, filter);
+      const matchedEntries = await queryFilteredCaEntries(subjectId, filter);
       if (matchedEntries.length === 0) {
         return NextResponse.json(
           {
@@ -642,7 +644,7 @@ export async function POST(
         let questions: CaGeneratedQuestion[] | null = null;
         let generatorMode: "ai" | "deterministic" = "deterministic";
 
-        if (hasConfiguredApiKey()) {
+        if (await hasConfiguredApiKey()) {
           questions = await generateCaQuestionsWithAI({
             subjectTitle: subject.title,
             entries: matchedEntries,
@@ -753,7 +755,7 @@ export async function POST(
           }
         }
 
-        if (subjectiveToGrade.length > 0 && hasConfiguredApiKey()) {
+        if (subjectiveToGrade.length > 0 && (await hasConfiguredApiKey())) {
           try {
             const raw = await completeStructuredJson({
               systemInstruction: `Grade each Current Affairs written response on a strict 0.0 to 1.0 rubricScore with concise feedbackMarkdown and idealAnswerMarkdown.`,
@@ -903,7 +905,7 @@ export async function POST(
               )
             : 0;
 
-        const db = getDb();
+        const db = await getDbClient();
         const ts = nowIso();
         const updatedEntries: Array<{
           id: string;
@@ -922,16 +924,7 @@ export async function POST(
           ca_entry_id: string;
         }> = [];
 
-        const tx = db.transaction(() => {
-          const updateCaStmt = db.prepare(
-            `UPDATE ca_entries
-             SET status = ?, last_tested_at = ?, updated_at = ?
-             WHERE id = ? AND subject_id = ?`
-          );
-          const updateChunkStmt = db.prepare(
-            "UPDATE chunks SET status = ? WHERE id = ? AND subject_id = ?"
-          );
-
+        await db.transaction(async (tx) => {
           for (const [entryId, scores] of entryScores.entries()) {
             const entry = matchedById.get(entryId);
             if (!entry) continue;
@@ -946,10 +939,18 @@ export async function POST(
                   ? "needs_review"
                   : "supposedly_consumed";
 
-            updateCaStmt.run(nextStatus, ts, ts, entry.id, subjectId);
+            await tx.execute(
+              `UPDATE ca_entries
+               SET status = ?, last_tested_at = ?, updated_at = ?
+               WHERE id = ? AND subject_id = ?`,
+              [nextStatus, ts, ts, entry.id, subjectId]
+            );
 
             if (entry.chunk_id) {
-              updateChunkStmt.run(nextStatus, entry.chunk_id, subjectId);
+              await tx.execute(
+                "UPDATE chunks SET status = ? WHERE id = ? AND subject_id = ?",
+                [nextStatus, entry.chunk_id, subjectId]
+              );
             }
 
             updatedEntries.push({
@@ -987,28 +988,27 @@ export async function POST(
                 ],
               };
 
-              const existingGap = db
-                .prepare(
+              const existingGap =
+                (await tx.queryOne<{ id: string }>(
                   `SELECT id FROM knowledge_gaps
                    WHERE subject_id = ? AND user_id = ? AND concept_label = ?
-                   LIMIT 1`
-                )
-                .get(subjectId, effectiveUserId, conceptLabel) as
-                | { id: string }
-                | undefined;
+                   LIMIT 1`,
+                  [subjectId, effectiveUserId, conceptLabel]
+                )) ?? undefined;
 
               if (existingGap) {
-                db.prepare(
+                await tx.execute(
                   `UPDATE knowledge_gaps
                    SET chunk_id = ?, gap_score = ?, signals_json = ?, status = 'open', updated_at = ?
-                   WHERE id = ? AND user_id = ?`
-                ).run(
-                  entry.chunk_id ?? null,
-                  gapScore,
-                  JSON.stringify(signals),
-                  ts,
-                  existingGap.id,
-                  effectiveUserId
+                   WHERE id = ? AND user_id = ?`,
+                  [
+                    entry.chunk_id ?? null,
+                    gapScore,
+                    JSON.stringify(signals),
+                    ts,
+                    existingGap.id,
+                    effectiveUserId,
+                  ]
                 );
                 loggedGaps.push({
                   id: existingGap.id,
@@ -1018,20 +1018,21 @@ export async function POST(
                 });
               } else {
                 const gapId = newId();
-                db.prepare(
+                await tx.execute(
                   `INSERT INTO knowledge_gaps (
                     id, user_id, subject_id, chunk_id, block_index, concept_label,
                     gap_score, signals_json, status, updated_at
-                  ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'open', ?)`
-                ).run(
-                  gapId,
-                  effectiveUserId,
-                  subjectId,
-                  entry.chunk_id ?? null,
-                  conceptLabel,
-                  gapScore,
-                  JSON.stringify(signals),
-                  ts
+                  ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'open', ?)`,
+                  [
+                    gapId,
+                    effectiveUserId,
+                    subjectId,
+                    entry.chunk_id ?? null,
+                    conceptLabel,
+                    gapScore,
+                    JSON.stringify(signals),
+                    ts,
+                  ]
                 );
                 loggedGaps.push({
                   id: gapId,
@@ -1043,7 +1044,6 @@ export async function POST(
             }
           }
         });
-        tx();
 
         return NextResponse.json({
           subjectId,

@@ -22,8 +22,8 @@ export async function POST(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertLiveSessionOwnership(id, scope);
-      const data = getLiveSessionWithTurns(id);
+      await assertLiveSessionOwnership(id, scope);
+      const data = await getLiveSessionWithTurns(id);
       if (!data) {
         return NextResponse.json(
           { error: "Live session not found." },
@@ -44,13 +44,13 @@ export async function POST(
         // empty POST body is normal for standard live token calls
       }
 
-      const subject = getSubject(data.session.subject_id, scope);
+      const subject = await getSubject(data.session.subject_id, scope);
     if (!subject) {
       return NextResponse.json({ error: "Subject not found." }, { status: 404 });
     }
 
-    const allChunks = listChunksBySubject(subject.id);
-    const activeChunks = filterActiveChunksForSubject(subject.id, allChunks);
+    const allChunks = await listChunksBySubject(subject.id);
+    const activeChunks = await filterActiveChunksForSubject(subject.id, allChunks);
     const grounded = activeChunks.filter((c) =>
       data.session.syllabus_chunk_ids.includes(c.id)
     );
@@ -80,9 +80,9 @@ export async function POST(
 
     let systemPrompt = "";
     if (isTeachToMaster) {
-      const profile = getActiveOrDefaultExamProfile();
+      const profile = await getActiveOrDefaultExamProfile();
       const node =
-        (teachNodeId ? getLearningNodeById(teachNodeId) : null) ?? {
+        (teachNodeId ? await getLearningNodeById(teachNodeId) : null) ?? {
           id: grounded[0]?.id ?? subject.id,
           exam_profile_id: profile?.id ?? "",
           parent_id: null,
@@ -95,7 +95,7 @@ export async function POST(
           estimated_minutes: 15,
           sort_order: 0,
         };
-      const provBlocks = teachNodeId ? getProvenanceBlocksForNode(teachNodeId) : [];
+      const provBlocks = teachNodeId ? await getProvenanceBlocksForNode(teachNodeId) : [];
       const refSummary =
         provBlocks.length > 0
           ? provBlocks

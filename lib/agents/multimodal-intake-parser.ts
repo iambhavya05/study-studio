@@ -1,6 +1,7 @@
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { hasConfiguredApiKey } from "@/lib/ai/provider";
-import { getDb, getSetting, newId, nowIso } from "@/lib/db";
+import { getSetting, newId, nowIso } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import { extractCleanUrlDocument } from "@/lib/exam/url-extractor";
 import { extractPdfToMarkdown } from "@/lib/ingestion/extractors";
 import {
@@ -20,7 +21,7 @@ import type {
 } from "@/types/study-studio-v6-5";
 
 export const MAX_INTAKE_FILE_BYTES = 15 * 1024 * 1024; // 15 MB
-const FAST_GEMINI_MODEL = "gemini-4-hydrogen";
+const FAST_GEMINI_MODEL = "gemini-helium";
 
 export interface ParseMultimodalIntakeParams {
   trackId?: string | null;
@@ -1246,13 +1247,13 @@ function sanitizeAiIntakeResult(params: {
     detectedDates:
       detectedDates.length > 0 ? detectedDates : fallback.detectedDates,
     scoringHint,
-    modelUsed: "gemini-4-hydrogen",
+    modelUsed: "gemini-helium",
   };
 }
 
 /**
  * Parses syllabus, past paper, timetable, or notification inputs across image, PDF, URL, or raw text
- * using gemini-4-hydrogen with a fast offline deterministic fallback.
+ * using gemini-helium with a fast offline deterministic fallback.
  */
 export async function parseMultimodalIntake(
   params: ParseMultimodalIntakeParams
@@ -1359,12 +1360,18 @@ export async function parseMultimodalIntake(
     warnings,
   });
 
-  const geminiKey = (getSetting("gemini_api_key") || "").trim();
-  const activeProvider = (getSetting("ai_provider") || "gemini").trim();
+  const [rawGeminiKey, rawActiveProvider] = await Promise.all([
+    getSetting("gemini_api_key"),
+    getSetting("ai_provider"),
+  ]);
+  const geminiKey = (rawGeminiKey || "").trim();
+  const activeProvider = (rawActiveProvider || "gemini").trim();
   const canRunAi =
     params.useAi !== false &&
     (Boolean(params.aiClientFactory) ||
-      (hasConfiguredApiKey() && Boolean(geminiKey) && activeProvider === "gemini"));
+      ((await hasConfiguredApiKey()) &&
+        Boolean(geminiKey) &&
+        activeProvider === "gemini"));
 
   if (canRunAi && (inlineMediaPart || textForParsing.length >= 15)) {
     try {
@@ -1456,12 +1463,13 @@ export async function parseMultimodalIntake(
   }
 
   if (params.persistUpload !== false) {
-    const db = getDb();
+    const db = await getDbClient();
     let validTrackId: string | null = null;
     if (params.trackId && params.trackId.trim()) {
-      const row = db
-        .prepare("SELECT id FROM goal_tracks WHERE id = ?")
-        .get(params.trackId.trim()) as { id: string } | undefined;
+      const row = await db.queryOne<{ id: string }>(
+        "SELECT id FROM goal_tracks WHERE id = ?",
+        [params.trackId.trim()]
+      );
       if (row) validTrackId = row.id;
     }
 
@@ -1469,19 +1477,20 @@ export async function parseMultimodalIntake(
     const ts = nowIso();
     const storedResult: MultimodalIntakeResult = { ...result, intakeId };
 
-    db.prepare(
+    await db.execute(
       `INSERT INTO blueprint_intake_uploads (
         id, track_id, intake_kind, source_type, file_name, source_url, extracted_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      intakeId,
-      validTrackId,
-      params.intakeKind,
-      params.sourceType,
-      fileName,
-      resolvedSourceUrl,
-      JSON.stringify(storedResult),
-      ts
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        intakeId,
+        validTrackId,
+        params.intakeKind,
+        params.sourceType,
+        fileName,
+        resolvedSourceUrl,
+        JSON.stringify(storedResult),
+        ts,
+      ]
     );
 
     return storedResult;

@@ -797,7 +797,7 @@ export async function extractPdfMediaAssets(params: {
             pageXObjectBBoxes.push(renderedBBox);
           }
 
-          const asset = saveMediaAssetBuffer({
+          const asset = await saveMediaAssetBuffer({
             subjectId,
             materialId,
             originType: "pdf_xobject",
@@ -878,7 +878,7 @@ export async function extractPdfMediaAssets(params: {
                 if (seenImageHashes.has(hash)) continue;
                 seenImageHashes.add(hash);
 
-                const asset = saveMediaAssetBuffer({
+                const asset = await saveMediaAssetBuffer({
                   subjectId,
                   materialId,
                   originType: "pdf_bbox_crop",

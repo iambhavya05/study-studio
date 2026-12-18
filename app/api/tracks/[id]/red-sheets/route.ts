@@ -24,14 +24,14 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withTrackAccess(req, id, () => {
+    return await withTrackAccess(req, id, async () => {
       const format = req.nextUrl.searchParams.get("format")?.trim().toLowerCase();
       const sheetId = req.nextUrl.searchParams.get("sheetId")?.trim();
 
       if (format === "markdown" || format === "anki") {
         const sheet = sheetId
-          ? getRedSheetById(sheetId)
-          : listTrackRedSheets(id)[0] ?? null;
+          ? await getRedSheetById(sheetId)
+          : (await listTrackRedSheets(id))[0] ?? null;
         if (!sheet || sheet.track_id !== id) {
           throw new RedSheetCompilerError(
             "Red Sheet not found on this track.",
@@ -60,7 +60,7 @@ export async function GET(
         });
       }
 
-      const redSheets = listTrackRedSheets(id);
+      const redSheets = await listTrackRedSheets(id);
       return NextResponse.json({ redSheets });
     });
   } catch (err) {

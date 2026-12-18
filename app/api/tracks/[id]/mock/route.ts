@@ -3,7 +3,8 @@ import { NextRequest, NextResponse, connection } from "next/server";
 import { errorResponse } from "@/lib/api-helpers";
 import { aiProvider, completeStructuredJson, hasConfiguredApiKey } from "@/lib/ai/provider";
 import { withTrackAccess } from "@/lib/auth/guards";
-import { getDb, listChunksBySubject, newId, nowIso } from "@/lib/db";
+import { listChunksBySubject, newId, nowIso } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import {
   estimateDeterministicRubricScore,
   normalizeErrorLogs,
@@ -92,41 +93,38 @@ function parseModalitiesJson(raw: string): QuestionModality[] {
   return ["mcq_single"];
 }
 
-function loadTrackExamEntities(trackId: string): {
+async function loadTrackExamEntities(trackId: string): Promise<{
   stages: ExamStage[];
   sections: ExamSection[];
   subjectLinks: TrackSubjectLink[];
-} {
-  const db = getDb();
-  const stages = db
-    .prepare(
-      "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(trackId) as ExamStage[];
-  const rawSections = db
-    .prepare(
-      "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(trackId) as Array<
+}> {
+  const db = await getDbClient();
+  const stages = await db.query<ExamStage>(
+    "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
+  const rawSections = await db.query<
     Omit<ExamSection, "is_optional" | "is_exempt"> & {
       is_optional: number;
       is_exempt: number;
     }
-  >;
+  >(
+    "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
   const sections: ExamSection[] = rawSections.map((s) => ({
     ...s,
     is_optional: Boolean(s.is_optional),
     is_exempt: Boolean(s.is_exempt),
   }));
-  const subjectLinks = db
-    .prepare(
-      `SELECT ts.*, s.title AS subject_title, s.subject_mode AS subject_mode
-       FROM track_subjects ts
-       JOIN subjects s ON s.id = ts.subject_id
-       WHERE ts.track_id = ?
-       ORDER BY ts.order_index ASC`
-    )
-    .all(trackId) as TrackSubjectLink[];
+  const subjectLinks = await db.query<TrackSubjectLink>(
+    `SELECT ts.*, s.title AS subject_title, s.subject_mode AS subject_mode
+     FROM track_subjects ts
+     JOIN subjects s ON s.id = ts.subject_id
+     WHERE ts.track_id = ?
+     ORDER BY ts.order_index ASC`,
+    [trackId]
+  );
 
   return { stages, sections, subjectLinks };
 }
@@ -138,17 +136,17 @@ interface GroundingMaterial {
   citation: string;
 }
 
-function loadGroundingMaterials(
+async function loadGroundingMaterials(
   subjectIds: string[]
-): GroundingMaterial[] {
-  const db = getDb();
+): Promise<GroundingMaterial[]> {
+  const db = await getDbClient();
   const materials: GroundingMaterial[] = [];
   const seenChunks = new Set<string>();
 
   for (const subjectId of subjectIds) {
     if (!subjectId) continue;
-    const allChunks = listChunksBySubject(subjectId);
-    const activeChunks: Chunk[] = filterActiveChunksForSubject(
+    const allChunks = await listChunksBySubject(subjectId);
+    const activeChunks: Chunk[] = await filterActiveChunksForSubject(
       subjectId,
       allChunks
     );
@@ -166,14 +164,13 @@ function loadGroundingMaterials(
     }
 
     // Also include recent CA entries if subject has Current Affairs items
-    const caRows = db
-      .prepare(
-        `SELECT * FROM ca_entries
-         WHERE subject_id = ?
-         ORDER BY event_date DESC
-         LIMIT 15`
-      )
-      .all(subjectId) as CaEntry[];
+    const caRows = await db.query<CaEntry>(
+      `SELECT * FROM ca_entries
+       WHERE subject_id = ?
+       ORDER BY event_date DESC
+       LIMIT 15`,
+      [subjectId]
+    );
     for (const ca of caRows) {
       materials.push({
         chunkId: ca.chunk_id ?? null,
@@ -749,7 +746,7 @@ async function gradeSubjectiveResponsesWithAI(params: {
   > = {};
   if (params.items.length === 0) return out;
 
-  if (hasConfiguredApiKey()) {
+  if (await hasConfiguredApiKey()) {
     try {
       const payload = params.items.map(({ question, response }) => ({
         questionId: question.id,
@@ -863,16 +860,14 @@ export async function PATCH(
         );
       }
 
-      const db = getDb();
-      const attempt = db
-        .prepare(
+      const db = await getDbClient();
+      const attempt =
+        (await db.queryOne<{ id: string; section_breakdown_json: string }>(
           `SELECT id, section_breakdown_json
            FROM exam_mock_attempts
-           WHERE id = ? AND track_id = ? AND user_id = ?`
-        )
-        .get(attemptId, trackId, effectiveUserId) as
-        | { id: string; section_breakdown_json: string }
-        | undefined;
+           WHERE id = ? AND track_id = ? AND user_id = ?`,
+          [attemptId, trackId, effectiveUserId]
+        )) ?? undefined;
 
       if (!attempt) {
         return NextResponse.json(
@@ -883,7 +878,7 @@ export async function PATCH(
 
       const ts = nowIso();
       const errorLogs = normalizeErrorLogs(body.errorLogs, ts);
-      const { sections, subjectLinks } = loadTrackExamEntities(trackId);
+      const { sections, subjectLinks } = await loadTrackExamEntities(trackId);
       const sectionSubjectMap = new Map<string, string | null>();
       for (const sec of sections) {
         sectionSubjectMap.set(sec.id, sec.subject_id);
@@ -906,12 +901,13 @@ export async function PATCH(
       });
 
       let syncedGapCount = 0;
-      const tx = db.transaction(() => {
-        db.prepare(
+      await db.transaction(async (tx) => {
+        await tx.execute(
           `UPDATE exam_mock_attempts
            SET section_breakdown_json = ?
-           WHERE id = ? AND track_id = ? AND user_id = ?`
-        ).run(nextBreakdownJson, attemptId, trackId, effectiveUserId);
+           WHERE id = ? AND track_id = ? AND user_id = ?`,
+          [nextBreakdownJson, attemptId, trackId, effectiveUserId]
+        );
 
         for (const entry of errorLogs) {
           if (entry.cause !== "conceptual_gap" && entry.cause !== "misread_rule") {
@@ -927,16 +923,18 @@ export async function PATCH(
             entry.promptExcerpt || "Mock review item"
           }`.slice(0, 120);
 
-          const existingGap = db
-            .prepare(
+          const existingGap =
+            (await tx.queryOne<{
+              id: string;
+              gap_score: number;
+              signals_json: string;
+            }>(
               `SELECT id, gap_score, signals_json
                FROM knowledge_gaps
                WHERE user_id = ? AND subject_id = ? AND concept_label = ? AND status != 'resolved'
-               LIMIT 1`
-            )
-            .get(effectiveUserId, targetSubjectId, conceptLabel) as
-            | { id: string; gap_score: number; signals_json: string }
-            | undefined;
+               LIMIT 1`,
+              [effectiveUserId, targetSubjectId, conceptLabel]
+            )) ?? undefined;
 
           if (existingGap) {
             let prevSignals: Record<string, unknown> = {};
@@ -959,38 +957,39 @@ export async function PATCH(
               mock_error_count:
                 (Number(prevSignals.mock_error_count) || 1) + 1,
             });
-            db.prepare(
+            await tx.execute(
               `UPDATE knowledge_gaps
                SET gap_score = ?, signals_json = ?, updated_at = ?
-               WHERE id = ?`
-            ).run(nextGapScore, nextSignals, ts, existingGap.id);
+               WHERE id = ?`,
+              [nextGapScore, nextSignals, ts, existingGap.id]
+            );
           } else {
-            db.prepare(
+            await tx.execute(
               `INSERT INTO knowledge_gaps (
                  id, user_id, subject_id, chunk_id, block_index, concept_label,
                  gap_score, signals_json, status, updated_at
-               ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'open', ?)`
-            ).run(
-              newId(),
-              effectiveUserId,
-              targetSubjectId,
-              entry.chunkId ?? null,
-              conceptLabel,
-              entry.cause === "conceptual_gap" ? 0.72 : 0.62,
-              JSON.stringify({
-                source: "mock_error_log",
-                attempt_id: attemptId,
-                cause: entry.cause,
-                note: entry.note,
-                mock_error_count: 1,
-              }),
-              ts
+               ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'open', ?)`,
+              [
+                newId(),
+                effectiveUserId,
+                targetSubjectId,
+                entry.chunkId ?? null,
+                conceptLabel,
+                entry.cause === "conceptual_gap" ? 0.72 : 0.62,
+                JSON.stringify({
+                  source: "mock_error_log",
+                  attempt_id: attemptId,
+                  cause: entry.cause,
+                  note: entry.note,
+                  mock_error_count: 1,
+                }),
+                ts,
+              ]
             );
           }
           syncedGapCount += 1;
         }
       });
-      tx();
 
       return NextResponse.json({
         ok: true,
@@ -1011,34 +1010,32 @@ export async function GET(
   try {
     await connection();
     const { id: trackId } = await context.params;
-    return await withTrackAccess(req, trackId, ({ effectiveUserId }) => {
+    return await withTrackAccess(req, trackId, async ({ effectiveUserId }) => {
       const stageIdFilter = req.nextUrl.searchParams.get("stageId");
-      const db = getDb();
+      const db = await getDbClient();
       const rows = stageIdFilter
-        ? (db
-            .prepare(
-              `SELECT * FROM exam_mock_attempts
-               WHERE track_id = ? AND user_id = ? AND stage_id = ?
-               ORDER BY created_at DESC`
-            )
-            .all(trackId, effectiveUserId, stageIdFilter) as Array<
+        ? await db.query<
             Omit<ExamMockAttempt, "qualified"> & { qualified: number | null }
-          >)
-        : (db
-            .prepare(
-              `SELECT * FROM exam_mock_attempts
-               WHERE track_id = ? AND user_id = ?
-               ORDER BY created_at DESC`
-            )
-            .all(trackId, effectiveUserId) as Array<
+          >(
+            `SELECT * FROM exam_mock_attempts
+             WHERE track_id = ? AND user_id = ? AND stage_id = ?
+             ORDER BY created_at DESC`,
+            [trackId, effectiveUserId, stageIdFilter]
+          )
+        : await db.query<
             Omit<ExamMockAttempt, "qualified"> & { qualified: number | null }
-          >);
+          >(
+            `SELECT * FROM exam_mock_attempts
+             WHERE track_id = ? AND user_id = ?
+             ORDER BY created_at DESC`,
+            [trackId, effectiveUserId]
+          );
 
       const attempts: ExamMockAttempt[] = rows.map((r) => ({
         ...r,
         qualified: r.qualified === null ? null : Boolean(r.qualified),
       }));
-      const { stages, sections } = loadTrackExamEntities(trackId);
+      const { stages, sections } = await loadTrackExamEntities(trackId);
       return NextResponse.json({ attempts, stages, sections });
     });
   } catch (err) {
@@ -1069,7 +1066,7 @@ export async function POST(
           );
         }
 
-        const { subjectLinks } = loadTrackExamEntities(trackId);
+        const { subjectLinks } = await loadTrackExamEntities(trackId);
         const targetSubjectId =
           sectionSubjectId || subjectLinks[0]?.subject_id || "";
 
@@ -1084,7 +1081,7 @@ export async function POST(
           }
 
           let transcript = "";
-          if (hasConfiguredApiKey()) {
+          if (await hasConfiguredApiKey()) {
             try {
               const turn = await aiProvider.answerLiveVoiceTurn({
                 systemPrompt: `Transcribe the candidate's spoken exam response accurately for "${track.title}".`,
@@ -1125,7 +1122,7 @@ export async function POST(
         }
 
         let ocrText = "";
-        if (hasConfiguredApiKey()) {
+        if (await hasConfiguredApiKey()) {
           try {
             ocrText = await aiProvider.ocrImageToMarkdown({
               base64Data: buffer.toString("base64"),
@@ -1161,7 +1158,7 @@ export async function POST(
       };
 
       const action = body.action || "generate";
-      const { stages, sections, subjectLinks } = loadTrackExamEntities(trackId);
+      const { stages, sections, subjectLinks } = await loadTrackExamEntities(trackId);
       const trackSubjectIds = subjectLinks.map((l) => l.subject_id);
 
       const stage = body.stageId
@@ -1219,7 +1216,7 @@ export async function POST(
           const secSubjectIds = sec.subject_id
             ? [sec.subject_id, ...trackSubjectIds]
             : trackSubjectIds;
-          let materials = loadGroundingMaterials(secSubjectIds);
+          let materials = await loadGroundingMaterials(secSubjectIds);
           if (materials.length === 0) {
             materials = [
               {
@@ -1232,7 +1229,7 @@ export async function POST(
           }
 
           let generated: ExamQuestionSpec[] | null = null;
-          if (hasConfiguredApiKey()) {
+          if (await hasConfiguredApiKey()) {
             generated = await generateSectionQuestionsWithAI({
               trackTitle: track.title,
               stageTitle: stage.title,
@@ -1414,63 +1411,64 @@ export async function POST(
             ? Math.max(0, Math.round(body.durationUsedSec))
             : null;
 
-        const db = getDb();
-        const tx = db.transaction(() => {
-          db.prepare(
+        const db = await getDbClient();
+        await db.transaction(async (tx) => {
+          await tx.execute(
             `INSERT INTO exam_mock_attempts (
               id, user_id, track_id, stage_id, mode, raw_score, scaled_score, max_score,
               qualified, section_breakdown_json, responses_json, duration_used_sec, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          ).run(
-            attemptId,
-            effectiveUserId,
-            trackId,
-            stage.id,
-            mode,
-            stageResult.rawScore,
-            stageResult.scaledScore,
-            stageResult.maxScore,
-            stageResult.qualified ? 1 : 0,
-            JSON.stringify(
-              attachTimingAndErrorDefaults(
-                stageResult,
-                body.sectionTimeSec,
-                body.timeSplitTargetsMin
-              )
-            ),
-            JSON.stringify(gradedResponsesBySectionId),
-            durationUsedSec,
-            ts
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              attemptId,
+              effectiveUserId,
+              trackId,
+              stage.id,
+              mode,
+              stageResult.rawScore,
+              stageResult.scaledScore,
+              stageResult.maxScore,
+              stageResult.qualified ? 1 : 0,
+              JSON.stringify(
+                attachTimingAndErrorDefaults(
+                  stageResult,
+                  body.sectionTimeSec,
+                  body.timeSplitTargetsMin
+                )
+              ),
+              JSON.stringify(gradedResponsesBySectionId),
+              durationUsedSec,
+              ts,
+            ]
           );
 
           // Update exemption state if threshold met (and preserve existing exemptions)
           if (stageResult.newlyExemptedSectionIds.length > 0) {
-            const updateExempt = db.prepare(
-              "UPDATE exam_sections SET is_exempt = 1 WHERE id = ? AND track_id = ?"
-            );
+            const updateExemptSql =
+              "UPDATE exam_sections SET is_exempt = 1 WHERE id = ? AND track_id = ?";
             for (const secId of stageResult.newlyExemptedSectionIds) {
-              updateExempt.run(secId, trackId);
+              await tx.execute(updateExemptSql, [secId, trackId]);
             }
           }
 
-          db.prepare(
-            "UPDATE goal_tracks SET updated_at = ? WHERE id = ?"
-          ).run(ts, trackId);
+          await tx.execute("UPDATE goal_tracks SET updated_at = ? WHERE id = ?", [
+            ts,
+            trackId,
+          ]);
         });
-        tx();
 
-        const attemptRow = db
-          .prepare("SELECT * FROM exam_mock_attempts WHERE id = ?")
-          .get(attemptId) as Omit<ExamMockAttempt, "qualified"> & {
-          qualified: number | null;
-        };
+        const attemptRow = await db.queryOne<
+          Omit<ExamMockAttempt, "qualified"> & { qualified: number | null }
+        >("SELECT * FROM exam_mock_attempts WHERE id = ?", [attemptId]);
+        if (!attemptRow) {
+          throw new Error("Failed to load saved mock attempt.");
+        }
         const attempt: ExamMockAttempt = {
           ...attemptRow,
           qualified:
             attemptRow.qualified === null ? null : Boolean(attemptRow.qualified),
         };
 
-        const refreshed = loadTrackExamEntities(trackId);
+        const refreshed = await loadTrackExamEntities(trackId);
         return NextResponse.json({
           attempt,
           stageResult,

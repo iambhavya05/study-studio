@@ -231,7 +231,7 @@ export async function POST(
         }
       }
 
-      const result = applyDynamicPivot({
+      const result = await applyDynamicPivot({
         trackId: track.id,
         strategy: rawBody.strategy as PivotStrategy,
         objectiveId,

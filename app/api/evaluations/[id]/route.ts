@@ -14,9 +14,9 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertEvaluationOwnership(id, scope);
-      const data = getEvaluationWithQuestions(id);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertEvaluationOwnership(id, scope);
+      const data = await getEvaluationWithQuestions(id);
       if (!data) {
         return NextResponse.json(
           { error: "Evaluation not found." },
@@ -37,12 +37,12 @@ export async function PATCH(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertEvaluationOwnership(id, scope);
+      await assertEvaluationOwnership(id, scope);
       const body = (await req.json()) as { actual_duration_sec?: number };
       if (typeof body.actual_duration_sec === "number") {
-        updateEvaluationElapsedTime(id, body.actual_duration_sec);
+        await updateEvaluationElapsedTime(id, body.actual_duration_sec);
       }
-      const data = getEvaluationWithQuestions(id);
+      const data = await getEvaluationWithQuestions(id);
       if (!data) {
         return NextResponse.json(
           { error: "Evaluation not found." },

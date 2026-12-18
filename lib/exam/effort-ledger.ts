@@ -1,5 +1,5 @@
-import type Database from "better-sqlite3";
-import { getDb, newId, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
+import { newId, nowIso } from "@/lib/db";
 import { computeCutoffRoiSummary } from "@/lib/exam/cutoff-roi";
 import type {
   CriticalRiskItem,
@@ -125,30 +125,30 @@ function normalizeIsoDate(dateStr?: string | null): string {
   return nowIso().slice(0, 10);
 }
 
-function assertTrackRow(db: Database.Database, trackId: string): GoalTrackRow {
+async function assertTrackRow(db: DbClient, trackId: string): Promise<GoalTrackRow> {
   const clean = (trackId || "").trim();
   if (!clean) {
     throw new EffortLedgerError("trackId is required.", 400, "MISSING_TRACK_ID");
   }
-  const row = db
-    .prepare("SELECT id, title, config_json, created_at FROM goal_tracks WHERE id = ? LIMIT 1")
-    .get(clean) as GoalTrackRow | undefined;
+  const row = await db.queryOne<GoalTrackRow>(
+    "SELECT id, title, config_json, created_at FROM goal_tracks WHERE id = ? LIMIT 1",
+    [clean]
+  );
   if (!row) {
     throw new EffortLedgerError("Goal track not found.", 404, "TRACK_NOT_FOUND");
   }
   return row;
 }
 
-function runInTx<T>(db: Database.Database, fn: () => T): T {
-  if (db.inTransaction) return fn();
-  return db.transaction(fn)();
+function runInTx<T>(db: DbClient, fn: (tx: DbClient) => Promise<T>): Promise<T> {
+  return db.transaction(fn);
 }
 
-function resolveTrackBenchmarkSecPerQ(
-  db: Database.Database,
+async function resolveTrackBenchmarkSecPerQ(
+  db: DbClient,
   track: GoalTrackRow,
   events: RawLedgerRow[]
-): number | null {
+): Promise<number | null> {
   // 1. From effort_ledger_events
   let wSum = 0;
   let valSum = 0;
@@ -171,23 +171,21 @@ function resolveTrackBenchmarkSecPerQ(
   }
 
   // 3. From objective exam_sections / exam_stages duration vs question count
-  const stageRows = db
-    .prepare(
-      "SELECT id, duration_minutes FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(track.id) as Array<{ id: string; duration_minutes: number | null }>;
-  const secRows = db
-    .prepare(
-      `SELECT stage_id, question_count, section_duration_minutes, is_exempt, is_optional
-       FROM exam_sections WHERE track_id = ? AND is_exempt = 0`
-    )
-    .all(track.id) as Array<{
+  const stageRows = await db.query<{ id: string; duration_minutes: number | null }>(
+    "SELECT id, duration_minutes FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC",
+    [track.id]
+  );
+  const secRows = await db.query<{
     stage_id: string;
     question_count: number | null;
     section_duration_minutes: number | null;
     is_exempt: number;
     is_optional: number;
-  }>;
+  }>(
+    `SELECT stage_id, question_count, section_duration_minutes, is_exempt, is_optional
+     FROM exam_sections WHERE track_id = ? AND is_exempt = 0`,
+    [track.id]
+  );
 
   let totalSec = 0;
   let totalQ = 0;
@@ -291,7 +289,7 @@ function normalizeLedgerRow(row: RawLedgerRow): EffortLedgerEvent {
 /**
  * Records a verified 4-bucket effort ledger event into SQLite.
  */
-export function recordEffortLedgerEvent(
+export async function recordEffortLedgerEvent(
   input: {
     trackId: string;
     syllabusNodeId?: string | null;
@@ -303,10 +301,10 @@ export function recordEffortLedgerEvent(
     examBenchmarkSecPerQ?: number | null;
     recordedAt?: string;
   },
-  dbOverride?: Database.Database
-): EffortLedgerEvent {
-  const db = dbOverride ?? getDb();
-  const track = assertTrackRow(db, input.trackId);
+  dbOverride?: DbClient
+): Promise<EffortLedgerEvent> {
+  const db = dbOverride ?? (await getDbClient());
+  const track = await assertTrackRow(db, input.trackId);
 
   if (!VALID_BUCKETS.has(input.effortBucket)) {
     throw new EffortLedgerError(
@@ -339,11 +337,10 @@ export function recordEffortLedgerEvent(
 
   const syllabusNodeId = input.syllabusNodeId?.trim() || null;
   if (syllabusNodeId) {
-    const nodeExists = db
-      .prepare(
-        "SELECT id FROM syllabus_nodes WHERE id = ? AND track_id = ? LIMIT 1"
-      )
-      .get(syllabusNodeId, track.id) as { id: string } | undefined;
+    const nodeExists = await db.queryOne<{ id: string }>(
+      "SELECT id FROM syllabus_nodes WHERE id = ? AND track_id = ? LIMIT 1",
+      [syllabusNodeId, track.id]
+    );
     if (!nodeExists) {
       throw new EffortLedgerError(
         "Referenced syllabusNodeId does not belong to this track.",
@@ -355,11 +352,10 @@ export function recordEffortLedgerEvent(
 
   const cadenceBlockId = input.cadenceBlockId?.trim() || null;
   if (cadenceBlockId) {
-    const blockExists = db
-      .prepare(
-        "SELECT id FROM cadence_blocks WHERE id = ? AND track_id = ? LIMIT 1"
-      )
-      .get(cadenceBlockId, track.id) as { id: string } | undefined;
+    const blockExists = await db.queryOne<{ id: string }>(
+      "SELECT id FROM cadence_blocks WHERE id = ? AND track_id = ? LIMIT 1",
+      [cadenceBlockId, track.id]
+    );
     if (!blockExists) {
       throw new EffortLedgerError(
         "Referenced cadenceBlockId does not belong to this track.",
@@ -405,47 +401,48 @@ export function recordEffortLedgerEvent(
   const id = newId();
   const recordedAt = input.recordedAt?.trim() || nowIso();
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO effort_ledger_events (
       id, track_id, syllabus_node_id, cadence_block_id, effort_bucket,
       active_seconds, questions_attempted, avg_sec_per_q,
       exam_benchmark_sec_per_q, recorded_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    track.id,
-    syllabusNodeId,
-    cadenceBlockId,
-    input.effortBucket,
-    roundedActiveSeconds,
-    roundedQuestions,
-    avgSecPerQ,
-    examBenchmarkSecPerQ,
-    recordedAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      track.id,
+      syllabusNodeId,
+      cadenceBlockId,
+      input.effortBucket,
+      roundedActiveSeconds,
+      roundedQuestions,
+      avgSecPerQ,
+      examBenchmarkSecPerQ,
+      recordedAt,
+    ]
   );
 
-  const row = db
-    .prepare("SELECT * FROM effort_ledger_events WHERE id = ? LIMIT 1")
-    .get(id) as RawLedgerRow;
+  const row = (await db.queryOne<RawLedgerRow>(
+    "SELECT * FROM effort_ledger_events WHERE id = ? LIMIT 1",
+    [id]
+  ))!;
   return normalizeLedgerRow(row);
 }
 
-export function listEffortLedgerEvents(
+export async function listEffortLedgerEvents(
   trackId: string,
   limit = 50,
-  dbOverride?: Database.Database
-): EffortLedgerEvent[] {
-  const db = dbOverride ?? getDb();
-  const track = assertTrackRow(db, trackId);
+  dbOverride?: DbClient
+): Promise<EffortLedgerEvent[]> {
+  const db = dbOverride ?? (await getDbClient());
+  const track = await assertTrackRow(db, trackId);
   const safeLimit = Math.min(200, Math.max(1, Math.round(limit)));
-  const rows = db
-    .prepare(
-      `SELECT * FROM effort_ledger_events
-       WHERE track_id = ?
-       ORDER BY recorded_at DESC
-       LIMIT ?`
-    )
-    .all(track.id, safeLimit) as RawLedgerRow[];
+  const rows = await db.query<RawLedgerRow>(
+    `SELECT * FROM effort_ledger_events
+     WHERE track_id = ?
+     ORDER BY recorded_at DESC
+     LIMIT ?`,
+    [track.id, safeLimit]
+  );
   return rows.map(normalizeLedgerRow);
 }
 
@@ -453,27 +450,26 @@ export function listEffortLedgerEvents(
  * Aggregates 4-bucket effort split, active hours, speed vs benchmark ratio,
  * verified maturity points, and yield per hour for a track.
  */
-export function getEffortToYieldReport(
+export async function getEffortToYieldReport(
   trackId: string,
-  dbOverride?: Database.Database
-): EffortToYieldReport {
-  const db = dbOverride ?? getDb();
-  const track = assertTrackRow(db, trackId);
+  dbOverride?: DbClient
+): Promise<EffortToYieldReport> {
+  const db = dbOverride ?? (await getDbClient());
+  const track = await assertTrackRow(db, trackId);
 
-  const events = db
-    .prepare(
-      `SELECT * FROM effort_ledger_events
-       WHERE track_id = ?
-       ORDER BY recorded_at DESC`
-    )
-    .all(track.id) as RawLedgerRow[];
+  const events = await db.query<RawLedgerRow>(
+    `SELECT * FROM effort_ledger_events
+     WHERE track_id = ?
+     ORDER BY recorded_at DESC`,
+    [track.id]
+  );
 
   const totalActiveSeconds = events.reduce(
     (acc, e) => acc + Math.max(0, Number(e.active_seconds ?? 0)),
     0
   );
   const totalActiveHours = round2(totalActiveSeconds / 3600);
-  const trackBenchmark = resolveTrackBenchmarkSecPerQ(db, track, events);
+  const trackBenchmark = await resolveTrackBenchmarkSecPerQ(db, track, events);
   const overallSpeed = computeAggregateSpeedFromEvents(events);
 
   const buckets: EffortBucketBreakdown[] = BUCKET_ORDER.map((bucket) => {
@@ -522,15 +518,14 @@ export function getEffortToYieldReport(
   });
 
   // Leaf maturity points
-  const nodes = db
-    .prepare(
-      "SELECT id, parent_id, maturity_level FROM syllabus_nodes WHERE track_id = ?"
-    )
-    .all(track.id) as Array<{
+  const nodes = await db.query<{
     id: string;
     parent_id: string | null;
     maturity_level: number;
-  }>;
+  }>(
+    "SELECT id, parent_id, maturity_level FROM syllabus_nodes WHERE track_id = ?",
+    [track.id]
+  );
   const parentIds = new Set(
     nodes
       .map((n) => n.parent_id)
@@ -544,19 +539,18 @@ export function getEffortToYieldReport(
     totalActiveHours > 0 ? round2(verifiedMaturityPoints / totalActiveHours) : 0;
 
   // Projected margin delta from recent mocks (or completed block yields)
-  const mockRows = db
-    .prepare(
-      `SELECT raw_score, scaled_score, max_score
-       FROM exam_mock_attempts
-       WHERE track_id = ?
-       ORDER BY created_at DESC
-       LIMIT 2`
-    )
-    .all(track.id) as Array<{
+  const mockRows = await db.query<{
     raw_score: number | null;
     scaled_score: number | null;
     max_score: number | null;
-  }>;
+  }>(
+    `SELECT raw_score, scaled_score, max_score
+     FROM exam_mock_attempts
+     WHERE track_id = ?
+     ORDER BY created_at DESC
+     LIMIT 2`,
+    [track.id]
+  );
   let projectedCutoffMarginDelta = 0;
   if (mockRows.length >= 2) {
     const sLatest = mockRows[0].scaled_score ?? mockRows[0].raw_score;
@@ -570,12 +564,11 @@ export function getEffortToYieldReport(
       projectedCutoffMarginDelta = round2(sLatest - sPrev);
     }
   } else {
-    const completedBlocks = db
-      .prepare(
-        `SELECT yield_delta_json FROM cadence_blocks
-         WHERE track_id = ? AND status = 'completed'`
-      )
-      .all(track.id) as Array<{ yield_delta_json: string }>;
+    const completedBlocks = await db.query<{ yield_delta_json: string }>(
+      `SELECT yield_delta_json FROM cadence_blocks
+       WHERE track_id = ? AND status = 'completed'`,
+      [track.id]
+    );
     for (const cb of completedBlocks) {
       const yd = safeParseJson<Record<string, unknown>>(cb.yield_delta_json, {});
       const md = Number(yd.marginDelta);
@@ -614,40 +607,33 @@ interface CandidateRisk {
  * `supply_gap_high_weight`, `retention_decay`, `ca_backlog`, `speed_deficit`),
  * upserting open risks and automatically resolving cleared risks in `critical_risks`.
  */
-export function evaluateCriticalRisks(
+export async function evaluateCriticalRisks(
   trackId: string,
   opts?: { asOfDate?: string; includeResolved?: boolean },
-  dbOverride?: Database.Database
-): CriticalRiskItem[] {
-  const db = dbOverride ?? getDb();
-  const track = assertTrackRow(db, trackId);
+  dbOverride?: DbClient
+): Promise<CriticalRiskItem[]> {
+  const db = dbOverride ?? (await getDbClient());
+  const track = await assertTrackRow(db, trackId);
   const asOfIso = normalizeIsoDate(opts?.asOfDate);
   const asOfDay = toUtcDayNumber(asOfIso)!;
 
-  const roiSummary = computeCutoffRoiSummary(track.id, { asOfDate: asOfIso }, db);
+  const roiSummary = await computeCutoffRoiSummary(track.id, { asOfDate: asOfIso }, db);
   const stageProjectionById = new Map(
     roiSummary.stages.map((s) => [s.stageId, s])
   );
 
-  const stages = db
-    .prepare(
-      "SELECT id, title, stage_kind, gate_rules_json, order_index FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(track.id) as Array<{
+  const stages = await db.query<{
     id: string;
     title: string;
     stage_kind: string;
     gate_rules_json: string;
     order_index: number;
-  }>;
+  }>(
+    "SELECT id, title, stage_kind, gate_rules_json, order_index FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC",
+    [track.id]
+  );
 
-  const sections = db
-    .prepare(
-      `SELECT id, stage_id, subject_id, title, marks_weight, question_count,
-              section_duration_minutes, scoring_rules_json, is_optional, is_exempt
-       FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC`
-    )
-    .all(track.id) as Array<{
+  const sections = await db.query<{
     id: string;
     stage_id: string;
     subject_id: string | null;
@@ -658,14 +644,14 @@ export function evaluateCriticalRisks(
     scoring_rules_json: string;
     is_optional: number;
     is_exempt: number;
-  }>;
+  }>(
+    `SELECT id, stage_id, subject_id, title, marks_weight, question_count,
+            section_duration_minutes, scoring_rules_json, is_optional, is_exempt
+     FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC`,
+    [track.id]
+  );
 
-  const mockAttempts = db
-    .prepare(
-      `SELECT id, stage_id, raw_score, scaled_score, max_score, qualified, section_breakdown_json, created_at
-       FROM exam_mock_attempts WHERE track_id = ? ORDER BY created_at DESC`
-    )
-    .all(track.id) as Array<{
+  const mockAttempts = await db.query<{
     id: string;
     stage_id: string | null;
     raw_score: number | null;
@@ -674,15 +660,13 @@ export function evaluateCriticalRisks(
     qualified: number | null;
     section_breakdown_json: string;
     created_at: string;
-  }>;
+  }>(
+    `SELECT id, stage_id, raw_score, scaled_score, max_score, qualified, section_breakdown_json, created_at
+     FROM exam_mock_attempts WHERE track_id = ? ORDER BY created_at DESC`,
+    [track.id]
+  );
 
-  const allNodes = db
-    .prepare(
-      `SELECT id, subject_id, parent_id, title, weight, source_count,
-              maturity_level, avg_sec_per_q, updated_at
-       FROM syllabus_nodes WHERE track_id = ? ORDER BY order_index ASC, title ASC`
-    )
-    .all(track.id) as Array<{
+  const allNodes = await db.query<{
     id: string;
     subject_id: string | null;
     parent_id: string | null;
@@ -692,7 +676,12 @@ export function evaluateCriticalRisks(
     maturity_level: number;
     avg_sec_per_q: number;
     updated_at: string;
-  }>;
+  }>(
+    `SELECT id, subject_id, parent_id, title, weight, source_count,
+            maturity_level, avg_sec_per_q, updated_at
+     FROM syllabus_nodes WHERE track_id = ? ORDER BY order_index ASC, title ASC`,
+    [track.id]
+  );
 
   const parentIds = new Set(
     allNodes
@@ -701,11 +690,10 @@ export function evaluateCriticalRisks(
   );
   const leafNodes = allNodes.filter((n) => !parentIds.has(n.id));
 
-  const ledgerEvents = db
-    .prepare(
-      "SELECT * FROM effort_ledger_events WHERE track_id = ? ORDER BY recorded_at DESC"
-    )
-    .all(track.id) as RawLedgerRow[];
+  const ledgerEvents = await db.query<RawLedgerRow>(
+    "SELECT * FROM effort_ledger_events WHERE track_id = ? ORDER BY recorded_at DESC",
+    [track.id]
+  );
 
   const candidates: CandidateRisk[] = [];
 
@@ -913,18 +901,17 @@ export function evaluateCriticalRisks(
   }
 
   // 3. retention_decay
-  const stageTargets = db
-    .prepare(
-      `SELECT snt.syllabus_node_id, snt.stage_maturity_level, snt.last_verified_at
-       FROM stage_node_targets snt
-       JOIN syllabus_nodes sn ON sn.id = snt.syllabus_node_id
-       WHERE sn.track_id = ?`
-    )
-    .all(track.id) as Array<{
+  const stageTargets = await db.query<{
     syllabus_node_id: string;
     stage_maturity_level: number;
     last_verified_at: string | null;
-  }>;
+  }>(
+    `SELECT snt.syllabus_node_id, snt.stage_maturity_level, snt.last_verified_at
+     FROM stage_node_targets snt
+     JOIN syllabus_nodes sn ON sn.id = snt.syllabus_node_id
+     WHERE sn.track_id = ?`,
+    [track.id]
+  );
   const targetsByNode = new Map<
     string,
     Array<{ stage_maturity_level: number; last_verified_at: string | null }>
@@ -960,14 +947,13 @@ export function evaluateCriticalRisks(
       ? trackCfg.examProfileId.trim()
       : "";
   if (linkedProfileId) {
-    const dueRows = db
-      .prepare(
-        `SELECT ln.title
-         FROM node_mastery_fsrs nmf
-         JOIN learning_nodes ln ON ln.id = nmf.node_id
-         WHERE ln.exam_profile_id = ? AND nmf.state = 'review_due'`
-      )
-      .all(linkedProfileId) as Array<{ title: string }>;
+    const dueRows = await db.query<{ title: string }>(
+      `SELECT ln.title
+       FROM node_mastery_fsrs nmf
+       JOIN learning_nodes ln ON ln.id = nmf.node_id
+       WHERE ln.exam_profile_id = ? AND nmf.state = 'review_due'`,
+      [linkedProfileId]
+    );
     for (const dr of dueRows) {
       fsrsDueTitles.add(dr.title.trim().toLowerCase());
     }
@@ -1035,48 +1021,45 @@ export function evaluateCriticalRisks(
   }
 
   // 4. ca_backlog
-  const caSubjRows = db
-    .prepare(
-      `SELECT DISTINCT s.id
-       FROM subjects s
-       WHERE s.subject_mode = 'current_affairs'
-         AND (
-           s.id IN (SELECT subject_id FROM track_subjects WHERE track_id = ?)
-           OR s.id IN (SELECT subject_id FROM exam_sections WHERE track_id = ? AND subject_id IS NOT NULL)
-           OR s.id IN (SELECT subject_id FROM syllabus_nodes WHERE track_id = ? AND subject_id IS NOT NULL)
-         )`
-    )
-    .all(track.id, track.id, track.id) as Array<{ id: string }>;
+  const caSubjRows = await db.query<{ id: string }>(
+    `SELECT DISTINCT s.id
+     FROM subjects s
+     WHERE s.subject_mode = 'current_affairs'
+       AND (
+         s.id IN (SELECT subject_id FROM track_subjects WHERE track_id = ?)
+         OR s.id IN (SELECT subject_id FROM exam_sections WHERE track_id = ? AND subject_id IS NOT NULL)
+         OR s.id IN (SELECT subject_id FROM syllabus_nodes WHERE track_id = ? AND subject_id IS NOT NULL)
+       )`,
+    [track.id, track.id, track.id]
+  );
 
   if (caSubjRows.length > 0) {
     const caSubjectIds = caSubjRows.map((r) => r.id);
     const ph = caSubjectIds.map(() => "?").join(",");
 
-    const latestEntryDates = db
-      .prepare(
-        `SELECT MAX(event_date) AS max_event_date, MAX(last_tested_at) AS max_tested_at
-         FROM ca_entries WHERE subject_id IN (${ph})`
-      )
-      .get(...caSubjectIds) as
-      | { max_event_date: string | null; max_tested_at: string | null }
-      | undefined;
+    const latestEntryDates = await db.queryOne<{
+      max_event_date: string | null;
+      max_tested_at: string | null;
+    }>(
+      `SELECT MAX(event_date) AS max_event_date, MAX(last_tested_at) AS max_tested_at
+       FROM ca_entries WHERE subject_id IN (${ph})`,
+      caSubjectIds
+    );
 
-    const latestSourceDate = db
-      .prepare(
-        `SELECT MAX(edition_date) AS max_edition_date
-         FROM ca_sources WHERE subject_id IN (${ph})`
-      )
-      .get(...caSubjectIds) as { max_edition_date: string | null } | undefined;
+    const latestSourceDate = await db.queryOne<{ max_edition_date: string | null }>(
+      `SELECT MAX(edition_date) AS max_edition_date
+       FROM ca_sources WHERE subject_id IN (${ph})`,
+      caSubjectIds
+    );
 
-    const latestCadenceGrowing = db
-      .prepare(
-        `SELECT MAX(COALESCE(completed_at, scheduled_date)) AS max_cadence_date
-         FROM cadence_blocks
-         WHERE track_id = ?
-           AND block_kind = 'growing_syllabus'
-           AND status IN ('completed', 'in_progress')`
-      )
-      .get(track.id) as { max_cadence_date: string | null } | undefined;
+    const latestCadenceGrowing = await db.queryOne<{ max_cadence_date: string | null }>(
+      `SELECT MAX(COALESCE(completed_at, scheduled_date)) AS max_cadence_date
+       FROM cadence_blocks
+       WHERE track_id = ?
+         AND block_kind = 'growing_syllabus'
+         AND status IN ('completed', 'in_progress')`,
+      [track.id]
+    );
 
     const caNodeIds = new Set(
       allNodes
@@ -1085,11 +1068,10 @@ export function evaluateCriticalRisks(
     );
     const growingBlockIds = new Set(
       (
-        db
-          .prepare(
-            "SELECT id FROM cadence_blocks WHERE track_id = ? AND block_kind = 'growing_syllabus'"
-          )
-          .all(track.id) as Array<{ id: string }>
+        await db.query<{ id: string }>(
+          "SELECT id FROM cadence_blocks WHERE track_id = ? AND block_kind = 'growing_syllabus'",
+          [track.id]
+        )
       ).map((r) => r.id)
     );
 
@@ -1142,7 +1124,7 @@ export function evaluateCriticalRisks(
   }
 
   // 5. speed_deficit
-  const benchmark = resolveTrackBenchmarkSecPerQ(db, track, ledgerEvents);
+  const benchmark = await resolveTrackBenchmarkSecPerQ(db, track, ledgerEvents);
   const ledgerSpeed = computeAggregateSpeedFromEvents(ledgerEvents);
   const nodesWithSpeed = leafNodes.filter((n) => Number(n.avg_sec_per_q ?? 0) > 0);
   const nodesAvgSecPerQ =
@@ -1196,10 +1178,11 @@ export function evaluateCriticalRisks(
     return r.risk_kind;
   };
 
-  runInTx(db, () => {
-    const existingRows = db
-      .prepare("SELECT * FROM critical_risks WHERE track_id = ?")
-      .all(track.id) as RawCriticalRiskRow[];
+  await runInTx(db, async (tx) => {
+    const existingRows = await tx.query<RawCriticalRiskRow>(
+      "SELECT * FROM critical_risks WHERE track_id = ?",
+      [track.id]
+    );
 
     const openByKey = new Map<string, RawCriticalRiskRow>();
     for (const row of existingRows) {
@@ -1214,31 +1197,30 @@ export function evaluateCriticalRisks(
     const activeKeys = new Set<string>();
     const ts = nowIso();
 
-    const updateOpen = db.prepare(
-      `UPDATE critical_risks
+    const updateOpenSql = `UPDATE critical_risks
        SET severity = ?, title = ?, metric_snapshot_json = ?, status = 'open', resolved_at = NULL
-       WHERE id = ?`
-    );
-    const insertOpen = db.prepare(
-      `INSERT INTO critical_risks (
+       WHERE id = ?`;
+    const insertOpenSql = `INSERT INTO critical_risks (
         id, track_id, stage_id, syllabus_node_id, risk_kind, severity,
         title, metric_snapshot_json, status, detected_at, resolved_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, NULL)`
-    );
-    const resolveRisk = db.prepare(
-      `UPDATE critical_risks
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, NULL)`;
+    const resolveRiskSql = `UPDATE critical_risks
        SET status = 'resolved', resolved_at = ?
-       WHERE id = ?`
-    );
+       WHERE id = ?`;
 
     for (const cand of candidates) {
       activeKeys.add(cand.key);
       const existingOpen = openByKey.get(cand.key);
       const snapshotJson = JSON.stringify(cand.metricSnapshot);
       if (existingOpen) {
-        updateOpen.run(cand.severity, cand.title, snapshotJson, existingOpen.id);
+        await tx.execute(updateOpenSql, [
+          cand.severity,
+          cand.title,
+          snapshotJson,
+          existingOpen.id,
+        ]);
       } else {
-        insertOpen.run(
+        await tx.execute(insertOpenSql, [
           newId(),
           track.id,
           cand.stageId,
@@ -1247,8 +1229,8 @@ export function evaluateCriticalRisks(
           cand.severity,
           cand.title,
           snapshotJson,
-          ts
-        );
+          ts,
+        ]);
       }
     }
 
@@ -1256,7 +1238,7 @@ export function evaluateCriticalRisks(
       if (row.status !== "resolved") {
         const key = riskKeyForRow(row);
         if (!activeKeys.has(key)) {
-          resolveRisk.run(ts, row.id);
+          await tx.execute(resolveRiskSql, [ts, row.id]);
         }
       }
     }
@@ -1265,16 +1247,15 @@ export function evaluateCriticalRisks(
   const whereStatus = opts?.includeResolved
     ? ""
     : "AND cr.status != 'resolved'";
-  const finalRows = db
-    .prepare(
-      `SELECT cr.*, es.title AS stage_title, sn.title AS node_title
-       FROM critical_risks cr
-       LEFT JOIN exam_stages es ON es.id = cr.stage_id
-       LEFT JOIN syllabus_nodes sn ON sn.id = cr.syllabus_node_id
-       WHERE cr.track_id = ? ${whereStatus}
-       ORDER BY cr.detected_at DESC`
-    )
-    .all(track.id) as RawCriticalRiskRow[];
+  const finalRows = await db.query<RawCriticalRiskRow>(
+    `SELECT cr.*, es.title AS stage_title, sn.title AS node_title
+     FROM critical_risks cr
+     LEFT JOIN exam_stages es ON es.id = cr.stage_id
+     LEFT JOIN syllabus_nodes sn ON sn.id = cr.syllabus_node_id
+     WHERE cr.track_id = ? ${whereStatus}
+     ORDER BY cr.detected_at DESC`,
+    [track.id]
+  );
 
   const mapped: CriticalRiskItem[] = finalRows.map((r) => ({
     id: r.id,

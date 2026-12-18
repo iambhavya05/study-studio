@@ -1,4 +1,5 @@
-import { getDb, newId, nowIso } from "@/lib/db";
+import { newId, nowIso } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import {
   VIBGYOR_PALETTE,
   type HighlightRecord,
@@ -66,10 +67,10 @@ function normalizeContextText(value: unknown): string | null {
 /**
  * List highlights filtered by optional subjectId, chunkId, and VIBGYOR color.
  */
-export function listHighlights(
+export async function listHighlights(
   filters: ListHighlightsFilters = {}
-): HighlightRecord[] {
-  const db = getDb();
+): Promise<HighlightRecord[]> {
+  const db = await getDbClient();
   const clauses: string[] = [];
   const params: unknown[] = [];
 
@@ -96,25 +97,33 @@ export function listHighlights(
     ? "ORDER BY start_offset ASC, created_at ASC"
     : "ORDER BY created_at DESC";
 
-  return db
-    .prepare(`SELECT * FROM highlights ${where} ${orderBy}`)
-    .all(...params) as HighlightRecord[];
+  return db.query<HighlightRecord>(
+    `SELECT * FROM highlights ${where} ${orderBy}`,
+    params
+  );
 }
 
 /**
  * Fetch a single highlight record by ID, or null if it does not exist.
  */
-export function getHighlight(id: string): HighlightRecord | null {
-  const row = getDb()
-    .prepare("SELECT * FROM highlights WHERE id = ?")
-    .get(id) as HighlightRecord | undefined;
+export async function getHighlight(
+  id: string
+): Promise<HighlightRecord | null> {
+  const db = await getDbClient();
+  const row =
+    (await db.queryOne<HighlightRecord>(
+      "SELECT * FROM highlights WHERE id = ?",
+      [id]
+    )) ?? undefined;
   return row ?? null;
 }
 
 /**
- * Validate and persist a new highlight record in SQLite.
+ * Validate and persist a new highlight record in the database.
  */
-export function createHighlight(input: CreateHighlightInput): HighlightRecord {
+export async function createHighlight(
+  input: CreateHighlightInput
+): Promise<HighlightRecord> {
   if (!isValidVibgyorColor(input.color)) {
     throw new HighlightValidationError(
       `Invalid highlight color "${String(input.color)}". Expected one of: ${Object.keys(VIBGYOR_PALETTE).join(", ")}.`
@@ -154,10 +163,12 @@ export function createHighlight(input: CreateHighlightInput): HighlightRecord {
     throw new HighlightValidationError("note must be a string or null.");
   }
 
-  const db = getDb();
-  const chunkRow = db
-    .prepare("SELECT id, subject_id FROM chunks WHERE id = ?")
-    .get(chunkId) as { id: string; subject_id: string } | undefined;
+  const db = await getDbClient();
+  const chunkRow =
+    (await db.queryOne<{ id: string; subject_id: string }>(
+      "SELECT id, subject_id FROM chunks WHERE id = ?",
+      [chunkId]
+    )) ?? undefined;
 
   if (!chunkRow) {
     throw new HighlightNotFoundError("Chunk not found.");
@@ -167,9 +178,10 @@ export function createHighlight(input: CreateHighlightInput): HighlightRecord {
     typeof input.subject_id === "string" ? input.subject_id.trim() : "";
   const effectiveSubjectId = requestedSubjectId || chunkRow.subject_id;
 
-  const subjectRow = db
-    .prepare("SELECT id FROM subjects WHERE id = ?")
-    .get(effectiveSubjectId) as { id: string } | undefined;
+  const subjectRow =
+    (await db.queryOne<{ id: string }>("SELECT id FROM subjects WHERE id = ?", [
+      effectiveSubjectId,
+    ])) ?? undefined;
 
   if (!subjectRow) {
     throw new HighlightNotFoundError("Subject not found.");
@@ -187,38 +199,40 @@ export function createHighlight(input: CreateHighlightInput): HighlightRecord {
   const suffixContext = normalizeContextText(input.suffix_context);
   const note = normalizeNullableText(input.note);
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO highlights (
        id, subject_id, chunk_id, color, exact_text,
        prefix_context, suffix_context, start_offset, end_offset,
        note, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    effectiveSubjectId,
-    chunkId,
-    input.color,
-    input.exact_text,
-    prefixContext,
-    suffixContext,
-    input.start_offset,
-    input.end_offset,
-    note,
-    ts,
-    ts
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      effectiveSubjectId,
+      chunkId,
+      input.color,
+      input.exact_text,
+      prefixContext,
+      suffixContext,
+      input.start_offset,
+      input.end_offset,
+      note,
+      ts,
+      ts,
+    ]
   );
 
-  return getHighlight(id)!;
+  const created = await getHighlight(id);
+  return created!;
 }
 
 /**
  * Update an existing highlight's color and/or margin note.
  */
-export function updateHighlight(
+export async function updateHighlight(
   id: string,
   patch: UpdateHighlightInput
-): HighlightRecord | null {
-  const existing = getHighlight(id);
+): Promise<HighlightRecord | null> {
+  const existing = await getHighlight(id);
   if (!existing) return null;
 
   let nextColor = existing.color;
@@ -240,13 +254,13 @@ export function updateHighlight(
   }
 
   const ts = nowIso();
-  getDb()
-    .prepare(
-      `UPDATE highlights
-       SET color = ?, note = ?, updated_at = ?
-       WHERE id = ?`
-    )
-    .run(nextColor, nextNote, ts, id);
+  const db = await getDbClient();
+  await db.execute(
+    `UPDATE highlights
+     SET color = ?, note = ?, updated_at = ?
+     WHERE id = ?`,
+    [nextColor, nextNote, ts, id]
+  );
 
   return getHighlight(id);
 }
@@ -254,9 +268,8 @@ export function updateHighlight(
 /**
  * Delete a highlight by ID. Returns true if a row was removed.
  */
-export function deleteHighlight(id: string): boolean {
-  const res = getDb()
-    .prepare("DELETE FROM highlights WHERE id = ?")
-    .run(id);
+export async function deleteHighlight(id: string): Promise<boolean> {
+  const db = await getDbClient();
+  const res = await db.execute("DELETE FROM highlights WHERE id = ?", [id]);
   return res.changes > 0;
 }

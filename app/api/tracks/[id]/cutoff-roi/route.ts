@@ -11,17 +11,17 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withTrackAccess(req, id, () => {
+    return await withTrackAccess(req, id, async () => {
       const focusStageId =
         req.nextUrl.searchParams.get("focusStageId")?.trim() || null;
       const asOfDate =
         req.nextUrl.searchParams.get("asOfDate")?.trim() || undefined;
 
-      const summary = computeCutoffRoiSummary(id, {
+      const summary = await computeCutoffRoiSummary(id, {
         focusStageId,
         asOfDate,
       });
-      const criticalRisks = evaluateCriticalRisks(id, { asOfDate });
+      const criticalRisks = await evaluateCriticalRisks(id, { asOfDate });
 
       return NextResponse.json({ summary, criticalRisks });
     });

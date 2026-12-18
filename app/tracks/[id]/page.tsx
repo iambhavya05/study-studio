@@ -1,12 +1,18 @@
 import { Suspense } from "react";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { connection } from "next/server";
 import {
   getPublicSettings,
   LOCAL_GUEST_USER_ID,
   runWithUserScope,
 } from "@/lib/db";
-import { getDbUserScope, requireUser } from "@/lib/auth/session";
+import { ReconsentRequiredError } from "@/lib/auth/google-tokens";
+import {
+  getDbUserScope,
+  isLocalGuestAllowed,
+  requireUser,
+  UnauthorizedError,
+} from "@/lib/auth/session";
 import { loadHydratedTrackBundle } from "@/lib/tracks/queries";
 import { TrackWorkspaceClient } from "@/components/TrackWorkspaceClient";
 
@@ -16,16 +22,28 @@ async function TrackWorkspaceContent({
   params: Promise<{ id: string }>;
 }) {
   await connection();
-  const user = await requireUser();
+  const { id } = await params;
+
+  let user;
+  try {
+    user = await requireUser();
+  } catch (err) {
+    const callbackUrl = encodeURIComponent(`/tracks/${id}`);
+    if (err instanceof ReconsentRequiredError) {
+      redirect(`/signin?reason=reconsent&callbackUrl=${callbackUrl}`);
+    }
+    if (err instanceof UnauthorizedError && !isLocalGuestAllowed()) {
+      redirect(`/signin?callbackUrl=${callbackUrl}`);
+    }
+    throw err;
+  }
   const scope = getDbUserScope(user.id);
   const effectiveUserId = scope ?? LOCAL_GUEST_USER_ID;
 
-  const { id } = await params;
-
-  const data = runWithUserScope(scope, () => {
-    const bundle = loadHydratedTrackBundle(id, effectiveUserId, scope);
+  const data = await runWithUserScope(scope, async () => {
+    const bundle = await loadHydratedTrackBundle(id, effectiveUserId, scope);
     if (!bundle) return null;
-    const settings = getPublicSettings(scope);
+    const settings = await getPublicSettings(scope);
     return { bundle, settings };
   });
 

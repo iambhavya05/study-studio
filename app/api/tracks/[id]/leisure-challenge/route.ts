@@ -10,10 +10,10 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withTrackAccess(req, id, () => {
+    return await withTrackAccess(req, id, async () => {
       const asOfDate =
         req.nextUrl.searchParams.get("asOfDate")?.trim() || undefined;
-      const offer = evaluateLeisureGate(id, { asOfDate });
+      const offer = await evaluateLeisureGate(id, { asOfDate });
       return NextResponse.json({ ...offer, offer });
     });
   } catch (err) {

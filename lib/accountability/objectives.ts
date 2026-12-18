@@ -1,5 +1,5 @@
-import type Database from "better-sqlite3";
-import { getDb, newId, nowIso } from "@/lib/db";
+import { newId, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
 import type { ExamCatalogEntry } from "@/types/study-studio-v6-5";
 import type {
   FairReviewFactorKey,
@@ -480,38 +480,45 @@ interface RawObjectiveRow extends ObjectiveRecord {
   revisions_count: number;
 }
 
-function hydrateObjectivesForTrack(
-  db: Database.Database,
+function isDbClient(value: unknown): value is DbClient {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as DbClient).query === "function" &&
+    typeof (value as DbClient).execute === "function"
+  );
+}
+
+async function hydrateObjectivesForTrack(
+  db: DbClient,
   trackId: string
-): ObjectiveWithHierarchy[] {
-  const rows = db
-    .prepare(
-      `SELECT
-         o.*,
-         es.title AS stage_title,
-         es.order_index AS stage_order_index,
-         (SELECT COUNT(*) FROM objective_revisions r WHERE r.objective_id = o.id) AS revisions_count
-       FROM objectives o
-       LEFT JOIN exam_stages es ON es.id = o.stage_id
-       WHERE o.track_id = ?
-       ORDER BY
-         CASE WHEN o.parent_objective_id IS NULL THEN 0 ELSE 1 END ASC,
-         COALESCE(es.order_index, 999999) ASC,
-         o.created_at ASC`
-    )
-    .all(trackId) as RawObjectiveRow[];
+): Promise<ObjectiveWithHierarchy[]> {
+  const rows = await db.query<RawObjectiveRow>(
+    `SELECT
+       o.*,
+       es.title AS stage_title,
+       es.order_index AS stage_order_index,
+       (SELECT COUNT(*) FROM objective_revisions r WHERE r.objective_id = o.id) AS revisions_count
+     FROM objectives o
+     LEFT JOIN exam_stages es ON es.id = o.stage_id
+     WHERE o.track_id = ?
+     ORDER BY
+       CASE WHEN o.parent_objective_id IS NULL THEN 0 ELSE 1 END ASC,
+       COALESCE(es.order_index, 999999) ASC,
+       o.created_at ASC`,
+    [trackId]
+  );
 
   if (rows.length === 0) return [];
 
-  const versions = db
-    .prepare(
-      `SELECT ov.*
-       FROM objective_versions ov
-       JOIN objectives o ON o.id = ov.objective_id
-       WHERE o.track_id = ?
-       ORDER BY ov.version_number DESC`
-    )
-    .all(trackId) as ObjectiveVersion[];
+  const versions = await db.query<ObjectiveVersion>(
+    `SELECT ov.*
+     FROM objective_versions ov
+     JOIN objectives o ON o.id = ov.objective_id
+     WHERE o.track_id = ?
+     ORDER BY ov.version_number DESC`,
+    [trackId]
+  );
 
   const versionById = new Map<string, ObjectiveVersion>();
   const latestVersionByObjectiveId = new Map<string, ObjectiveVersion>();
@@ -589,46 +596,48 @@ function hydrateObjectivesForTrack(
   return roots;
 }
 
-export function listTrackObjectiveHierarchy(
+export async function listTrackObjectiveHierarchy(
   trackId: string,
-  dbOverride?: Database.Database
-): ObjectiveWithHierarchy[] {
-  const db = dbOverride ?? getDb();
+  dbOverride?: DbClient
+): Promise<ObjectiveWithHierarchy[]> {
+  const db = dbOverride ?? (await getDbClient());
   return hydrateObjectivesForTrack(db, trackId);
 }
 
 export function seedTrackObjectiveHierarchy(
   params: SeedTrackObjectiveHierarchyParams,
-  dbOverride?: Database.Database
-): ObjectiveWithHierarchy[];
+  dbOverride?: DbClient
+): Promise<ObjectiveWithHierarchy[]>;
 export function seedTrackObjectiveHierarchy(
-  dbOverride: Database.Database,
+  dbOverride: DbClient,
   params: SeedTrackObjectiveHierarchyParams
-): ObjectiveWithHierarchy[];
-export function seedTrackObjectiveHierarchy(
-  arg1: SeedTrackObjectiveHierarchyParams | Database.Database,
-  arg2?: Database.Database | SeedTrackObjectiveHierarchyParams
-): ObjectiveWithHierarchy[] {
-  const firstIsDb =
-    typeof (arg1 as Database.Database | undefined)?.prepare === "function";
-  const db: Database.Database = firstIsDb
-    ? (arg1 as Database.Database)
-    : ((arg2 as Database.Database | undefined) ?? getDb());
+): Promise<ObjectiveWithHierarchy[]>;
+export async function seedTrackObjectiveHierarchy(
+  arg1: SeedTrackObjectiveHierarchyParams | DbClient,
+  arg2?: DbClient | SeedTrackObjectiveHierarchyParams
+): Promise<ObjectiveWithHierarchy[]> {
+  const firstIsDb = isDbClient(arg1);
+  const db: DbClient = firstIsDb
+    ? arg1
+    : ((arg2 as DbClient | undefined) ?? (await getDbClient()));
   const params: SeedTrackObjectiveHierarchyParams = firstIsDb
     ? (arg2 as SeedTrackObjectiveHierarchyParams)
     : (arg1 as SeedTrackObjectiveHierarchyParams);
 
-  const existingCount = db
-    .prepare("SELECT COUNT(*) AS cnt FROM objectives WHERE track_id = ?")
-    .get(params.trackId) as { cnt: number };
+  const existingCount = await db.queryOne<{ cnt: number }>(
+    "SELECT COUNT(*) AS cnt FROM objectives WHERE track_id = ?",
+    [params.trackId]
+  );
 
-  if (existingCount.cnt > 0) {
+  if (Number(existingCount?.cnt ?? 0) > 0) {
     return hydrateObjectivesForTrack(db, params.trackId);
   }
 
-  const trackRow = db
-    .prepare("SELECT id FROM goal_tracks WHERE id = ?")
-    .get(params.trackId) as { id: string } | undefined;
+  const trackRow =
+    (await db.queryOne<{ id: string }>(
+      "SELECT id FROM goal_tracks WHERE id = ?",
+      [params.trackId]
+    )) ?? undefined;
   if (!trackRow) {
     throw new ObjectiveAccountabilityError(
       "Goal track not found.",
@@ -720,38 +729,34 @@ export function seedTrackObjectiveHierarchy(
   const rootTargetScore = roundScore(rootHistoricalCutoff + rootSafetyBuffer);
 
   const ts = nowIso();
-  const tx = db.transaction(() => {
-    const recheck = db
-      .prepare("SELECT COUNT(*) AS cnt FROM objectives WHERE track_id = ?")
-      .get(params.trackId) as { cnt: number };
-    if (recheck.cnt > 0) return;
+  await db.transaction(async (tx) => {
+    const recheck = await tx.queryOne<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM objectives WHERE track_id = ?",
+      [params.trackId]
+    );
+    if (Number(recheck?.cnt ?? 0) > 0) return;
 
-    const insertObjective = db.prepare(
-      `INSERT INTO objectives (
+    const insertObjectiveSql = `INSERT INTO objectives (
         id, track_id, parent_objective_id, stage_id, syllabus_node_id,
         title, intent, owner_role, lifecycle_state,
         historical_cutoff, safety_buffer, target_score, current_projected_score,
         active_version_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
-    const insertVersion = db.prepare(
-      `INSERT INTO objective_versions (
+    const insertVersionSql = `INSERT INTO objective_versions (
         id, objective_id, version_number, scope_json,
         start_date, target_date, daily_minutes_weekday, daily_minutes_weekend,
         measurement_rules_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
-    const updateActiveVersion = db.prepare(
-      "UPDATE objectives SET active_version_id = ? WHERE id = ?"
-    );
+    const updateActiveVersionSql =
+      "UPDATE objectives SET active_version_id = ? WHERE id = ?";
 
     const rootId = newId();
     const rootVersionId = newId();
     const rootTitle = params.trackTitle.trim() || "Primary Exam Goal";
 
-    insertObjective.run(
+    await tx.execute(insertObjectiveSql, [
       rootId,
       params.trackId,
       null,
@@ -767,10 +772,10 @@ export function seedTrackObjectiveHierarchy(
       0,
       null,
       ts,
-      ts
-    );
+      ts,
+    ]);
 
-    insertVersion.run(
+    await tx.execute(insertVersionSql, [
       rootVersionId,
       rootId,
       1,
@@ -789,17 +794,17 @@ export function seedTrackObjectiveHierarchy(
         maxScore: rootMaxScore,
         stageCount: sortedStages.length,
       }),
-      ts
-    );
+      ts,
+    ]);
 
-    updateActiveVersion.run(rootVersionId, rootId);
+    await tx.execute(updateActiveVersionSql, [rootVersionId, rootId]);
 
     for (const plan of stagePlans) {
       const childId = newId();
       const childVersionId = newId();
       const stageIntent = `Clear ${plan.stage.title} (${plan.stage.stage_kind}) at target ${plan.targetScore}/${plan.maxScore} — ${rootIntent}`;
 
-      insertObjective.run(
+      await tx.execute(insertObjectiveSql, [
         childId,
         params.trackId,
         rootId,
@@ -815,10 +820,10 @@ export function seedTrackObjectiveHierarchy(
         0,
         null,
         ts,
-        ts
-      );
+        ts,
+      ]);
 
-      insertVersion.run(
+      await tx.execute(insertVersionSql, [
         childVersionId,
         childId,
         1,
@@ -840,22 +845,21 @@ export function seedTrackObjectiveHierarchy(
           durationMinutes: plan.stage.duration_minutes ?? null,
           gateRules: plan.gateRules,
         }),
-        ts
-      );
+        ts,
+      ]);
 
-      updateActiveVersion.run(childVersionId, childId);
+      await tx.execute(updateActiveVersionSql, [childVersionId, childId]);
     }
   });
 
-  tx();
   return hydrateObjectivesForTrack(db, params.trackId);
 }
 
-export function createChildObjective(
+export async function createChildObjective(
   input: CreateChildObjectiveInput,
-  dbOverride?: Database.Database
-): ObjectiveWithHierarchy {
-  const db = dbOverride ?? getDb();
+  dbOverride?: DbClient
+): Promise<ObjectiveWithHierarchy> {
+  const db = dbOverride ?? (await getDbClient());
   const title = typeof input.title === "string" ? input.title.trim() : "";
   if (!title) {
     throw new ObjectiveAccountabilityError(
@@ -865,18 +869,16 @@ export function createChildObjective(
     );
   }
 
-  const track = db
-    .prepare(
-      "SELECT id, title, target_date, daily_minutes FROM goal_tracks WHERE id = ?"
-    )
-    .get(input.trackId) as
-    | {
-        id: string;
-        title: string;
-        target_date: string | null;
-        daily_minutes: number;
-      }
-    | undefined;
+  const track =
+    (await db.queryOne<{
+      id: string;
+      title: string;
+      target_date: string | null;
+      daily_minutes: number;
+    }>(
+      "SELECT id, title, target_date, daily_minutes FROM goal_tracks WHERE id = ?",
+      [input.trackId]
+    )) ?? undefined;
   if (!track) {
     throw new ObjectiveAccountabilityError(
       "Goal track not found.",
@@ -887,18 +889,18 @@ export function createChildObjective(
 
   let resolvedParentId: string | null = null;
   if (input.parentObjectiveId === undefined) {
-    const defaultRoot = db
-      .prepare(
-        "SELECT id FROM objectives WHERE track_id = ? AND parent_objective_id IS NULL ORDER BY created_at ASC LIMIT 1"
-      )
-      .get(input.trackId) as { id: string } | undefined;
+    const defaultRoot =
+      (await db.queryOne<{ id: string }>(
+        "SELECT id FROM objectives WHERE track_id = ? AND parent_objective_id IS NULL ORDER BY created_at ASC LIMIT 1",
+        [input.trackId]
+      )) ?? undefined;
     resolvedParentId = defaultRoot?.id ?? null;
   } else if (input.parentObjectiveId !== null) {
-    const parentRow = db
-      .prepare("SELECT id, track_id FROM objectives WHERE id = ?")
-      .get(input.parentObjectiveId) as
-      | { id: string; track_id: string }
-      | undefined;
+    const parentRow =
+      (await db.queryOne<{ id: string; track_id: string }>(
+        "SELECT id, track_id FROM objectives WHERE id = ?",
+        [input.parentObjectiveId]
+      )) ?? undefined;
     if (!parentRow || parentRow.track_id !== input.trackId) {
       throw new ObjectiveAccountabilityError(
         "Parent objective not found for this track.",
@@ -912,18 +914,15 @@ export function createChildObjective(
   let stageTitle: string | null = null;
   let stageDate: string | null = null;
   if (input.stageId) {
-    const stageRow = db
-      .prepare(
-        "SELECT id, track_id, title, stage_date FROM exam_stages WHERE id = ?"
-      )
-      .get(input.stageId) as
-      | {
-          id: string;
-          track_id: string;
-          title: string;
-          stage_date: string | null;
-        }
-      | undefined;
+    const stageRow =
+      (await db.queryOne<{
+        id: string;
+        track_id: string;
+        title: string;
+        stage_date: string | null;
+      }>("SELECT id, track_id, title, stage_date FROM exam_stages WHERE id = ?", [
+        input.stageId,
+      ])) ?? undefined;
     if (!stageRow || stageRow.track_id !== input.trackId) {
       throw new ObjectiveAccountabilityError(
         "Stage not found for this track.",
@@ -936,11 +935,11 @@ export function createChildObjective(
   }
 
   if (input.syllabusNodeId) {
-    const nodeRow = db
-      .prepare("SELECT id, track_id FROM syllabus_nodes WHERE id = ?")
-      .get(input.syllabusNodeId) as
-      | { id: string; track_id: string }
-      | undefined;
+    const nodeRow =
+      (await db.queryOne<{ id: string; track_id: string }>(
+        "SELECT id, track_id FROM syllabus_nodes WHERE id = ?",
+        [input.syllabusNodeId]
+      )) ?? undefined;
     if (!nodeRow || nodeRow.track_id !== input.trackId) {
       throw new ObjectiveAccountabilityError(
         "Syllabus node not found for this track.",
@@ -965,14 +964,13 @@ export function createChildObjective(
       : "active";
 
   const parentVersion = resolvedParentId
-    ? (db
-        .prepare(
-          `SELECT ov.*
-           FROM objective_versions ov
-           JOIN objectives o ON o.active_version_id = ov.id
-           WHERE o.id = ?`
-        )
-        .get(resolvedParentId) as ObjectiveVersion | undefined)
+    ? ((await db.queryOne<ObjectiveVersion>(
+        `SELECT ov.*
+         FROM objective_versions ov
+         JOIN objectives o ON o.active_version_id = ov.id
+         WHERE o.id = ?`,
+        [resolvedParentId]
+      )) ?? undefined)
     : undefined;
 
   const historicalCutoff =
@@ -1027,72 +1025,75 @@ export function createChildObjective(
   const versionId = newId();
   const ts = nowIso();
 
-  const tx = db.transaction(() => {
-    db.prepare(
+  await db.transaction(async (tx) => {
+    await tx.execute(
       `INSERT INTO objectives (
         id, track_id, parent_objective_id, stage_id, syllabus_node_id,
         title, intent, owner_role, lifecycle_state,
         historical_cutoff, safety_buffer, target_score, current_projected_score,
         active_version_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      objectiveId,
-      input.trackId,
-      resolvedParentId,
-      input.stageId ?? null,
-      input.syllabusNodeId ?? null,
-      title,
-      intent,
-      ownerRole,
-      lifecycleState,
-      historicalCutoff,
-      safetyBuffer,
-      targetScore,
-      0,
-      null,
-      ts,
-      ts
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        objectiveId,
+        input.trackId,
+        resolvedParentId,
+        input.stageId ?? null,
+        input.syllabusNodeId ?? null,
+        title,
+        intent,
+        ownerRole,
+        lifecycleState,
+        historicalCutoff,
+        safetyBuffer,
+        targetScore,
+        0,
+        null,
+        ts,
+        ts,
+      ]
     );
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO objective_versions (
         id, objective_id, version_number, scope_json,
         start_date, target_date, daily_minutes_weekday, daily_minutes_weekend,
         measurement_rules_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      versionId,
-      objectiveId,
-      1,
-      JSON.stringify({
-        level: resolvedParentId ? "sub_objective" : "goal_root",
-        trackId: input.trackId,
-        stageId: input.stageId ?? null,
-        syllabusNodeId: input.syllabusNodeId ?? null,
-      }),
-      startDate,
-      targetDate,
-      weekdayMinutes,
-      weekendMinutes,
-      JSON.stringify({
-        metric: targetScore !== null ? "projected_score" : "completion",
-      }),
-      ts
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        versionId,
+        objectiveId,
+        1,
+        JSON.stringify({
+          level: resolvedParentId ? "sub_objective" : "goal_root",
+          trackId: input.trackId,
+          stageId: input.stageId ?? null,
+          syllabusNodeId: input.syllabusNodeId ?? null,
+        }),
+        startDate,
+        targetDate,
+        weekdayMinutes,
+        weekendMinutes,
+        JSON.stringify({
+          metric: targetScore !== null ? "projected_score" : "completion",
+        }),
+        ts,
+      ]
     );
 
-    db.prepare(
-      "UPDATE objectives SET active_version_id = ? WHERE id = ?"
-    ).run(versionId, objectiveId);
+    await tx.execute("UPDATE objectives SET active_version_id = ? WHERE id = ?", [
+      versionId,
+      objectiveId,
+    ]);
   });
 
-  tx();
-
-  const objective = db
-    .prepare("SELECT * FROM objectives WHERE id = ?")
-    .get(objectiveId) as ObjectiveRecord;
-  const activeVersion = db
-    .prepare("SELECT * FROM objective_versions WHERE id = ?")
-    .get(versionId) as ObjectiveVersion;
+  const objective = (await db.queryOne<ObjectiveRecord>(
+    "SELECT * FROM objectives WHERE id = ?",
+    [objectiveId]
+  ))!;
+  const activeVersion = (await db.queryOne<ObjectiveVersion>(
+    "SELECT * FROM objective_versions WHERE id = ?",
+    [versionId]
+  ))!;
 
   return {
     ...objective,
@@ -1103,12 +1104,12 @@ export function createChildObjective(
   };
 }
 
-export function transitionObjectiveState(
+export async function transitionObjectiveState(
   objectiveId: string,
   nextState: ObjectiveLifecycleState,
-  dbOverride?: Database.Database
-): ObjectiveRecord {
-  const db = dbOverride ?? getDb();
+  dbOverride?: DbClient
+): Promise<ObjectiveRecord> {
+  const db = dbOverride ?? (await getDbClient());
   if (!isValidLifecycleState(nextState)) {
     throw new ObjectiveAccountabilityError(
       `Invalid objective lifecycle state '${String(nextState)}'.`,
@@ -1117,9 +1118,11 @@ export function transitionObjectiveState(
     );
   }
 
-  const existing = db
-    .prepare("SELECT * FROM objectives WHERE id = ?")
-    .get(objectiveId) as ObjectiveRecord | undefined;
+  const existing =
+    (await db.queryOne<ObjectiveRecord>(
+      "SELECT * FROM objectives WHERE id = ?",
+      [objectiveId]
+    )) ?? undefined;
   if (!existing) {
     throw new ObjectiveAccountabilityError(
       "Objective not found.",
@@ -1138,27 +1141,31 @@ export function transitionObjectiveState(
   }
 
   const ts = nowIso();
-  db.prepare(
-    "UPDATE objectives SET lifecycle_state = ?, updated_at = ? WHERE id = ?"
-  ).run(nextState, ts, objectiveId);
+  await db.execute(
+    "UPDATE objectives SET lifecycle_state = ?, updated_at = ? WHERE id = ?",
+    [nextState, ts, objectiveId]
+  );
 
-  return db
-    .prepare("SELECT * FROM objectives WHERE id = ?")
-    .get(objectiveId) as ObjectiveRecord;
+  return (await db.queryOne<ObjectiveRecord>(
+    "SELECT * FROM objectives WHERE id = ?",
+    [objectiveId]
+  ))!;
 }
 
-export function listObjectiveRevisions(
+export async function listObjectiveRevisions(
   objectiveId: string,
-  dbOverride?: Database.Database
-): {
+  dbOverride?: DbClient
+): Promise<{
   objective: ObjectiveRecord;
   versions: ObjectiveVersion[];
   revisions: ObjectiveRevision[];
-} {
-  const db = dbOverride ?? getDb();
-  const objective = db
-    .prepare("SELECT * FROM objectives WHERE id = ?")
-    .get(objectiveId) as ObjectiveRecord | undefined;
+}> {
+  const db = dbOverride ?? (await getDbClient());
+  const objective =
+    (await db.queryOne<ObjectiveRecord>(
+      "SELECT * FROM objectives WHERE id = ?",
+      [objectiveId]
+    )) ?? undefined;
   if (!objective) {
     throw new ObjectiveAccountabilityError(
       "Objective not found.",
@@ -1167,27 +1174,25 @@ export function listObjectiveRevisions(
     );
   }
 
-  const versions = db
-    .prepare(
-      `SELECT * FROM objective_versions
-       WHERE objective_id = ?
-       ORDER BY version_number ASC`
-    )
-    .all(objectiveId) as ObjectiveVersion[];
+  const versions = await db.query<ObjectiveVersion>(
+    `SELECT * FROM objective_versions
+     WHERE objective_id = ?
+     ORDER BY version_number ASC`,
+    [objectiveId]
+  );
 
-  const revisions = db
-    .prepare(
-      `SELECT
-         r.*,
-         fv.version_number AS from_version_number,
-         tv.version_number AS to_version_number
-       FROM objective_revisions r
-       LEFT JOIN objective_versions fv ON fv.id = r.from_version_id
-       JOIN objective_versions tv ON tv.id = r.to_version_id
-       WHERE r.objective_id = ?
-       ORDER BY tv.version_number ASC, r.approved_at ASC`
-    )
-    .all(objectiveId) as ObjectiveRevision[];
+  const revisions = await db.query<ObjectiveRevision>(
+    `SELECT
+       r.*,
+       fv.version_number AS from_version_number,
+       tv.version_number AS to_version_number
+     FROM objective_revisions r
+     LEFT JOIN objective_versions fv ON fv.id = r.from_version_id
+     JOIN objective_versions tv ON tv.id = r.to_version_id
+     WHERE r.objective_id = ?
+     ORDER BY tv.version_number ASC, r.approved_at ASC`,
+    [objectiveId]
+  );
 
   return {
     objective,
@@ -1196,17 +1201,16 @@ export function listObjectiveRevisions(
   };
 }
 
-function collectDescendantObjectives(
-  db: Database.Database,
+async function collectDescendantObjectives(
+  db: DbClient,
   rootObjectiveId: string
-): ObjectiveRecord[] {
-  const allTrackObjectives = db
-    .prepare(
-      `SELECT * FROM objectives
-       WHERE track_id = (SELECT track_id FROM objectives WHERE id = ?)
-       ORDER BY created_at ASC`
-    )
-    .all(rootObjectiveId) as ObjectiveRecord[];
+): Promise<ObjectiveRecord[]> {
+  const allTrackObjectives = await db.query<ObjectiveRecord>(
+    `SELECT * FROM objectives
+     WHERE track_id = (SELECT track_id FROM objectives WHERE id = ?)
+     ORDER BY created_at ASC`,
+    [rootObjectiveId]
+  );
 
   const byParent = new Map<string, ObjectiveRecord[]>();
   for (const obj of allTrackObjectives) {
@@ -1234,11 +1238,11 @@ function collectDescendantObjectives(
   return result;
 }
 
-export function createObjectiveRevision(
+export async function createObjectiveRevision(
   input: CreateObjectiveRevisionInput,
-  dbOverride?: Database.Database
-): CreateObjectiveRevisionResult {
-  const db = dbOverride ?? getDb();
+  dbOverride?: DbClient
+): Promise<CreateObjectiveRevisionResult> {
+  const db = dbOverride ?? (await getDbClient());
 
   if (!VALID_REVISION_TYPES.has(input.revisionType)) {
     throw new ObjectiveAccountabilityError(
@@ -1279,10 +1283,12 @@ export function createObjectiveRevision(
     );
   }
 
-  const tx = db.transaction((): CreateObjectiveRevisionResult => {
-    const objective = db
-      .prepare("SELECT * FROM objectives WHERE id = ?")
-      .get(input.objectiveId) as ObjectiveRecord | undefined;
+  return db.transaction(async (tx): Promise<CreateObjectiveRevisionResult> => {
+    const objective =
+      (await tx.queryOne<ObjectiveRecord>(
+        "SELECT * FROM objectives WHERE id = ?",
+        [input.objectiveId]
+      )) ?? undefined;
     if (!objective) {
       throw new ObjectiveAccountabilityError(
         "Objective not found.",
@@ -1301,26 +1307,25 @@ export function createObjectiveRevision(
 
     const currentVersion =
       (objective.active_version_id
-        ? (db
-            .prepare("SELECT * FROM objective_versions WHERE id = ?")
-            .get(objective.active_version_id) as ObjectiveVersion | undefined)
+        ? ((await tx.queryOne<ObjectiveVersion>(
+            "SELECT * FROM objective_versions WHERE id = ?",
+            [objective.active_version_id]
+          )) ?? undefined)
         : undefined) ??
-      (db
-        .prepare(
-          `SELECT * FROM objective_versions
-           WHERE objective_id = ?
-           ORDER BY version_number DESC
-           LIMIT 1`
-        )
-        .get(objective.id) as ObjectiveVersion | undefined);
+      ((await tx.queryOne<ObjectiveVersion>(
+        `SELECT * FROM objective_versions
+         WHERE objective_id = ?
+         ORDER BY version_number DESC
+         LIMIT 1`,
+        [objective.id]
+      )) ?? undefined);
 
-    const maxRow = db
-      .prepare(
-        "SELECT COALESCE(MAX(version_number), 0) AS max_v FROM objective_versions WHERE objective_id = ?"
-      )
-      .get(objective.id) as { max_v: number };
+    const maxRow = await tx.queryOne<{ max_v: number }>(
+      "SELECT COALESCE(MAX(version_number), 0) AS max_v FROM objective_versions WHERE objective_id = ?",
+      [objective.id]
+    );
 
-    const nextVersionNumber = Number(maxRow.max_v) + 1;
+    const nextVersionNumber = Number(maxRow?.max_v ?? 0) + 1;
     const prevVersionId = currentVersion?.id ?? null;
 
     const prevScope = safeParseJsonObject(currentVersion?.scope_json);
@@ -1389,26 +1394,27 @@ export function createObjectiveRevision(
     const fairReviewJson = JSON.stringify(fairReviewFactors);
 
     // Insert new immutable objective version (never mutate or delete prior versions)
-    db.prepare(
+    await tx.execute(
       `INSERT INTO objective_versions (
         id, objective_id, version_number, scope_json,
         start_date, target_date, daily_minutes_weekday, daily_minutes_weekend,
         measurement_rules_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      newVersionId,
-      objective.id,
-      nextVersionNumber,
-      JSON.stringify(nextScope),
-      nextStartDate,
-      nextTargetDate,
-      nextWeekday,
-      nextWeekend,
-      JSON.stringify(nextRules),
-      ts
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        newVersionId,
+        objective.id,
+        nextVersionNumber,
+        JSON.stringify(nextScope),
+        nextStartDate,
+        nextTargetDate,
+        nextWeekday,
+        nextWeekend,
+        JSON.stringify(nextRules),
+        ts,
+      ]
     );
 
-    db.prepare(
+    await tx.execute(
       `UPDATE objectives
        SET active_version_id = ?,
            lifecycle_state = ?,
@@ -1416,15 +1422,16 @@ export function createObjectiveRevision(
            safety_buffer = ?,
            target_score = ?,
            updated_at = ?
-       WHERE id = ?`
-    ).run(
-      newVersionId,
-      nextLifecycleState,
-      nextHistoricalCutoff,
-      nextSafetyBuffer,
-      nextTargetScore,
-      ts,
-      objective.id
+       WHERE id = ?`,
+      [
+        newVersionId,
+        nextLifecycleState,
+        nextHistoricalCutoff,
+        nextSafetyBuffer,
+        nextTargetScore,
+        ts,
+        objective.id,
+      ]
     );
 
     // Determine child cascade behavior
@@ -1439,7 +1446,7 @@ export function createObjectiveRevision(
 
     const impactedChildren: ObjectiveRecord[] = [];
     if (shouldCascade) {
-      const descendants = collectDescendantObjectives(db, objective.id);
+      const descendants = await collectDescendantObjectives(tx, objective.id);
       const weekdayRatio = prevWeekday > 0 ? nextWeekday / prevWeekday : 1;
       const weekendRatio = prevWeekend > 0 ? nextWeekend / prevWeekend : 1;
 
@@ -1448,26 +1455,23 @@ export function createObjectiveRevision(
 
         const childCurrentVersion =
           (child.active_version_id
-            ? (db
-                .prepare("SELECT * FROM objective_versions WHERE id = ?")
-                .get(child.active_version_id) as
-                | ObjectiveVersion
-                | undefined)
+            ? ((await tx.queryOne<ObjectiveVersion>(
+                "SELECT * FROM objective_versions WHERE id = ?",
+                [child.active_version_id]
+              )) ?? undefined)
             : undefined) ??
-          (db
-            .prepare(
-              `SELECT * FROM objective_versions
-               WHERE objective_id = ?
-               ORDER BY version_number DESC
-               LIMIT 1`
-            )
-            .get(child.id) as ObjectiveVersion | undefined);
+          ((await tx.queryOne<ObjectiveVersion>(
+            `SELECT * FROM objective_versions
+             WHERE objective_id = ?
+             ORDER BY version_number DESC
+             LIMIT 1`,
+            [child.id]
+          )) ?? undefined);
 
-        const childMaxRow = db
-          .prepare(
-            "SELECT COALESCE(MAX(version_number), 0) AS max_v FROM objective_versions WHERE objective_id = ?"
-          )
-          .get(child.id) as { max_v: number };
+        const childMaxRow = await tx.queryOne<{ max_v: number }>(
+          "SELECT COALESCE(MAX(version_number), 0) AS max_v FROM objective_versions WHERE objective_id = ?",
+          [child.id]
+        );
 
         const childPrevWeekday =
           childCurrentVersion?.daily_minutes_weekday ?? prevWeekday;
@@ -1502,7 +1506,7 @@ export function createObjectiveRevision(
         }
 
         const childNextVersionId = newId();
-        const childNextVersionNumber = Number(childMaxRow.max_v) + 1;
+        const childNextVersionNumber = Number(childMaxRow?.max_v ?? 0) + 1;
         const childPrevScope = safeParseJsonObject(
           childCurrentVersion?.scope_json
         );
@@ -1513,30 +1517,32 @@ export function createObjectiveRevision(
           cascadeStrategy: pivotStrategy,
         };
 
-        db.prepare(
+        await tx.execute(
           `INSERT INTO objective_versions (
             id, objective_id, version_number, scope_json,
             start_date, target_date, daily_minutes_weekday, daily_minutes_weekend,
             measurement_rules_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          childNextVersionId,
-          child.id,
-          childNextVersionNumber,
-          JSON.stringify(childNextScope),
-          childPrevStart,
-          childNextTarget,
-          childNextWeekday,
-          childNextWeekend,
-          childCurrentVersion?.measurement_rules_json ?? "{}",
-          ts
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            childNextVersionId,
+            child.id,
+            childNextVersionNumber,
+            JSON.stringify(childNextScope),
+            childPrevStart,
+            childNextTarget,
+            childNextWeekday,
+            childNextWeekend,
+            childCurrentVersion?.measurement_rules_json ?? "{}",
+            ts,
+          ]
         );
 
-        db.prepare(
+        await tx.execute(
           `UPDATE objectives
            SET active_version_id = ?, updated_at = ?
-           WHERE id = ?`
-        ).run(childNextVersionId, ts, child.id);
+           WHERE id = ?`,
+          [childNextVersionId, ts, child.id]
+        );
 
         const childImpactSummary: ObjectiveRevisionImpactSummary = {
           affectedChildObjectiveIds: [],
@@ -1550,28 +1556,30 @@ export function createObjectiveRevision(
           notes: `Cascaded from parent objective '${objective.title}' (${pivotStrategy}).`,
         };
 
-        db.prepare(
+        await tx.execute(
           `INSERT INTO objective_revisions (
             id, objective_id, from_version_id, to_version_id,
             revision_type, pivot_strategy, trigger_reason,
             impact_summary_json, fair_review_factors_json, approved_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          newId(),
-          child.id,
-          childCurrentVersion?.id ?? null,
-          childNextVersionId,
-          input.revisionType,
-          pivotStrategy,
-          `Cascaded from parent revision: ${triggerReason}`,
-          JSON.stringify(childImpactSummary),
-          fairReviewJson,
-          ts
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            newId(),
+            child.id,
+            childCurrentVersion?.id ?? null,
+            childNextVersionId,
+            input.revisionType,
+            pivotStrategy,
+            `Cascaded from parent revision: ${triggerReason}`,
+            JSON.stringify(childImpactSummary),
+            fairReviewJson,
+            ts,
+          ]
         );
 
-        const updatedChild = db
-          .prepare("SELECT * FROM objectives WHERE id = ?")
-          .get(child.id) as ObjectiveRecord;
+        const updatedChild = (await tx.queryOne<ObjectiveRecord>(
+          "SELECT * FROM objectives WHERE id = ?",
+          [child.id]
+        ))!;
         impactedChildren.push(updatedChild);
       }
     }
@@ -1606,43 +1614,45 @@ export function createObjectiveRevision(
         input.impactSummary?.nextDailyMinutesWeekend ?? nextWeekend,
     };
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO objective_revisions (
         id, objective_id, from_version_id, to_version_id,
         revision_type, pivot_strategy, trigger_reason,
         impact_summary_json, fair_review_factors_json, approved_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      revisionId,
-      objective.id,
-      prevVersionId,
-      newVersionId,
-      input.revisionType,
-      pivotStrategy,
-      triggerReason,
-      JSON.stringify(impactSummary),
-      fairReviewJson,
-      ts
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        revisionId,
+        objective.id,
+        prevVersionId,
+        newVersionId,
+        input.revisionType,
+        pivotStrategy,
+        triggerReason,
+        JSON.stringify(impactSummary),
+        fairReviewJson,
+        ts,
+      ]
     );
 
-    const updatedObjective = db
-      .prepare("SELECT * FROM objectives WHERE id = ?")
-      .get(objective.id) as ObjectiveRecord;
-    const createdVersion = db
-      .prepare("SELECT * FROM objective_versions WHERE id = ?")
-      .get(newVersionId) as ObjectiveVersion;
-    const createdRevision = db
-      .prepare(
-        `SELECT
-           r.*,
-           fv.version_number AS from_version_number,
-           tv.version_number AS to_version_number
-         FROM objective_revisions r
-         LEFT JOIN objective_versions fv ON fv.id = r.from_version_id
-         JOIN objective_versions tv ON tv.id = r.to_version_id
-         WHERE r.id = ?`
-      )
-      .get(revisionId) as ObjectiveRevision;
+    const updatedObjective = (await tx.queryOne<ObjectiveRecord>(
+      "SELECT * FROM objectives WHERE id = ?",
+      [objective.id]
+    ))!;
+    const createdVersion = (await tx.queryOne<ObjectiveVersion>(
+      "SELECT * FROM objective_versions WHERE id = ?",
+      [newVersionId]
+    ))!;
+    const createdRevision = (await tx.queryOne<ObjectiveRevision>(
+      `SELECT
+         r.*,
+         fv.version_number AS from_version_number,
+         tv.version_number AS to_version_number
+       FROM objective_revisions r
+       LEFT JOIN objective_versions fv ON fv.id = r.from_version_id
+       JOIN objective_versions tv ON tv.id = r.to_version_id
+       WHERE r.id = ?`,
+      [revisionId]
+    ))!;
 
     return {
       objective: updatedObjective,
@@ -1651,6 +1661,4 @@ export function createObjectiveRevision(
       impactedChildren,
     };
   });
-
-  return tx();
 }

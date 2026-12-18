@@ -33,24 +33,44 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withSubjectAccess(req, id, ({ subject, scope }) =>
-      NextResponse.json({
+    return await withSubjectAccess(req, id, async ({ subject, scope }) => {
+      const [
+        sources,
+        chunks,
+        anomalies,
+        notes,
+        materials,
+        highlights,
+        videoStates,
+        videoBookmarks,
+        objectives,
+        linkedTracks,
+      ] = await Promise.all([
+        listSourcesBySubject(id),
+        listChunksBySubject(id),
+        listAnomaliesBySubject(id),
+        listNotesBySubject(id),
+        listMaterialsBySubject(id),
+        listHighlights({ subjectId: id }),
+        listVideoWatchStatesBySubject(id),
+        listVideoBookmarksBySubject(id),
+        listObjectivesWithMetrics(id),
+        listLinkedTracksForSubject(id, scope ?? LOCAL_GUEST_USER_ID),
+      ]);
+      return NextResponse.json({
         subject,
-        sources: listSourcesBySubject(id),
-        chunks: listChunksBySubject(id),
-        anomalies: listAnomaliesBySubject(id),
-        notes: listNotesBySubject(id),
-        materials: listMaterialsBySubject(id),
-        highlights: listHighlights({ subjectId: id }),
-        videoStates: listVideoWatchStatesBySubject(id),
-        videoBookmarks: listVideoBookmarksBySubject(id),
-        objectives: listObjectivesWithMetrics(id),
-        linkedTracks: listLinkedTracksForSubject(
-          id,
-          scope ?? LOCAL_GUEST_USER_ID
-        ),
-      })
-    );
+        sources,
+        chunks,
+        anomalies,
+        notes,
+        materials,
+        highlights,
+        videoStates,
+        videoBookmarks,
+        objectives,
+        linkedTracks,
+      });
+    });
   } catch (err) {
     return errorResponse(err, 400);
   }
@@ -107,7 +127,7 @@ export async function PATCH(
         }
       }
 
-      const updated = updateSubject(id, {
+      const updated = await updateSubject(id, {
         title: body.title,
         objective: body.objective,
         domain_category: body.domain_category,
@@ -127,15 +147,15 @@ export async function PATCH(
         parsedBlueprint.parts.length > 0 &&
         body.autoBreakdownSyllabus === true
       ) {
-        seedObjectivesFromSyllabus(id, parsedBlueprint, {
+        await seedObjectivesFromSyllabus(id, parsedBlueprint, {
           replaceExisting: body.replaceExistingObjectives === true,
         });
       }
 
-      const freshSubject = getSubject(id, scope) ?? updated;
+      const freshSubject = (await getSubject(id, scope)) ?? updated;
       return NextResponse.json({
         subject: freshSubject,
-        objectives: listObjectivesWithMetrics(id),
+        objectives: await listObjectivesWithMetrics(id),
         syllabusBlueprint: parsedBlueprint,
       });
     });
@@ -150,8 +170,8 @@ export async function DELETE(
 ) {
   try {
     const { id } = await context.params;
-    return await withSubjectAccess(req, id, () => {
-      const ok = deleteSubject(id);
+    return await withSubjectAccess(req, id, async () => {
+      const ok = await deleteSubject(id);
       if (!ok) {
         return NextResponse.json({ error: "Subject not found." }, { status: 404 });
       }

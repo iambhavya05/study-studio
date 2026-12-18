@@ -74,7 +74,7 @@ export async function PUT(
   try {
     const { id: materialId } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      const material = getMaterial(materialId);
+      const material = await getMaterial(materialId);
       if (!material) {
         return NextResponse.json(
           { error: "Study material not found." },
@@ -82,7 +82,7 @@ export async function PUT(
         );
       }
 
-      const subject = assertSubjectOwnership(material.subject_id, scope);
+      const subject = await assertSubjectOwnership(material.subject_id, scope);
 
     const contentType = req.headers.get("content-type") || "";
     let file: File | null = null;
@@ -166,9 +166,11 @@ export async function PUT(
         : "off";
 
     const keepUserAnnotations = parseKeepUserAnnotations(rawKeepAnnotations);
-    const previousAssetIds = listMediaAssetsBySubject(material.subject_id, {
-      materialId,
-    }).map((a) => a.id);
+    const previousAssetIds = (
+      await listMediaAssetsBySubject(material.subject_id, {
+        materialId,
+      })
+    ).map((a) => a.id);
 
     let effectiveTitle = customTitle || material.title;
     let sourceType: SourceType = (material.source_type as SourceType) || "doc";
@@ -355,7 +357,7 @@ export async function PUT(
 
     if (!rawText || chunks.length === 0) {
       for (const assetId of newCreatedAssetIds) {
-        deleteMediaAsset(assetId);
+        await deleteMediaAsset(assetId);
       }
       return NextResponse.json(
         { error: "Replacement material produced no readable chunks." },
@@ -363,7 +365,7 @@ export async function PUT(
       );
     }
 
-    const result = replaceMaterialContent({
+    const result = await replaceMaterialContent({
       materialId,
       title: effectiveTitle,
       sourceType,
@@ -379,11 +381,11 @@ export async function PUT(
 
     if (!result) {
       for (const assetId of newCreatedAssetIds) {
-        deleteMediaAsset(assetId);
+        await deleteMediaAsset(assetId);
       }
-      if (savedAbsolutePath && fs.existsSync(savedAbsolutePath)) {
+      if (savedAbsolutePath && fs.existsSync(/*turbopackIgnore: true*/ savedAbsolutePath)) {
         try {
-          fs.unlinkSync(savedAbsolutePath);
+          fs.unlinkSync(/*turbopackIgnore: true*/ savedAbsolutePath);
         } catch {
           // Ignore cleanup error
         }
@@ -395,7 +397,7 @@ export async function PUT(
     }
 
     const newIdSet = new Set(result.newChunkIds);
-    const updatedChunks = listChunksBySubject(material.subject_id).filter((c) =>
+    const updatedChunks = (await listChunksBySubject(material.subject_id)).filter((c) =>
       newIdSet.has(c.id)
     );
 
@@ -407,13 +409,13 @@ export async function PUT(
         updatedChunks.find((c) => c.content_markdown.includes(url)) ||
         updatedChunks[0];
       if (matched) {
-        updateMediaAsset(asset.id, { chunk_id: matched.id });
+        await updateMediaAsset(asset.id, { chunk_id: matched.id });
       }
     }
 
     for (const oldAssetId of previousAssetIds) {
       if (!newCreatedAssetIds.includes(oldAssetId)) {
-        deleteMediaAsset(oldAssetId);
+        await deleteMediaAsset(oldAssetId);
       }
     }
 
@@ -428,11 +430,11 @@ export async function PUT(
     });
   } catch (err) {
     for (const assetId of newCreatedAssetIds) {
-      deleteMediaAsset(assetId);
+      await deleteMediaAsset(assetId);
     }
-    if (savedAbsolutePath && fs.existsSync(savedAbsolutePath)) {
+    if (savedAbsolutePath && fs.existsSync(/*turbopackIgnore: true*/ savedAbsolutePath)) {
       try {
-        fs.unlinkSync(savedAbsolutePath);
+        fs.unlinkSync(/*turbopackIgnore: true*/ savedAbsolutePath);
       } catch {
         // Ignore cleanup failure
       }

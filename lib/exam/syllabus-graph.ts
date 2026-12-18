@@ -1,5 +1,5 @@
-import type Database from "better-sqlite3";
-import { getDb, newId, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
+import { newId, nowIso } from "@/lib/db";
 import type { StageKind } from "@/types/study-studio-v6";
 import type {
   ExamCatalogEdge,
@@ -261,21 +261,15 @@ function normalizeLinkType(val: unknown): SyllabusLinkType {
   return "chunk";
 }
 
-function runInTx<T>(db: Database.Database, fn: () => T): T {
-  if (db.inTransaction) {
-    return fn();
-  }
-  return db.transaction(fn)();
-}
-
-function assertTrackExists(db: Database.Database, trackId: string): void {
+async function assertTrackExists(db: DbClient, trackId: string): Promise<void> {
   const cleanId = (trackId || "").trim();
   if (!cleanId) {
     throw new SyllabusGraphError("trackId is required.", 400, "MISSING_TRACK_ID");
   }
-  const row = db
-    .prepare("SELECT id FROM goal_tracks WHERE id = ? LIMIT 1")
-    .get(cleanId) as { id: string } | undefined;
+  const row = await db.queryOne<{ id: string }>(
+    "SELECT id FROM goal_tracks WHERE id = ? LIMIT 1",
+    [cleanId]
+  );
   if (!row) {
     throw new SyllabusGraphError("Goal track not found.", 404, "TRACK_NOT_FOUND");
   }
@@ -331,30 +325,30 @@ function sortCatalogNodesTopologically(
 
 /**
  * Hydrates an ExamCatalogEntry (and/or custom nodes & edges) into `syllabus_nodes`,
- * `syllabus_node_edges`, and `stage_node_targets` deterministically inside a SQLite tx.
+ * `syllabus_node_edges`, and `stage_node_targets` deterministically inside a DB tx.
  * Inserts parent nodes before children so `foreign_keys = ON` always succeeds.
  */
-export function hydrateCatalogSyllabusToTrack(
-  db: Database.Database,
+export async function hydrateCatalogSyllabusToTrack(
+  db: DbClient,
   params: HydrateCatalogSyllabusParams
-): HydrateCatalogSyllabusResult;
-export function hydrateCatalogSyllabusToTrack(
+): Promise<HydrateCatalogSyllabusResult>;
+export async function hydrateCatalogSyllabusToTrack(
   params: HydrateCatalogSyllabusParams
-): HydrateCatalogSyllabusResult;
-export function hydrateCatalogSyllabusToTrack(
-  dbOrParams: Database.Database | HydrateCatalogSyllabusParams,
+): Promise<HydrateCatalogSyllabusResult>;
+export async function hydrateCatalogSyllabusToTrack(
+  dbOrParams: DbClient | HydrateCatalogSyllabusParams,
   maybeParams?: HydrateCatalogSyllabusParams
-): HydrateCatalogSyllabusResult {
+): Promise<HydrateCatalogSyllabusResult> {
   const isDbFirst = maybeParams !== undefined;
-  const db = isDbFirst ? (dbOrParams as Database.Database) : getDb();
+  const db = isDbFirst ? (dbOrParams as DbClient) : await getDbClient();
   const params = isDbFirst
     ? maybeParams
     : (dbOrParams as HydrateCatalogSyllabusParams);
 
   const trackId = (params.trackId || "").trim();
-  assertTrackExists(db, trackId);
+  await assertTrackExists(db, trackId);
 
-  return runInTx(db, () => {
+  return db.transaction(async (tx) => {
     const ts = nowIso();
     const catalog = params.catalogEntry;
 
@@ -395,39 +389,34 @@ export function hydrateCatalogSyllabusToTrack(
     }
 
     // Load existing track stages, subjects, sections, and existing syllabus nodes
-    const trackStages = db
-      .prepare(
-        "SELECT id, track_id, title, stage_kind, order_index FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC"
-      )
-      .all(trackId) as RawStageRow[];
+    const trackStages = await tx.query<RawStageRow>(
+      "SELECT id, track_id, title, stage_kind, order_index FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC",
+      [trackId]
+    );
     const validStageIds = new Set(trackStages.map((s) => s.id));
     const defaultStageId = trackStages[0]?.id ?? null;
 
     const validSubjectIds = new Set(
-      (db.prepare("SELECT id FROM subjects").all() as { id: string }[]).map(
+      (await tx.query<{ id: string }>("SELECT id FROM subjects")).map(
         (r) => r.id
       )
     );
 
-    const trackSections = db
-      .prepare(
-        "SELECT title, subject_id, stage_id FROM exam_sections WHERE track_id = ?"
-      )
-      .all(trackId) as Array<{
+    const trackSections = await tx.query<{
       title: string;
       subject_id: string | null;
       stage_id: string;
-    }>;
+    }>("SELECT title, subject_id, stage_id FROM exam_sections WHERE track_id = ?", [
+      trackId,
+    ]);
 
-    const existingNodes = db
-      .prepare(
-        "SELECT id, parent_id, title FROM syllabus_nodes WHERE track_id = ?"
-      )
-      .all(trackId) as Array<{
+    const existingNodes = await tx.query<{
       id: string;
       parent_id: string | null;
       title: string;
-    }>;
+    }>("SELECT id, parent_id, title FROM syllabus_nodes WHERE track_id = ?", [
+      trackId,
+    ]);
     const existingNodeIdSet = new Set(existingNodes.map((n) => n.id));
     const existingByParentTitle = new Map<string, string>();
     for (const n of existingNodes) {
@@ -520,33 +509,13 @@ export function hydrateCatalogSyllabusToTrack(
       }
     }
 
-    const insertNodeStmt = db.prepare(
-      `INSERT INTO syllabus_nodes (
-        id, track_id, subject_id, parent_id, title, description, node_kind,
-        weight, estimated_minutes, order_index, source_count, maturity_level,
-        study_percent, drill_reps, accuracy_percent, avg_sec_per_q, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?)`
-    );
-
-    const insertEdgeStmt = db.prepare(
-      `INSERT OR IGNORE INTO syllabus_node_edges (
-        id, track_id, from_node_id, to_node_id, relation_type
-      ) VALUES (?, ?, ?, ?, ?)`
-    );
-
-    const insertStageTargetStmt = db.prepare(
-      `INSERT OR IGNORE INTO stage_node_targets (
-        id, stage_id, syllabus_node_id, required_modality, target_bloom_level,
-        stage_maturity_level, stage_verified_percent, last_verified_at
-      ) VALUES (?, ?, ?, ?, ?, 0, 0, NULL)`
-    );
-
     const nodeIdByKey: Record<string, string> = {};
     let createdNodes = 0;
     let createdEdges = 0;
     let createdStageTargets = 0;
 
-    mergedNodes.forEach((node, idx) => {
+    for (let idx = 0; idx < mergedNodes.length; idx += 1) {
+      const node = mergedNodes[idx];
       const cleanTitle = node.title.trim();
       let resolvedParentId: string | null = null;
       if (node.parent_key) {
@@ -578,18 +547,25 @@ export function hydrateCatalogSyllabusToTrack(
             ? Math.round(node.order_index)
             : idx * 10;
 
-        insertNodeStmt.run(
-          nodeId,
-          trackId,
-          subjectId,
-          resolvedParentId,
-          cleanTitle,
-          node.description?.trim() || null,
-          nodeKind,
-          weight,
-          estimatedMinutes,
-          orderIndex,
-          ts
+        await tx.execute(
+          `INSERT INTO syllabus_nodes (
+            id, track_id, subject_id, parent_id, title, description, node_kind,
+            weight, estimated_minutes, order_index, source_count, maturity_level,
+            study_percent, drill_reps, accuracy_percent, avg_sec_per_q, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?)`,
+          [
+            nodeId,
+            trackId,
+            subjectId,
+            resolvedParentId,
+            cleanTitle,
+            node.description?.trim() || null,
+            nodeKind,
+            weight,
+            estimatedMinutes,
+            orderIndex,
+            ts,
+          ]
         );
         createdNodes += 1;
         existingByParentTitle.set(existingMatchKey, nodeId);
@@ -606,12 +582,18 @@ export function hydrateCatalogSyllabusToTrack(
             const stageId = resolveStageId(st.stage_key);
             if (!stageId || seenStageForNode.has(stageId)) continue;
             seenStageForNode.add(stageId);
-            const res = insertStageTargetStmt.run(
-              newId(),
-              stageId,
-              nodeId,
-              st.required_modality || "mcq_single",
-              String(st.target_bloom_level || "apply")
+            const res = await tx.execute(
+              `INSERT OR IGNORE INTO stage_node_targets (
+                id, stage_id, syllabus_node_id, required_modality, target_bloom_level,
+                stage_maturity_level, stage_verified_percent, last_verified_at
+              ) VALUES (?, ?, ?, ?, ?, 0, 0, NULL)`,
+              [
+                newId(),
+                stageId,
+                nodeId,
+                st.required_modality || "mcq_single",
+                String(st.target_bloom_level || "apply"),
+              ]
             );
             createdStageTargets += res.changes;
           }
@@ -625,29 +607,29 @@ export function hydrateCatalogSyllabusToTrack(
               const stageId = resolveStageId(inf.stage_key);
               if (!stageId || seenStageForNode.has(stageId)) continue;
               seenStageForNode.add(stageId);
-              const res = insertStageTargetStmt.run(
-                newId(),
-                stageId,
-                nodeId,
-                inf.modality,
-                "apply"
+              const res = await tx.execute(
+                `INSERT OR IGNORE INTO stage_node_targets (
+                  id, stage_id, syllabus_node_id, required_modality, target_bloom_level,
+                  stage_maturity_level, stage_verified_percent, last_verified_at
+                ) VALUES (?, ?, ?, ?, ?, 0, 0, NULL)`,
+                [newId(), stageId, nodeId, inf.modality, "apply"]
               );
               createdStageTargets += res.changes;
             }
           } else if (!parentKeysInBatch.has(node.node_key) && defaultStageId) {
             seenStageForNode.add(defaultStageId);
-            const res = insertStageTargetStmt.run(
-              newId(),
-              defaultStageId,
-              nodeId,
-              "mcq_single",
-              "apply"
+            const res = await tx.execute(
+              `INSERT OR IGNORE INTO stage_node_targets (
+                id, stage_id, syllabus_node_id, required_modality, target_bloom_level,
+                stage_maturity_level, stage_verified_percent, last_verified_at
+              ) VALUES (?, ?, ?, ?, ?, 0, 0, NULL)`,
+              [newId(), defaultStageId, nodeId, "mcq_single", "apply"]
             );
             createdStageTargets += res.changes;
           }
         }
       }
-    });
+    }
 
     for (const edge of mergedEdges) {
       const fromId =
@@ -658,17 +640,22 @@ export function hydrateCatalogSyllabusToTrack(
         (existingNodeIdSet.has(edge.to_node_key) ? edge.to_node_key : null);
       if (!fromId || !toId || fromId === toId) continue;
 
-      const res = insertEdgeStmt.run(
-        newId(),
-        trackId,
-        fromId,
-        toId,
-        normalizeRelationType(edge.relation_type)
+      const res = await tx.execute(
+        `INSERT OR IGNORE INTO syllabus_node_edges (
+          id, track_id, from_node_id, to_node_id, relation_type
+        ) VALUES (?, ?, ?, ?, ?)`,
+        [
+          newId(),
+          trackId,
+          fromId,
+          toId,
+          normalizeRelationType(edge.relation_type),
+        ]
       );
       createdEdges += res.changes;
     }
 
-    recomputeTrackSupplyCountsAndRollupsInTx(db, trackId);
+    await recomputeTrackSupplyCountsAndRollupsInTx(tx, trackId);
 
     return {
       trackId,
@@ -680,27 +667,25 @@ export function hydrateCatalogSyllabusToTrack(
   });
 }
 
-function recomputeTrackSupplyCountsAndRollupsInTx(
-  db: Database.Database,
+async function recomputeTrackSupplyCountsAndRollupsInTx(
+  db: DbClient,
   trackId: string
-): number {
-  const nodes = db
-    .prepare(
-      `SELECT * FROM syllabus_nodes WHERE track_id = ? ORDER BY order_index ASC, title ASC`
-    )
-    .all(trackId) as RawSyllabusNodeRow[];
+): Promise<number> {
+  const nodes = await db.query<RawSyllabusNodeRow>(
+    `SELECT * FROM syllabus_nodes WHERE track_id = ? ORDER BY order_index ASC, title ASC`,
+    [trackId]
+  );
 
   if (nodes.length === 0) return 0;
 
-  const linkCountsRaw = db
-    .prepare(
-      `SELECT snl.syllabus_node_id AS node_id, COUNT(DISTINCT snl.id) AS cnt
-       FROM syllabus_node_links snl
-       JOIN syllabus_nodes sn ON sn.id = snl.syllabus_node_id
-       WHERE sn.track_id = ?
-       GROUP BY snl.syllabus_node_id`
-    )
-    .all(trackId) as Array<{ node_id: string; cnt: number }>;
+  const linkCountsRaw = await db.query<{ node_id: string; cnt: number }>(
+    `SELECT snl.syllabus_node_id AS node_id, COUNT(DISTINCT snl.id) AS cnt
+     FROM syllabus_node_links snl
+     JOIN syllabus_nodes sn ON sn.id = snl.syllabus_node_id
+     WHERE sn.track_id = ?
+     GROUP BY snl.syllabus_node_id`,
+    [trackId]
+  );
 
   const directSourceCountByNode = new Map<string, number>();
   for (const r of linkCountsRaw) {
@@ -791,12 +776,6 @@ function recomputeTrackSupplyCountsAndRollupsInTx(
   }
 
   const ts = nowIso();
-  const updateStmt = db.prepare(
-    `UPDATE syllabus_nodes
-     SET source_count = ?, maturity_level = ?, study_percent = ?, updated_at = ?
-     WHERE id = ?`
-  );
-
   let updatedNodes = 0;
   for (const n of nodes) {
     const nextSourceCount = directSourceCountByNode.get(n.id) ?? 0;
@@ -813,7 +792,12 @@ function recomputeTrackSupplyCountsAndRollupsInTx(
       Number(n.maturity_level) !== nextMaturity ||
       Math.abs(Number(n.study_percent) - nextStudyPct) > 0.001
     ) {
-      updateStmt.run(nextSourceCount, nextMaturity, nextStudyPct, ts, n.id);
+      await db.execute(
+        `UPDATE syllabus_nodes
+         SET source_count = ?, maturity_level = ?, study_percent = ?, updated_at = ?
+         WHERE id = ?`,
+        [nextSourceCount, nextMaturity, nextStudyPct, ts, n.id]
+      );
       updatedNodes += 1;
     }
   }
@@ -826,25 +810,25 @@ function recomputeTrackSupplyCountsAndRollupsInTx(
  * maturity rollups bottom-up, ensuring 1 uploaded PDF only satisfies linked node(s)
  * and never inflates unlinked leaf nodes.
  */
-export function recomputeTrackSupplyCountsAndRollups(
+export async function recomputeTrackSupplyCountsAndRollups(
   trackId: string,
-  dbOverride?: Database.Database
-): { updatedNodes: number; summary: SyllabusReadinessSummary } {
-  const db = dbOverride ?? getDb();
+  dbOverride?: DbClient
+): Promise<{ updatedNodes: number; summary: SyllabusReadinessSummary }> {
+  const db = dbOverride ?? (await getDbClient());
   const cleanTrackId = (trackId || "").trim();
-  assertTrackExists(db, cleanTrackId);
+  await assertTrackExists(db, cleanTrackId);
 
-  const updatedNodes = runInTx(db, () =>
-    recomputeTrackSupplyCountsAndRollupsInTx(db, cleanTrackId)
+  const updatedNodes = await db.transaction((tx) =>
+    recomputeTrackSupplyCountsAndRollupsInTx(tx, cleanTrackId)
   );
-  const graph = getTrackSyllabusGraph(cleanTrackId, db);
+  const graph = await getTrackSyllabusGraph(cleanTrackId, db);
   return { updatedNodes, summary: graph.summary };
 }
 
-function loadLinkEnrichmentMaps(
-  db: Database.Database,
+async function loadLinkEnrichmentMaps(
+  db: DbClient,
   links: RawNodeLinkRow[]
-): {
+): Promise<{
   materialMap: Map<string, { title: string; file_name: string | null }>;
   chunkMap: Map<
     string,
@@ -866,7 +850,7 @@ function loadLinkEnrichmentMaps(
       summary_markdown: string;
     }
   >;
-} {
+}> {
   const materialIds = new Set<string>();
   const chunkIds = new Set<string>();
   const caIds = new Set<string>();
@@ -884,9 +868,11 @@ function loadLinkEnrichmentMaps(
   if (materialIds.size > 0) {
     const ids = Array.from(materialIds);
     const ph = ids.map(() => "?").join(",");
-    const rows = db
-      .prepare(`SELECT id, title, file_name FROM study_materials WHERE id IN (${ph})`)
-      .all(...ids) as Array<{ id: string; title: string; file_name: string | null }>;
+    const rows = await db.query<{
+      id: string;
+      title: string;
+      file_name: string | null;
+    }>(`SELECT id, title, file_name FROM study_materials WHERE id IN (${ph})`, ids);
     for (const r of rows) materialMap.set(r.id, r);
   }
 
@@ -904,12 +890,7 @@ function loadLinkEnrichmentMaps(
   if (chunkIds.size > 0) {
     const ids = Array.from(chunkIds);
     const ph = ids.map(() => "?").join(",");
-    const rows = db
-      .prepare(
-        `SELECT id, topic_title, chapter_title, source_page_ref, raw_text, cleaned_text, content_markdown
-         FROM chunks WHERE id IN (${ph})`
-      )
-      .all(...ids) as Array<{
+    const rows = await db.query<{
       id: string;
       topic_title: string;
       chapter_title: string;
@@ -917,7 +898,11 @@ function loadLinkEnrichmentMaps(
       raw_text: string | null;
       cleaned_text: string | null;
       content_markdown: string;
-    }>;
+    }>(
+      `SELECT id, topic_title, chapter_title, source_page_ref, raw_text, cleaned_text, content_markdown
+       FROM chunks WHERE id IN (${ph})`,
+      ids
+    );
     for (const r of rows) chunkMap.set(r.id, r);
   }
 
@@ -933,18 +918,17 @@ function loadLinkEnrichmentMaps(
   if (caIds.size > 0) {
     const ids = Array.from(caIds);
     const ph = ids.map(() => "?").join(",");
-    const rows = db
-      .prepare(
-        `SELECT id, headline, publication_name, event_date, summary_markdown
-         FROM ca_entries WHERE id IN (${ph})`
-      )
-      .all(...ids) as Array<{
+    const rows = await db.query<{
       id: string;
       headline: string;
       publication_name: string;
       event_date: string;
       summary_markdown: string;
-    }>;
+    }>(
+      `SELECT id, headline, publication_name, event_date, summary_markdown
+       FROM ca_entries WHERE id IN (${ph})`,
+      ids
+    );
     for (const r of rows) caMap.set(r.id, r);
   }
 
@@ -955,56 +939,58 @@ function loadLinkEnrichmentMaps(
  * Loads the complete syllabus graph for a track, including hierarchical tree,
  * flat node list, edges, stage targets, and deterministic readiness summary.
  */
-export function getTrackSyllabusGraph(
+export async function getTrackSyllabusGraph(
   trackId: string,
-  dbOverride?: Database.Database
-): TrackSyllabusGraphResponse {
-  const db = dbOverride ?? getDb();
+  dbOverride?: DbClient
+): Promise<TrackSyllabusGraphResponse> {
+  const db = dbOverride ?? (await getDbClient());
   const cleanTrackId = (trackId || "").trim();
-  assertTrackExists(db, cleanTrackId);
+  await assertTrackExists(db, cleanTrackId);
 
   // Ensure counts & parent rollups are always consistent when reading
-  runInTx(db, () => recomputeTrackSupplyCountsAndRollupsInTx(db, cleanTrackId));
+  await db.transaction((tx) =>
+    recomputeTrackSupplyCountsAndRollupsInTx(tx, cleanTrackId)
+  );
 
-  const rawNodes = db
-    .prepare(
-      `SELECT * FROM syllabus_nodes WHERE track_id = ? ORDER BY order_index ASC, title ASC`
-    )
-    .all(cleanTrackId) as RawSyllabusNodeRow[];
+  const rawNodes = await db.query<RawSyllabusNodeRow>(
+    `SELECT * FROM syllabus_nodes WHERE track_id = ? ORDER BY order_index ASC, title ASC`,
+    [cleanTrackId]
+  );
 
-  const rawEdges = db
-    .prepare(`SELECT * FROM syllabus_node_edges WHERE track_id = ?`)
-    .all(cleanTrackId) as RawEdgeRow[];
+  const rawEdges = await db.query<RawEdgeRow>(
+    `SELECT * FROM syllabus_node_edges WHERE track_id = ?`,
+    [cleanTrackId]
+  );
 
-  const stages = db
-    .prepare(
-      `SELECT id, track_id, title, stage_kind, order_index
-       FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC`
-    )
-    .all(cleanTrackId) as RawStageRow[];
+  const stages = await db.query<RawStageRow>(
+    `SELECT id, track_id, title, stage_kind, order_index
+     FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC`,
+    [cleanTrackId]
+  );
 
-  const rawStageTargets = db
-    .prepare(
-      `SELECT snt.*, es.title AS stage_title
-       FROM stage_node_targets snt
-       JOIN syllabus_nodes sn ON sn.id = snt.syllabus_node_id
-       JOIN exam_stages es ON es.id = snt.stage_id
-       WHERE sn.track_id = ?
-       ORDER BY es.order_index ASC`
-    )
-    .all(cleanTrackId) as RawStageTargetRow[];
+  const rawStageTargets = await db.query<RawStageTargetRow>(
+    `SELECT snt.*, es.title AS stage_title
+     FROM stage_node_targets snt
+     JOIN syllabus_nodes sn ON sn.id = snt.syllabus_node_id
+     JOIN exam_stages es ON es.id = snt.stage_id
+     WHERE sn.track_id = ?
+     ORDER BY es.order_index ASC`,
+    [cleanTrackId]
+  );
 
-  const rawLinks = db
-    .prepare(
-      `SELECT snl.*
-       FROM syllabus_node_links snl
-       JOIN syllabus_nodes sn ON sn.id = snl.syllabus_node_id
-       WHERE sn.track_id = ?
-       ORDER BY snl.created_at DESC`
-    )
-    .all(cleanTrackId) as RawNodeLinkRow[];
+  const rawLinks = await db.query<RawNodeLinkRow>(
+    `SELECT snl.*
+     FROM syllabus_node_links snl
+     JOIN syllabus_nodes sn ON sn.id = snl.syllabus_node_id
+     WHERE sn.track_id = ?
+     ORDER BY snl.created_at DESC`,
+    [cleanTrackId]
+  );
 
-  const { materialMap, chunkMap, caMap } = loadLinkEnrichmentMaps(db, rawLinks);
+  const { materialMap, chunkMap, caMap } = await loadLinkEnrichmentMaps(
+    db,
+    rawLinks
+  );
 
   const stageTargets: StageNodeTarget[] = rawStageTargets.map((st) => ({
     id: st.id,
@@ -1335,17 +1321,17 @@ export function getTrackSyllabusGraph(
  * Creates a custom syllabus node (`knowledge_topic` / `skill_competency`) or an edge
  * (`prerequisite` / `maps_to` / `related`) while preventing direct self-loops.
  */
-export function createSyllabusNodeOrEdge(
+export async function createSyllabusNodeOrEdge(
   input: CreateSyllabusNodeOrEdgeInput,
-  dbOverride?: Database.Database
-): {
+  dbOverride?: DbClient
+): Promise<{
   createdType: "node" | "edge";
   createdId: string;
   graph: TrackSyllabusGraphResponse;
-} {
-  const db = dbOverride ?? getDb();
+}> {
+  const db = dbOverride ?? (await getDbClient());
   const trackId = (input.trackId || "").trim();
-  assertTrackExists(db, trackId);
+  await assertTrackExists(db, trackId);
 
   if (input.kind === "edge") {
     const fromId = (input.from_node_id || "").trim();
@@ -1376,13 +1362,15 @@ export function createSyllabusNodeOrEdge(
     }
     const relationType = normalizeRelationType(input.relation_type);
 
-    const createdId = runInTx(db, () => {
-      const fromNode = db
-        .prepare("SELECT id FROM syllabus_nodes WHERE id = ? AND track_id = ?")
-        .get(fromId, trackId) as { id: string } | undefined;
-      const toNode = db
-        .prepare("SELECT id FROM syllabus_nodes WHERE id = ? AND track_id = ?")
-        .get(toId, trackId) as { id: string } | undefined;
+    const createdId = await db.transaction(async (tx) => {
+      const fromNode = await tx.queryOne<{ id: string }>(
+        "SELECT id FROM syllabus_nodes WHERE id = ? AND track_id = ?",
+        [fromId, trackId]
+      );
+      const toNode = await tx.queryOne<{ id: string }>(
+        "SELECT id FROM syllabus_nodes WHERE id = ? AND track_id = ?",
+        [toId, trackId]
+      );
 
       if (!fromNode || !toNode) {
         throw new SyllabusGraphError(
@@ -1392,27 +1380,27 @@ export function createSyllabusNodeOrEdge(
         );
       }
 
-      const existing = db
-        .prepare(
-          `SELECT id FROM syllabus_node_edges
-           WHERE from_node_id = ? AND to_node_id = ? AND relation_type = ?
-           LIMIT 1`
-        )
-        .get(fromId, toId, relationType) as { id: string } | undefined;
+      const existing = await tx.queryOne<{ id: string }>(
+        `SELECT id FROM syllabus_node_edges
+         WHERE from_node_id = ? AND to_node_id = ? AND relation_type = ?
+         LIMIT 1`,
+        [fromId, toId, relationType]
+      );
       if (existing) return existing.id;
 
       const edgeId = newId();
-      db.prepare(
+      await tx.execute(
         `INSERT INTO syllabus_node_edges (id, track_id, from_node_id, to_node_id, relation_type)
-         VALUES (?, ?, ?, ?, ?)`
-      ).run(edgeId, trackId, fromId, toId, relationType);
+         VALUES (?, ?, ?, ?, ?)`,
+        [edgeId, trackId, fromId, toId, relationType]
+      );
       return edgeId;
     });
 
     return {
       createdType: "edge",
       createdId,
-      graph: getTrackSyllabusGraph(trackId, db),
+      graph: await getTrackSyllabusGraph(trackId, db),
     };
   }
 
@@ -1481,11 +1469,12 @@ export function createSyllabusNodeOrEdge(
       ? input.subject_id.trim()
       : null;
 
-  const createdId = runInTx(db, () => {
+  const createdId = await db.transaction(async (tx) => {
     if (parentId) {
-      const parentRow = db
-        .prepare("SELECT id FROM syllabus_nodes WHERE id = ? AND track_id = ?")
-        .get(parentId, trackId) as { id: string } | undefined;
+      const parentRow = await tx.queryOne<{ id: string }>(
+        "SELECT id FROM syllabus_nodes WHERE id = ? AND track_id = ?",
+        [parentId, trackId]
+      );
       if (!parentRow) {
         throw new SyllabusGraphError(
           "parent_id does not belong to this track.",
@@ -1496,9 +1485,10 @@ export function createSyllabusNodeOrEdge(
     }
 
     if (subjectId) {
-      const subjRow = db
-        .prepare("SELECT id FROM subjects WHERE id = ?")
-        .get(subjectId) as { id: string } | undefined;
+      const subjRow = await tx.queryOne<{ id: string }>(
+        "SELECT id FROM subjects WHERE id = ?",
+        [subjectId]
+      );
       if (!subjRow) {
         throw new SyllabusGraphError(
           "Referenced subject_id was not found.",
@@ -1511,53 +1501,48 @@ export function createSyllabusNodeOrEdge(
     const orderIndex =
       input.order_index !== undefined && Number.isFinite(Number(input.order_index))
         ? Math.round(Number(input.order_index))
-        : (() => {
-            const maxRow = db
-              .prepare(
-                "SELECT COALESCE(MAX(order_index), -10) AS max_ord FROM syllabus_nodes WHERE track_id = ?"
-              )
-              .get(trackId) as { max_ord: number };
+        : await (async () => {
+            const maxRow = await tx.queryOne<{ max_ord: number }>(
+              "SELECT COALESCE(MAX(order_index), -10) AS max_ord FROM syllabus_nodes WHERE track_id = ?",
+              [trackId]
+            );
             return Number(maxRow?.max_ord ?? -10) + 10;
           })();
 
     const nodeId = newId();
     const ts = nowIso();
-    db.prepare(
+    await tx.execute(
       `INSERT INTO syllabus_nodes (
         id, track_id, subject_id, parent_id, title, description, node_kind,
         weight, estimated_minutes, order_index, source_count, maturity_level,
         study_percent, drill_reps, accuracy_percent, avg_sec_per_q, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, 0, 0, ?)`
-    ).run(
-      nodeId,
-      trackId,
-      subjectId,
-      parentId,
-      title,
-      typeof input.description === "string" && input.description.trim()
-        ? input.description.trim()
-        : null,
-      nodeKind,
-      weight,
-      estimatedMinutes,
-      orderIndex,
-      maturityLevel,
-      ts
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, 0, 0, ?)`,
+      [
+        nodeId,
+        trackId,
+        subjectId,
+        parentId,
+        title,
+        typeof input.description === "string" && input.description.trim()
+          ? input.description.trim()
+          : null,
+        nodeKind,
+        weight,
+        estimatedMinutes,
+        orderIndex,
+        maturityLevel,
+        ts,
+      ]
     );
 
     if (Array.isArray(input.stage_targets) && input.stage_targets.length > 0) {
       const validStageIds = new Set(
         (
-          db
-            .prepare("SELECT id FROM exam_stages WHERE track_id = ?")
-            .all(trackId) as Array<{ id: string }>
+          await tx.query<{ id: string }>(
+            "SELECT id FROM exam_stages WHERE track_id = ?",
+            [trackId]
+          )
         ).map((s) => s.id)
-      );
-      const insertTarget = db.prepare(
-        `INSERT OR IGNORE INTO stage_node_targets (
-          id, stage_id, syllabus_node_id, required_modality, target_bloom_level,
-          stage_maturity_level, stage_verified_percent, last_verified_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const st of input.stage_targets) {
         if (!st?.stage_id || !validStageIds.has(st.stage_id)) continue;
@@ -1569,27 +1554,33 @@ export function createSyllabusNodeOrEdge(
           st.stage_verified_percent !== undefined
             ? clampPercent(st.stage_verified_percent, "stage_verified_percent")
             : 0;
-        insertTarget.run(
-          newId(),
-          st.stage_id,
-          nodeId,
-          st.required_modality || "mcq_single",
-          st.target_bloom_level || "apply",
-          stM,
-          stV,
-          stM >= 3 || stV > 0 ? ts : null
+        await tx.execute(
+          `INSERT OR IGNORE INTO stage_node_targets (
+            id, stage_id, syllabus_node_id, required_modality, target_bloom_level,
+            stage_maturity_level, stage_verified_percent, last_verified_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            newId(),
+            st.stage_id,
+            nodeId,
+            st.required_modality || "mcq_single",
+            st.target_bloom_level || "apply",
+            stM,
+            stV,
+            stM >= 3 || stV > 0 ? ts : null,
+          ]
         );
       }
     }
 
-    recomputeTrackSupplyCountsAndRollupsInTx(db, trackId);
+    await recomputeTrackSupplyCountsAndRollupsInTx(tx, trackId);
     return nodeId;
   });
 
   return {
     createdType: "node",
     createdId,
-    graph: getTrackSyllabusGraph(trackId, db),
+    graph: await getTrackSyllabusGraph(trackId, db),
   };
 }
 
@@ -1597,18 +1588,18 @@ export function createSyllabusNodeOrEdge(
  * Updates a `syllabus_nodes` row (maturity 0-4, study/drill/accuracy metrics, weight, title,
  * parent, kind) and/or a specific stage-isolated `stage_node_targets` row.
  */
-export function updateSyllabusNodeOrStageTarget(
+export async function updateSyllabusNodeOrStageTarget(
   input: UpdateSyllabusNodeOrStageTargetInput,
-  dbOverride?: Database.Database
-): {
+  dbOverride?: DbClient
+): Promise<{
   updatedNodeId: string;
   updatedStageTargetId: string | null;
   graph: TrackSyllabusGraphResponse;
-} {
-  const db = dbOverride ?? getDb();
+}> {
+  const db = dbOverride ?? (await getDbClient());
   const trackId = (input.trackId || "").trim();
   const nodeId = (input.nodeId || "").trim();
-  assertTrackExists(db, trackId);
+  await assertTrackExists(db, trackId);
 
   if (!nodeId) {
     throw new SyllabusGraphError("nodeId is required.", 400, "MISSING_NODE_ID");
@@ -1616,10 +1607,11 @@ export function updateSyllabusNodeOrStageTarget(
 
   let updatedStageTargetId: string | null = null;
 
-  runInTx(db, () => {
-    const existing = db
-      .prepare("SELECT * FROM syllabus_nodes WHERE id = ? AND track_id = ?")
-      .get(nodeId, trackId) as RawSyllabusNodeRow | undefined;
+  await db.transaction(async (tx) => {
+    const existing = await tx.queryOne<RawSyllabusNodeRow>(
+      "SELECT * FROM syllabus_nodes WHERE id = ? AND track_id = ?",
+      [nodeId, trackId]
+    );
     if (!existing) {
       throw new SyllabusGraphError(
         "Syllabus node not found in this track.",
@@ -1677,9 +1669,10 @@ export function updateSyllabusNodeOrStageTarget(
         );
       }
       if (nextParent) {
-        const parentRow = db
-          .prepare("SELECT id FROM syllabus_nodes WHERE id = ? AND track_id = ?")
-          .get(nextParent, trackId) as { id: string } | undefined;
+        const parentRow = await tx.queryOne<{ id: string }>(
+          "SELECT id FROM syllabus_nodes WHERE id = ? AND track_id = ?",
+          [nextParent, trackId]
+        );
         if (!parentRow) {
           throw new SyllabusGraphError(
             "parent_id does not belong to this track.",
@@ -1688,9 +1681,12 @@ export function updateSyllabusNodeOrStageTarget(
           );
         }
         // Check descendant cycle
-        const allParentRows = db
-          .prepare("SELECT id, parent_id FROM syllabus_nodes WHERE track_id = ?")
-          .all(trackId) as Array<{ id: string; parent_id: string | null }>;
+        const allParentRows = await tx.query<{
+          id: string;
+          parent_id: string | null;
+        }>("SELECT id, parent_id FROM syllabus_nodes WHERE track_id = ?", [
+          trackId,
+        ]);
         const parentLookup = new Map(allParentRows.map((r) => [r.id, r.parent_id]));
         let cursor: string | null = nextParent;
         const visited = new Set<string>([nodeId]);
@@ -1716,9 +1712,10 @@ export function updateSyllabusNodeOrStageTarget(
           ? input.subject_id.trim()
           : null;
       if (nextSubject) {
-        const subjRow = db
-          .prepare("SELECT id FROM subjects WHERE id = ?")
-          .get(nextSubject) as { id: string } | undefined;
+        const subjRow = await tx.queryOne<{ id: string }>(
+          "SELECT id FROM subjects WHERE id = ?",
+          [nextSubject]
+        );
         if (!subjRow) {
           throw new SyllabusGraphError(
             "Referenced subject_id was not found.",
@@ -1816,9 +1813,10 @@ export function updateSyllabusNodeOrStageTarget(
     if (updates.length > 0) {
       updates.push("updated_at = ?");
       params.push(ts, nodeId, trackId);
-      db.prepare(
-        `UPDATE syllabus_nodes SET ${updates.join(", ")} WHERE id = ? AND track_id = ?`
-      ).run(...params);
+      await tx.execute(
+        `UPDATE syllabus_nodes SET ${updates.join(", ")} WHERE id = ? AND track_id = ?`,
+        params
+      );
     }
 
     // Update strictly isolated stage_node_targets row when stageTarget is supplied
@@ -1831,9 +1829,10 @@ export function updateSyllabusNodeOrStageTarget(
           "MISSING_STAGE_ID"
         );
       }
-      const stageRow = db
-        .prepare("SELECT id FROM exam_stages WHERE id = ? AND track_id = ?")
-        .get(stageId, trackId) as { id: string } | undefined;
+      const stageRow = await tx.queryOne<{ id: string }>(
+        "SELECT id FROM exam_stages WHERE id = ? AND track_id = ?",
+        [stageId, trackId]
+      );
       if (!stageRow) {
         throw new SyllabusGraphError(
           "Referenced stageId does not belong to this track.",
@@ -1842,11 +1841,10 @@ export function updateSyllabusNodeOrStageTarget(
         );
       }
 
-      const existingTarget = db
-        .prepare(
-          "SELECT * FROM stage_node_targets WHERE stage_id = ? AND syllabus_node_id = ?"
-        )
-        .get(stageId, nodeId) as RawStageTargetRow | undefined;
+      const existingTarget = await tx.queryOne<RawStageTargetRow>(
+        "SELECT * FROM stage_node_targets WHERE stage_id = ? AND syllabus_node_id = ?",
+        [stageId, nodeId]
+      );
 
       const nextStageMaturity =
         input.stageTarget.stage_maturity_level !== undefined
@@ -1880,37 +1878,39 @@ export function updateSyllabusNodeOrStageTarget(
           : existingTarget?.last_verified_at ?? null;
 
       if (existingTarget) {
-        db.prepare(
+        await tx.execute(
           `UPDATE stage_node_targets
            SET required_modality = ?, target_bloom_level = ?,
                stage_maturity_level = ?, stage_verified_percent = ?,
                last_verified_at = ?
-           WHERE id = ?`
-        ).run(
-          nextModality,
-          nextBloom,
-          nextStageMaturity,
-          nextVerifiedPercent,
-          nextVerifiedAt,
-          existingTarget.id
+           WHERE id = ?`,
+          [
+            nextModality,
+            nextBloom,
+            nextStageMaturity,
+            nextVerifiedPercent,
+            nextVerifiedAt,
+            existingTarget.id,
+          ]
         );
         updatedStageTargetId = existingTarget.id;
       } else {
         const newTargetId = newId();
-        db.prepare(
+        await tx.execute(
           `INSERT INTO stage_node_targets (
             id, stage_id, syllabus_node_id, required_modality, target_bloom_level,
             stage_maturity_level, stage_verified_percent, last_verified_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          newTargetId,
-          stageId,
-          nodeId,
-          nextModality,
-          nextBloom,
-          nextStageMaturity,
-          nextVerifiedPercent,
-          nextVerifiedAt
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            newTargetId,
+            stageId,
+            nodeId,
+            nextModality,
+            nextBloom,
+            nextStageMaturity,
+            nextVerifiedPercent,
+            nextVerifiedAt,
+          ]
         );
         updatedStageTargetId = newTargetId;
       }
@@ -1924,23 +1924,23 @@ export function updateSyllabusNodeOrStageTarget(
       );
     }
 
-    recomputeTrackSupplyCountsAndRollupsInTx(db, trackId);
+    await recomputeTrackSupplyCountsAndRollupsInTx(tx, trackId);
   });
 
   return {
     updatedNodeId: nodeId,
     updatedStageTargetId,
-    graph: getTrackSyllabusGraph(trackId, db),
+    graph: await getTrackSyllabusGraph(trackId, db),
   };
 }
 
-export function deleteSyllabusNodeOrEdge(
+export async function deleteSyllabusNodeOrEdge(
   params: { trackId: string; nodeId?: string; edgeId?: string },
-  dbOverride?: Database.Database
-): { deleted: boolean; graph: TrackSyllabusGraphResponse } {
-  const db = dbOverride ?? getDb();
+  dbOverride?: DbClient
+): Promise<{ deleted: boolean; graph: TrackSyllabusGraphResponse }> {
+  const db = dbOverride ?? (await getDbClient());
   const trackId = (params.trackId || "").trim();
-  assertTrackExists(db, trackId);
+  await assertTrackExists(db, trackId);
 
   const nodeId = (params.nodeId || "").trim();
   const edgeId = (params.edgeId || "").trim();
@@ -1952,21 +1952,23 @@ export function deleteSyllabusNodeOrEdge(
     );
   }
 
-  const deleted = runInTx(db, () => {
+  const deleted = await db.transaction(async (tx) => {
     let changes = 0;
     if (nodeId) {
-      const res = db
-        .prepare("DELETE FROM syllabus_nodes WHERE id = ? AND track_id = ?")
-        .run(nodeId, trackId);
+      const res = await tx.execute(
+        "DELETE FROM syllabus_nodes WHERE id = ? AND track_id = ?",
+        [nodeId, trackId]
+      );
       changes = res.changes;
     } else if (edgeId) {
-      const res = db
-        .prepare("DELETE FROM syllabus_node_edges WHERE id = ? AND track_id = ?")
-        .run(edgeId, trackId);
+      const res = await tx.execute(
+        "DELETE FROM syllabus_node_edges WHERE id = ? AND track_id = ?",
+        [edgeId, trackId]
+      );
       changes = res.changes;
     }
     if (changes > 0) {
-      recomputeTrackSupplyCountsAndRollupsInTx(db, trackId);
+      await recomputeTrackSupplyCountsAndRollupsInTx(tx, trackId);
     }
     return changes > 0;
   });
@@ -1981,6 +1983,6 @@ export function deleteSyllabusNodeOrEdge(
 
   return {
     deleted: true,
-    graph: getTrackSyllabusGraph(trackId, db),
+    graph: await getTrackSyllabusGraph(trackId, db),
   };
 }

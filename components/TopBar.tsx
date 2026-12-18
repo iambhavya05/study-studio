@@ -2,14 +2,22 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
-import { BookMarked, Link2, Search, Settings, ShieldCheck } from "lucide-react";
+import { useEffect, useId, useState } from "react";
+import {
+  BookMarked,
+  Link2,
+  LogIn,
+  LogOut,
+  Search,
+  Settings,
+  ShieldCheck,
+} from "lucide-react";
 import { BulkLinksDumpModal } from "./BulkLinksDumpModal";
 import { LiveDigitalClock } from "./LiveDigitalClock";
 import type { AppSettings } from "@/lib/types";
 import type { UserProfile } from "@/types/study-studio-v5";
 
-interface TopBarProps {
+export interface TopBarProps {
   settings: AppSettings;
   onOpenSettings: () => void;
   onOpenSearch: () => void;
@@ -23,19 +31,50 @@ interface TopBarProps {
     domainLabel: string;
     domainBadgeClass: string;
   };
+  collapsed?: boolean;
+  compact?: boolean;
 }
 
 export function TopBar({
   settings,
   onOpenSettings,
   onOpenSearch,
+  initialUser,
   onBulkLinksCommitted,
   activeExamTitle,
   activeTargetDate,
   breadcrumb,
+  collapsed = false,
+  compact = false,
 }: TopBarProps) {
   const router = useRouter();
+  const accountChipId = useId();
   const [bulkLinksOpen, setBulkLinksOpen] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+
+  const isSignedInAccount = Boolean(
+    initialUser &&
+      !initialUser.email?.toLowerCase().endsWith("@localhost") &&
+      initialUser.role !== "local"
+  );
+  const accountLabel =
+    initialUser?.display_name?.trim() || initialUser?.email || "Account";
+  const accountInitial = accountLabel.charAt(0).toUpperCase() || "U";
+
+  async function handleSignOut() {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      const res = await fetch("/api/auth/logout", { method: "POST" });
+      if (res.ok) {
+        window.location.assign("/signin");
+        return;
+      }
+    } catch {
+      // Allow retry if network failed
+    }
+    setSigningOut(false);
+  }
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -56,9 +95,14 @@ export function TopBar({
 
   return (
     <>
-      <header className="sticky top-0 z-30 border-b border-[#e5dfd5] bg-[#faf8f5]/95 backdrop-blur">
-        <div className="mx-auto flex h-14 max-w-[1600px] items-center justify-between gap-2 px-3 sm:gap-3 sm:px-6">
-          <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
+      {!collapsed && (
+        <header className="sticky top-0 z-30 border-b border-[#e5dfd5] bg-[#faf8f5]/95 backdrop-blur">
+          <div
+            className={`mx-auto flex max-w-[1600px] items-center justify-between gap-2 px-3 sm:gap-3 sm:px-6 ${
+              compact ? "h-11" : "h-14"
+            }`}
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
             <Link
               href="/"
               className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap text-sm font-semibold tracking-tight text-[#1c1917] hover:text-[#9a3412]"
@@ -131,16 +175,62 @@ export function TopBar({
               <span className="hidden whitespace-nowrap sm:inline">Settings</span>
             </button>
 
-            <span
-              title="Strictly Local-First Single-User Mode"
-              className="hidden shrink-0 items-center gap-1 rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-2.5 py-1 text-[11px] font-medium text-[#57534e] xl:inline-flex"
-            >
-              <ShieldCheck className="h-3 w-3 shrink-0 text-[#0f766e]" />
-              Local
-            </span>
+              {isSignedInAccount ? (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <span
+                    id={accountChipId}
+                    title={initialUser?.email || accountLabel}
+                    className="hidden shrink-0 items-center gap-1.5 rounded-full border border-[#e5dfd5] bg-[#faf8f5] py-0.5 pl-0.5 pr-1 text-[11px] font-medium text-[#1c1917] sm:inline-flex xl:pr-2.5"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#9a3412]/12 text-[10px] font-semibold text-[#9a3412]"
+                    >
+                      {accountInitial}
+                    </span>
+                    <span className="hidden max-w-[96px] truncate xl:inline">
+                      {accountLabel}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleSignOut}
+                    disabled={signingOut}
+                    aria-label="Sign out"
+                    aria-describedby={accountChipId}
+                    title="Sign out"
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[#d6cbbd] bg-white px-2 py-1.5 text-xs font-medium text-[#57534e] transition-colors hover:border-[#9a3412]/40 hover:bg-[#f3efe9] hover:text-[#1c1917] disabled:cursor-not-allowed disabled:opacity-60 sm:px-2.5"
+                  >
+                    <LogOut className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="hidden lg:inline">
+                      {signingOut ? "Signing out…" : "Sign out"}
+                    </span>
+                  </button>
+                </div>
+              ) : (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <span
+                    title="Strictly Local-First Single-User Mode"
+                    className="hidden shrink-0 items-center gap-1 rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-2.5 py-1 text-[11px] font-medium text-[#57534e] xl:inline-flex"
+                  >
+                    <ShieldCheck className="h-3 w-3 shrink-0 text-[#0f766e]" />
+                    Local
+                  </span>
+                  <Link
+                    href="/signin"
+                    aria-label="Sign in"
+                    title="Sign in"
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[#d6cbbd] bg-white px-2 py-1.5 text-xs font-medium text-[#9a3412] transition-colors hover:border-[#9a3412]/50 hover:bg-[#fff7ed] sm:px-2.5"
+                  >
+                    <LogIn className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="hidden lg:inline">Sign in</span>
+                  </Link>
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-      </header>
+        </header>
+      )}
 
       <BulkLinksDumpModal
         open={bulkLinksOpen}

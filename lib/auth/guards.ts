@@ -1,12 +1,12 @@
 import type { NextRequest } from "next/server";
 import {
   getChunk,
-  getDb,
   getNote,
   getSubject,
   LOCAL_GUEST_USER_ID,
   runWithUserScope,
 } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import type { GoalTrack } from "@/types/study-studio-v6";
 import { getDbUserScope, requireUser } from "@/lib/auth/session";
 import { getMaterial } from "@/lib/materials/store";
@@ -49,11 +49,11 @@ export async function withUserScope<T>(
   return runWithUserScope(ctx.scope, () => fn(ctx));
 }
 
-export function assertSubjectOwnership(
+export async function assertSubjectOwnership(
   subjectId: string,
   scope: string | null
-): Subject {
-  const subject = getSubject(subjectId, scope);
+): Promise<Subject> {
+  const subject = await getSubject(subjectId, scope);
   if (!subject) {
     throw new EntityNotFoundError("Subject not found.");
   }
@@ -66,205 +66,223 @@ export async function withSubjectAccess<T>(
   fn: (ctx: AuthContext & { subject: Subject }) => T | Promise<T>
 ): Promise<T> {
   const ctx = await requireUserScope(req);
-  return runWithUserScope(ctx.scope, () => {
-    const subject = assertSubjectOwnership(subjectId, ctx.scope);
+  return runWithUserScope(ctx.scope, async () => {
+    const subject = await assertSubjectOwnership(subjectId, ctx.scope);
     return fn({ ...ctx, subject });
   });
 }
 
-export function assertChunkOwnership(
+export async function assertChunkOwnership(
   chunkId: string,
   scope: string | null
-): Chunk {
-  const chunk = getChunk(chunkId);
+): Promise<Chunk> {
+  const chunk = await getChunk(chunkId);
   if (!chunk) {
     throw new EntityNotFoundError("Chunk not found.");
   }
-  assertSubjectOwnership(chunk.subject_id, scope);
+  await assertSubjectOwnership(chunk.subject_id, scope);
   return chunk;
 }
 
-export function assertMaterialOwnership(
+export async function assertMaterialOwnership(
   materialId: string,
   scope: string | null
-): StudyMaterial {
-  const material = getMaterial(materialId);
+): Promise<StudyMaterial> {
+  const material = await getMaterial(materialId);
   if (!material) {
     throw new EntityNotFoundError("Study material not found.");
   }
-  assertSubjectOwnership(material.subject_id, scope);
+  await assertSubjectOwnership(material.subject_id, scope);
   return material;
 }
 
-export function assertNoteOwnership(
+export async function assertNoteOwnership(
   noteId: string,
   scope: string | null
-): Note {
-  const note = getNote(noteId);
+): Promise<Note> {
+  const note = await getNote(noteId);
   if (!note) {
     throw new EntityNotFoundError("Note not found.");
   }
-  assertSubjectOwnership(note.subject_id, scope);
+  await assertSubjectOwnership(note.subject_id, scope);
   return note;
 }
 
-export function assertAnomalyOwnership(
+export async function assertAnomalyOwnership(
   anomalyId: string,
   scope: string | null
-): { id: string; subject_id: string } {
-  const row = getDb()
-    .prepare("SELECT id, subject_id FROM anomalies WHERE id = ?")
-    .get(anomalyId) as { id: string; subject_id: string } | undefined;
+): Promise<{ id: string; subject_id: string }> {
+  const db = await getDbClient();
+  const row = await db.queryOne<{ id: string; subject_id: string }>(
+    "SELECT id, subject_id FROM anomalies WHERE id = ?",
+    [anomalyId]
+  );
   if (!row) {
     throw new EntityNotFoundError("Anomaly not found.");
   }
-  assertSubjectOwnership(row.subject_id, scope);
+  await assertSubjectOwnership(row.subject_id, scope);
   return row;
 }
 
-export function assertHighlightOwnership(
+export async function assertHighlightOwnership(
   highlightId: string,
   scope: string | null
-): { id: string; subject_id: string } {
-  const row = getDb()
-    .prepare("SELECT id, subject_id FROM highlights WHERE id = ?")
-    .get(highlightId) as { id: string; subject_id: string } | undefined;
+): Promise<{ id: string; subject_id: string }> {
+  const db = await getDbClient();
+  const row = await db.queryOne<{ id: string; subject_id: string }>(
+    "SELECT id, subject_id FROM highlights WHERE id = ?",
+    [highlightId]
+  );
   if (!row) {
     throw new EntityNotFoundError("Highlight not found.");
   }
-  assertSubjectOwnership(row.subject_id, scope);
+  await assertSubjectOwnership(row.subject_id, scope);
   return row;
 }
 
-export function assertObjectiveOwnership(
+export async function assertObjectiveOwnership(
   objectiveId: string,
   scope: string | null
-): { id: string; subject_id: string } {
-  const row = getDb()
-    .prepare("SELECT id, subject_id FROM subject_objectives WHERE id = ?")
-    .get(objectiveId) as { id: string; subject_id: string } | undefined;
+): Promise<{ id: string; subject_id: string }> {
+  const db = await getDbClient();
+  const row = await db.queryOne<{ id: string; subject_id: string }>(
+    "SELECT id, subject_id FROM subject_objectives WHERE id = ?",
+    [objectiveId]
+  );
   if (!row) {
     throw new EntityNotFoundError("Objective not found.");
   }
-  assertSubjectOwnership(row.subject_id, scope);
+  await assertSubjectOwnership(row.subject_id, scope);
   return row;
 }
 
-export function assertObjectiveItemOwnership(
+export async function assertObjectiveItemOwnership(
   itemId: string,
   scope: string | null
-): { id: string; objective_id: string; subject_id: string } {
-  const row = getDb()
-    .prepare(
-      `SELECT oi.id, oi.objective_id, so.subject_id
-       FROM objective_items oi
-       JOIN subject_objectives so ON so.id = oi.objective_id
-       WHERE oi.id = ?`
-    )
-    .get(itemId) as
-    | { id: string; objective_id: string; subject_id: string }
-    | undefined;
+): Promise<{ id: string; objective_id: string; subject_id: string }> {
+  const db = await getDbClient();
+  const row = await db.queryOne<{
+    id: string;
+    objective_id: string;
+    subject_id: string;
+  }>(
+    `SELECT oi.id, oi.objective_id, so.subject_id
+     FROM objective_items oi
+     JOIN subject_objectives so ON so.id = oi.objective_id
+     WHERE oi.id = ?`,
+    [itemId]
+  );
   if (!row) {
     throw new EntityNotFoundError("Objective item not found.");
   }
-  assertSubjectOwnership(row.subject_id, scope);
+  await assertSubjectOwnership(row.subject_id, scope);
   return row;
 }
 
-export function assertVideoBookmarkOwnership(
+export async function assertVideoBookmarkOwnership(
   bookmarkId: string,
   scope: string | null
-): { id: string; subject_id: string } {
-  const row = getDb()
-    .prepare("SELECT id, subject_id FROM video_bookmarks WHERE id = ?")
-    .get(bookmarkId) as { id: string; subject_id: string } | undefined;
+): Promise<{ id: string; subject_id: string }> {
+  const db = await getDbClient();
+  const row = await db.queryOne<{ id: string; subject_id: string }>(
+    "SELECT id, subject_id FROM video_bookmarks WHERE id = ?",
+    [bookmarkId]
+  );
   if (!row) {
     throw new EntityNotFoundError("Video bookmark not found.");
   }
-  assertSubjectOwnership(row.subject_id, scope);
+  await assertSubjectOwnership(row.subject_id, scope);
   return row;
 }
 
-export function assertEvaluationOwnership(
+export async function assertEvaluationOwnership(
   evalId: string,
   scope: string | null
-): { id: string; subject_id: string } {
-  const row = getDb()
-    .prepare("SELECT id, subject_id FROM evaluations WHERE id = ?")
-    .get(evalId) as { id: string; subject_id: string } | undefined;
+): Promise<{ id: string; subject_id: string }> {
+  const db = await getDbClient();
+  const row = await db.queryOne<{ id: string; subject_id: string }>(
+    "SELECT id, subject_id FROM evaluations WHERE id = ?",
+    [evalId]
+  );
   if (!row) {
     throw new EntityNotFoundError("Evaluation not found.");
   }
-  assertSubjectOwnership(row.subject_id, scope);
+  await assertSubjectOwnership(row.subject_id, scope);
   return row;
 }
 
-export function assertLiveSessionOwnership(
+export async function assertLiveSessionOwnership(
   sessionId: string,
   scope: string | null
-): { id: string; subject_id: string } {
-  const row = getDb()
-    .prepare("SELECT id, subject_id FROM live_sessions WHERE id = ?")
-    .get(sessionId) as { id: string; subject_id: string } | undefined;
+): Promise<{ id: string; subject_id: string }> {
+  const db = await getDbClient();
+  const row = await db.queryOne<{ id: string; subject_id: string }>(
+    "SELECT id, subject_id FROM live_sessions WHERE id = ?",
+    [sessionId]
+  );
   if (!row) {
     throw new EntityNotFoundError("Live session not found.");
   }
-  assertSubjectOwnership(row.subject_id, scope);
+  await assertSubjectOwnership(row.subject_id, scope);
   return row;
 }
 
-export function assertMediaAssetOwnership(
+export async function assertMediaAssetOwnership(
   mediaId: string,
   scope: string | null
-): { id: string; subject_id: string } {
-  const row = getDb()
-    .prepare("SELECT id, subject_id FROM media_assets WHERE id = ?")
-    .get(mediaId) as { id: string; subject_id: string } | undefined;
+): Promise<{ id: string; subject_id: string }> {
+  const db = await getDbClient();
+  const row = await db.queryOne<{ id: string; subject_id: string }>(
+    "SELECT id, subject_id FROM media_assets WHERE id = ?",
+    [mediaId]
+  );
   if (!row) {
     throw new EntityNotFoundError("Media asset not found.");
   }
-  assertSubjectOwnership(row.subject_id, scope);
+  await assertSubjectOwnership(row.subject_id, scope);
   return row;
 }
 
-export function assertAiContentOwnership(
+export async function assertAiContentOwnership(
   id: string,
   scope: string | null,
   kind?: AiContentEntityKind
 ) {
-  const item = getManagedAiContentItem(id, kind);
+  const item = await getManagedAiContentItem(id, kind);
   if (!item) {
     throw new EntityNotFoundError("AI content item not found.");
   }
-  assertSubjectOwnership(item.subject_id, scope);
+  await assertSubjectOwnership(item.subject_id, scope);
   return item;
 }
 
-export function assertAssetSegmentOwnership(
+export async function assertAssetSegmentOwnership(
   segments: string[],
   scope: string | null
-): void {
+): Promise<void> {
   const firstSeg = segments[0]?.trim() || "";
   if (!firstSeg) {
     throw new EntityNotFoundError("File not found.");
   }
-  if (getSubject(firstSeg, scope)) {
+  if (await getSubject(firstSeg, scope)) {
     return;
   }
   const rel = segments.join("/");
-  const mediaRow = getDb()
-    .prepare("SELECT subject_id FROM media_assets WHERE file_path = ? LIMIT 1")
-    .get(rel) as { subject_id: string } | undefined;
-  if (mediaRow && getSubject(mediaRow.subject_id, scope)) {
+  const db = await getDbClient();
+  const mediaRow = await db.queryOne<{ subject_id: string }>(
+    "SELECT subject_id FROM media_assets WHERE file_path = ? LIMIT 1",
+    [rel]
+  );
+  if (mediaRow && (await getSubject(mediaRow.subject_id, scope))) {
     return;
   }
   throw new EntityNotFoundError("File not found.");
 }
 
-export function assertAudioFileOwnership(
+export async function assertAudioFileOwnership(
   safeFilename: string,
   scope: string | null
-): void {
+): Promise<void> {
   if (scope === null) {
     // Pre-registration single-user workspace
     return;
@@ -276,28 +294,33 @@ export function assertAudioFileOwnership(
   }
   if (safeFilename.length > 36 && safeFilename[36] === "-") {
     const chunkId = safeFilename.slice(0, 36);
-    const row = getDb()
-      .prepare("SELECT subject_id FROM chunks WHERE id = ?")
-      .get(chunkId) as { subject_id: string } | undefined;
-    if (row && getSubject(row.subject_id, scope)) {
+    const db = await getDbClient();
+    const row = await db.queryOne<{ subject_id: string }>(
+      "SELECT subject_id FROM chunks WHERE id = ?",
+      [chunkId]
+    );
+    if (row && (await getSubject(row.subject_id, scope))) {
       return;
     }
   }
   throw new EntityNotFoundError("Audio not found.");
 }
 
-export function assertTrackOwnership(
+export async function assertTrackOwnership(
   trackId: string,
   userId: string
-): GoalTrack {
-  const db = getDb();
-  const track = (
+): Promise<GoalTrack> {
+  const db = await getDbClient();
+  const track =
     !userId || userId === LOCAL_GUEST_USER_ID
-      ? db.prepare("SELECT * FROM goal_tracks WHERE id = ?").get(trackId)
-      : db
-          .prepare("SELECT * FROM goal_tracks WHERE id = ? AND user_id = ?")
-          .get(trackId, userId)
-  ) as GoalTrack | undefined;
+      ? await db.queryOne<GoalTrack>(
+          "SELECT * FROM goal_tracks WHERE id = ?",
+          [trackId]
+        )
+      : await db.queryOne<GoalTrack>(
+          "SELECT * FROM goal_tracks WHERE id = ? AND user_id = ?",
+          [trackId, userId]
+        );
   if (!track) {
     throw new EntityNotFoundError("Goal track not found.");
   }
@@ -311,24 +334,27 @@ export async function withTrackAccess<T>(
 ): Promise<T> {
   const ctx = await requireUserScope(req);
   const effectiveUserId = ctx.scope ?? LOCAL_GUEST_USER_ID;
-  return runWithUserScope(ctx.scope, () => {
-    const track = assertTrackOwnership(trackId, effectiveUserId);
+  return runWithUserScope(ctx.scope, async () => {
+    const track = await assertTrackOwnership(trackId, effectiveUserId);
     return fn({ ...ctx, track, effectiveUserId });
   });
 }
 
-export function assertCaEntryOwnership(
+export async function assertCaEntryOwnership(
   entryId: string,
   scope: string | null
-): { id: string; subject_id: string; ca_source_id: string } {
-  const row = getDb()
-    .prepare("SELECT id, subject_id, ca_source_id FROM ca_entries WHERE id = ?")
-    .get(entryId) as
-    | { id: string; subject_id: string; ca_source_id: string }
-    | undefined;
+): Promise<{ id: string; subject_id: string; ca_source_id: string }> {
+  const db = await getDbClient();
+  const row = await db.queryOne<{
+    id: string;
+    subject_id: string;
+    ca_source_id: string;
+  }>("SELECT id, subject_id, ca_source_id FROM ca_entries WHERE id = ?", [
+    entryId,
+  ]);
   if (!row) {
     throw new EntityNotFoundError("Current affairs entry not found.");
   }
-  assertSubjectOwnership(row.subject_id, scope);
+  await assertSubjectOwnership(row.subject_id, scope);
   return row;
 }

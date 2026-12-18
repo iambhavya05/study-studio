@@ -1,7 +1,7 @@
 import { connection, NextRequest, NextResponse } from "next/server";
 import { errorResponse } from "@/lib/api-helpers";
 import { withTrackAccess } from "@/lib/auth/guards";
-import { getDb } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import {
   deleteAttemptWindow,
   listTrackAttemptWindows,
@@ -67,8 +67,8 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withTrackAccess(req, id, () => {
-      const payload = listTrackAttemptWindows(id, { autoSeed: true });
+    return await withTrackAccess(req, id, async () => {
+      const payload = await listTrackAttemptWindows(id, { autoSeed: true });
       return NextResponse.json(payload);
     });
   } catch (err) {
@@ -112,7 +112,7 @@ export async function POST(
           ? Number(rawOrder)
           : undefined;
 
-      const created = upsertAttemptWindow({
+      const created = await upsertAttemptWindow({
         trackId: id,
         stageId,
         label,
@@ -138,7 +138,7 @@ export async function POST(
         ),
       });
 
-      const overview = listTrackAttemptWindows(id);
+      const overview = await listTrackAttemptWindows(id);
       return NextResponse.json(
         { window: created, ...overview },
         { status: 201 }
@@ -194,17 +194,17 @@ export async function PATCH(
         body.applyRuleToStage ?? body.apply_rule_to_stage
       );
 
-      const db = getDb();
+      const db = await getDbClient();
 
       if (windowId) {
-        const existing = db
-          .prepare(
+        const existing =
+          (await db.queryOne<AttemptWindow>(
             `SELECT aw.*
              FROM attempt_windows aw
              JOIN exam_stages es ON es.id = aw.stage_id
-             WHERE aw.id = ? AND es.track_id = ?`
-          )
-          .get(windowId, id) as AttemptWindow | undefined;
+             WHERE aw.id = ? AND es.track_id = ?`,
+            [windowId, id]
+          )) ?? undefined;
         if (!existing) {
           throw new PrepPlannerError(
             "Attempt window not found for this track.",
@@ -213,7 +213,7 @@ export async function PATCH(
           );
         }
 
-        const saved = upsertAttemptWindow({
+        const saved = await upsertAttemptWindow({
           id: windowId,
           trackId: id,
           stageId: rawStageId || existing.stage_id,
@@ -229,7 +229,7 @@ export async function PATCH(
           applyRuleToStage,
         });
 
-        const overview = listTrackAttemptWindows(id);
+        const overview = await listTrackAttemptWindows(id);
         return NextResponse.json({ window: saved, ...overview });
       }
 
@@ -240,9 +240,11 @@ export async function PATCH(
         );
       }
 
-      const stage = db
-        .prepare("SELECT * FROM exam_stages WHERE id = ? AND track_id = ?")
-        .get(rawStageId, id) as ExamStage | undefined;
+      const stage =
+        (await db.queryOne<ExamStage>(
+          "SELECT * FROM exam_stages WHERE id = ? AND track_id = ?",
+          [rawStageId, id]
+        )) ?? undefined;
       if (!stage) {
         throw new PrepPlannerError(
           "Exam stage not found for this track.",
@@ -252,23 +254,21 @@ export async function PATCH(
       }
 
       // Stage-level policy update across all windows for that stage
-      let stageWindows = db
-        .prepare(
-          "SELECT * FROM attempt_windows WHERE stage_id = ? ORDER BY order_index ASC"
-        )
-        .all(rawStageId) as AttemptWindow[];
+      let stageWindows = await db.query<AttemptWindow>(
+        "SELECT * FROM attempt_windows WHERE stage_id = ? ORDER BY order_index ASC",
+        [rawStageId]
+      );
       if (stageWindows.length === 0) {
-        seedDefaultAttemptWindows({ trackId: id, stages: [stage] }, db);
-        stageWindows = db
-          .prepare(
-            "SELECT * FROM attempt_windows WHERE stage_id = ? ORDER BY order_index ASC"
-          )
-          .all(rawStageId) as AttemptWindow[];
+        await seedDefaultAttemptWindows({ trackId: id, stages: [stage] }, db);
+        stageWindows = await db.query<AttemptWindow>(
+          "SELECT * FROM attempt_windows WHERE stage_id = ? ORDER BY order_index ASC",
+          [rawStageId]
+        );
       }
 
       let lastUpdated: AttemptWindow = stageWindows[0];
       for (const win of stageWindows) {
-        lastUpdated = upsertAttemptWindow(
+        lastUpdated = await upsertAttemptWindow(
           {
             id: win.id,
             trackId: id,
@@ -282,7 +282,7 @@ export async function PATCH(
         );
       }
 
-      const overview = listTrackAttemptWindows(id);
+      const overview = await listTrackAttemptWindows(id);
       return NextResponse.json({ window: lastUpdated, ...overview });
     });
   } catch (err) {
@@ -317,8 +317,8 @@ export async function DELETE(
         );
       }
 
-      const result = deleteAttemptWindow(windowId, id);
-      const overview = listTrackAttemptWindows(id);
+      const result = await deleteAttemptWindow(windowId, id);
+      const overview = await listTrackAttemptWindows(id);
       return NextResponse.json({ ...result, ...overview });
     });
   } catch (err) {

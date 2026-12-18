@@ -1,7 +1,8 @@
 import { connection, NextRequest, NextResponse } from "next/server";
 import { errorResponse } from "@/lib/api-helpers";
 import { withSubjectAccess } from "@/lib/auth/guards";
-import { getDb, LOCAL_GUEST_USER_ID, nowIso } from "@/lib/db";
+import { LOCAL_GUEST_USER_ID, nowIso } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import {
   listCaIssueThreads,
   recomputeIssueThreadStats,
@@ -15,7 +16,7 @@ export async function GET(
   try {
     await connection();
     const { id: subjectId } = await context.params;
-    return await withSubjectAccess(req, subjectId, ({ scope }) => {
+    return await withSubjectAccess(req, subjectId, async ({ scope }) => {
       const search = req.nextUrl.searchParams;
       const theme = search.get("theme")?.trim() || undefined;
       const rawMin = search.get("minEntries")?.trim();
@@ -24,7 +25,7 @@ export async function GET(
           ? Math.max(1, Math.trunc(Number(rawMin)))
           : 1;
 
-      const threads = listCaIssueThreads(subjectId, {
+      const threads = await listCaIssueThreads(subjectId, {
         theme,
         minEntries,
         userId: scope ?? LOCAL_GUEST_USER_ID,
@@ -54,7 +55,7 @@ export async function POST(
         theme?: string;
       };
 
-      const db = getDb();
+      const db = await getDbClient();
       const ts = nowIso();
 
       if (body.action === "rename") {
@@ -64,13 +65,11 @@ export async function POST(
             { status: 400 }
           );
         }
-        const existing = db
-          .prepare(
-            "SELECT * FROM ca_issue_threads WHERE id = ? AND subject_id = ? AND user_id = ?"
-          )
-          .get(body.threadId, subjectId, effectiveUserId) as
-          | CaIssueThread
-          | undefined;
+        const existing =
+          (await db.queryOne<CaIssueThread>(
+            "SELECT * FROM ca_issue_threads WHERE id = ? AND subject_id = ? AND user_id = ?",
+            [body.threadId, subjectId, effectiveUserId]
+          )) ?? undefined;
         if (!existing) {
           return NextResponse.json(
             { error: "Issue thread not found." },
@@ -78,19 +77,21 @@ export async function POST(
           );
         }
 
-        db.prepare(
+        await db.execute(
           `UPDATE ca_issue_threads
            SET title = ?, theme = ?, updated_at = ?
-           WHERE id = ?`
-        ).run(
-          body.title.trim(),
-          body.theme?.trim() || existing.theme,
-          ts,
-          existing.id
+           WHERE id = ?`,
+          [
+            body.title.trim(),
+            body.theme?.trim() || existing.theme,
+            ts,
+            existing.id,
+          ]
         );
-        const updated = db
-          .prepare("SELECT * FROM ca_issue_threads WHERE id = ?")
-          .get(existing.id) as CaIssueThread;
+        const updated = await db.queryOne<CaIssueThread>(
+          "SELECT * FROM ca_issue_threads WHERE id = ?",
+          [existing.id]
+        );
         return NextResponse.json({ thread: updated });
       }
 
@@ -105,20 +106,16 @@ export async function POST(
             { status: 400 }
           );
         }
-        const source = db
-          .prepare(
-            "SELECT id FROM ca_issue_threads WHERE id = ? AND subject_id = ? AND user_id = ?"
-          )
-          .get(body.threadId, subjectId, effectiveUserId) as
-          | { id: string }
-          | undefined;
-        const target = db
-          .prepare(
-            "SELECT id FROM ca_issue_threads WHERE id = ? AND subject_id = ? AND user_id = ?"
-          )
-          .get(body.targetThreadId, subjectId, effectiveUserId) as
-          | { id: string }
-          | undefined;
+        const source =
+          (await db.queryOne<{ id: string }>(
+            "SELECT id FROM ca_issue_threads WHERE id = ? AND subject_id = ? AND user_id = ?",
+            [body.threadId, subjectId, effectiveUserId]
+          )) ?? undefined;
+        const target =
+          (await db.queryOne<{ id: string }>(
+            "SELECT id FROM ca_issue_threads WHERE id = ? AND subject_id = ? AND user_id = ?",
+            [body.targetThreadId, subjectId, effectiveUserId]
+          )) ?? undefined;
         if (!source || !target) {
           return NextResponse.json(
             { error: "Source or target thread not found." },
@@ -126,14 +123,17 @@ export async function POST(
           );
         }
 
-        db.transaction(() => {
-          db.prepare(
-            "UPDATE ca_entries SET issue_thread_id = ?, updated_at = ? WHERE issue_thread_id = ? AND subject_id = ?"
-          ).run(target.id, ts, source.id, subjectId);
-          db.prepare("DELETE FROM ca_issue_threads WHERE id = ?").run(source.id);
-        })();
+        await db.transaction(async (tx) => {
+          await tx.execute(
+            "UPDATE ca_entries SET issue_thread_id = ?, updated_at = ? WHERE issue_thread_id = ? AND subject_id = ?",
+            [target.id, ts, source.id, subjectId]
+          );
+          await tx.execute("DELETE FROM ca_issue_threads WHERE id = ?", [
+            source.id,
+          ]);
+        });
 
-        const merged = recomputeIssueThreadStats(target.id);
+        const merged = await recomputeIssueThreadStats(target.id);
         return NextResponse.json({ thread: merged });
       }
 
@@ -144,20 +144,16 @@ export async function POST(
             { status: 400 }
           );
         }
-        const entry = db
-          .prepare(
-            "SELECT id, issue_thread_id FROM ca_entries WHERE id = ? AND subject_id = ? AND user_id = ?"
-          )
-          .get(body.entryId, subjectId, effectiveUserId) as
-          | { id: string; issue_thread_id: string | null }
-          | undefined;
-        const target = db
-          .prepare(
-            "SELECT id FROM ca_issue_threads WHERE id = ? AND subject_id = ? AND user_id = ?"
-          )
-          .get(body.threadId, subjectId, effectiveUserId) as
-          | { id: string }
-          | undefined;
+        const entry =
+          (await db.queryOne<{ id: string; issue_thread_id: string | null }>(
+            "SELECT id, issue_thread_id FROM ca_entries WHERE id = ? AND subject_id = ? AND user_id = ?",
+            [body.entryId, subjectId, effectiveUserId]
+          )) ?? undefined;
+        const target =
+          (await db.queryOne<{ id: string }>(
+            "SELECT id FROM ca_issue_threads WHERE id = ? AND subject_id = ? AND user_id = ?",
+            [body.threadId, subjectId, effectiveUserId]
+          )) ?? undefined;
         if (!entry || !target) {
           return NextResponse.json(
             { error: "Entry or target thread not found." },
@@ -165,14 +161,15 @@ export async function POST(
           );
         }
 
-        db.prepare(
-          "UPDATE ca_entries SET issue_thread_id = ?, updated_at = ? WHERE id = ?"
-        ).run(target.id, ts, entry.id);
+        await db.execute(
+          "UPDATE ca_entries SET issue_thread_id = ?, updated_at = ? WHERE id = ?",
+          [target.id, ts, entry.id]
+        );
 
         if (entry.issue_thread_id && entry.issue_thread_id !== target.id) {
-          recomputeIssueThreadStats(entry.issue_thread_id);
+          await recomputeIssueThreadStats(entry.issue_thread_id);
         }
-        const updated = recomputeIssueThreadStats(target.id);
+        const updated = await recomputeIssueThreadStats(target.id);
         return NextResponse.json({ thread: updated });
       }
 

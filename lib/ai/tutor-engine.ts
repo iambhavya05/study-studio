@@ -3,7 +3,6 @@ import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import {
   createSourceWithChunks,
   getChunk,
-  getDb,
   getProviderKeySettingName,
   getSetting,
   getSubject,
@@ -11,6 +10,7 @@ import {
   newId,
   nowIso,
 } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import {
   AI_PROVIDERS,
   isValidAIProvider,
@@ -368,42 +368,45 @@ function mapKnowledgeGapRow(row: KnowledgeGapRow): KnowledgeGap {
 
 // ---------------- CRUD ON tutor_sessions ----------------
 
-export function listTutorSessions(
+export async function listTutorSessions(
   subjectId: string,
   userId?: string | null
-): TutorSession[] {
+): Promise<TutorSession[]> {
+  const db = await getDbClient();
   const uid = normalizeTutorUserId(userId);
-  const rows = getDb()
-    .prepare(
-      `SELECT * FROM tutor_sessions
+  const rows = await db.query<TutorSessionRow>(
+    `SELECT * FROM tutor_sessions
        WHERE subject_id = ? AND user_id = ?
-       ORDER BY updated_at DESC, created_at DESC`
-    )
-    .all(subjectId, uid) as TutorSessionRow[];
+       ORDER BY updated_at DESC, created_at DESC`,
+    [subjectId, uid]
+  );
   return rows.map(mapTutorSessionRow);
 }
 
-export function getTutorSession(
+export async function getTutorSession(
   sessionId: string,
   userId?: string | null
-): TutorSession | null {
+): Promise<TutorSession | null> {
+  const db = await getDbClient();
   const uid = normalizeTutorUserId(userId);
-  const row = getDb()
-    .prepare("SELECT * FROM tutor_sessions WHERE id = ? AND user_id = ?")
-    .get(sessionId, uid) as TutorSessionRow | undefined;
+  const row =
+    (await db.queryOne<TutorSessionRow>(
+      "SELECT * FROM tutor_sessions WHERE id = ? AND user_id = ?",
+      [sessionId, uid]
+    )) ?? undefined;
   return row ? mapTutorSessionRow(row) : null;
 }
 
-export function createTutorSession(input: {
+export async function createTutorSession(input: {
   subjectId: string;
   userId?: string | null;
   chunkId?: string | null;
   mode?: TutorMode;
   title?: string;
   problemImageAssetId?: string | null;
-}): TutorSession {
+}): Promise<TutorSession> {
   const uid = normalizeTutorUserId(input.userId);
-  const subject = getSubject(input.subjectId, uid);
+  const subject = await getSubject(input.subjectId, uid);
   if (!subject) {
     throw new TutorNotFoundError("Subject not found.");
   }
@@ -416,7 +419,7 @@ export function createTutorSession(input: {
   const chunkId = input.chunkId?.trim() || null;
   let chunkTopic = "";
   if (chunkId) {
-    const chunk = getChunk(chunkId);
+    const chunk = await getChunk(chunkId);
     if (!chunk || chunk.subject_id !== input.subjectId) {
       throw new TutorNotFoundError("Target chunk not found in this subject.");
     }
@@ -425,7 +428,7 @@ export function createTutorSession(input: {
 
   const problemImageAssetId = input.problemImageAssetId?.trim() || null;
   if (problemImageAssetId) {
-    const asset = getMediaAsset(problemImageAssetId);
+    const asset = await getMediaAsset(problemImageAssetId);
     if (!asset || asset.subject_id !== input.subjectId) {
       throw new TutorNotFoundError(
         "Problem image asset not found in this subject."
@@ -447,16 +450,15 @@ export function createTutorSession(input: {
   const title = (input.title?.trim() || defaultTitle).slice(0, 140);
   const id = newId();
   const ts = nowIso();
+  const db = await getDbClient();
 
-  getDb()
-    .prepare(
-      `INSERT INTO tutor_sessions (
+  await db.execute(
+    `INSERT INTO tutor_sessions (
         id, user_id, subject_id, chunk_id, mode, title, problem_image_asset_id,
         turns_json, diagnosed_mistakes_json, whiteboard_steps_json,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '[]', '[]', ?, ?)`
-    )
-    .run(
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '[]', '[]', ?, ?)`,
+    [
       id,
       uid,
       input.subjectId,
@@ -465,20 +467,23 @@ export function createTutorSession(input: {
       title,
       problemImageAssetId,
       ts,
-      ts
-    );
+      ts,
+    ]
+  );
 
-  return getTutorSession(id, uid)!;
+  return (await getTutorSession(id, uid))!;
 }
 
-export function deleteTutorSession(
+export async function deleteTutorSession(
   sessionId: string,
   userId?: string | null
-): boolean {
+): Promise<boolean> {
+  const db = await getDbClient();
   const uid = normalizeTutorUserId(userId);
-  const res = getDb()
-    .prepare("DELETE FROM tutor_sessions WHERE id = ? AND user_id = ?")
-    .run(sessionId, uid);
+  const res = await db.execute(
+    "DELETE FROM tutor_sessions WHERE id = ? AND user_id = ?",
+    [sessionId, uid]
+  );
   return res.changes > 0;
 }
 
@@ -491,17 +496,17 @@ interface ResolvedUserAiConfig {
   baseUrl: string;
 }
 
-function resolveUserAiConfig(
+async function resolveUserAiConfig(
   userId: string,
   options?: { requiresAudio?: boolean; forceGemini?: boolean }
-): ResolvedUserAiConfig {
-  const rawProvider = getSetting("ai_provider", userId) || "gemini";
+): Promise<ResolvedUserAiConfig> {
+  const rawProvider = (await getSetting("ai_provider", userId)) || "gemini";
   const activeProvider: AIProviderId = isValidAIProvider(rawProvider)
     ? rawProvider
     : "gemini";
 
   if (options?.forceGemini || (options?.requiresAudio && activeProvider !== "gemini")) {
-    const geminiKey = (getSetting("gemini_api_key", userId) || "").trim();
+    const geminiKey = ((await getSetting("gemini_api_key", userId)) || "").trim();
     if (!geminiKey) {
       throw new MissingApiKeyError(
         "Multimodal audio processing requires a Gemini API key (gemini_api_key) configured in Settings."
@@ -510,9 +515,9 @@ function resolveUserAiConfig(
     const preferredModel =
       activeProvider === "gemini"
         ? normalizeDeprecatedGeminiModel(
-            (getSetting("ai_model", userId) || "gemini-4-hydrogen").trim()
+            ((await getSetting("ai_model", userId)) || "gemini-helium").trim()
           )
-        : "gemini-4-hydrogen";
+        : "gemini-helium";
     return {
       provider: "gemini",
       apiKey: geminiKey,
@@ -522,16 +527,17 @@ function resolveUserAiConfig(
   }
 
   const keySetting = getProviderKeySettingName(activeProvider);
-  const apiKey = (getSetting(keySetting, userId) || "").trim();
+  const apiKey = ((await getSetting(keySetting, userId)) || "").trim();
   const rawModel = (
-    getSetting("ai_model", userId) || DEFAULT_MODEL_BY_PROVIDER[activeProvider]
+    (await getSetting("ai_model", userId)) ||
+    DEFAULT_MODEL_BY_PROVIDER[activeProvider]
   ).trim();
   const model =
     activeProvider === "gemini"
-      ? normalizeDeprecatedGeminiModel(rawModel || "gemini-4-hydrogen")
+      ? normalizeDeprecatedGeminiModel(rawModel || "gemini-helium")
       : rawModel || DEFAULT_MODEL_BY_PROVIDER[activeProvider];
   const baseUrl = (
-    getSetting("local_base_url", userId) || "http://localhost:11434/v1"
+    (await getSetting("local_base_url", userId)) || "http://localhost:11434/v1"
   ).trim();
 
   if (activeProvider === "openai_compatible") {
@@ -638,7 +644,7 @@ export async function runTutorAiCompletion(
 ): Promise<string> {
   const uid = normalizeTutorUserId(input.userId);
   const hasAudio = input.messages.some((m) => Boolean(m.audioBase64));
-  const cfg = resolveUserAiConfig(uid, {
+  const cfg = await resolveUserAiConfig(uid, {
     requiresAudio: hasAudio,
     forceGemini: input.forceGemini,
   });
@@ -1164,33 +1170,31 @@ const SEVERITY_INCREMENT: Record<DiagnosedMistake["severity"], number> = {
   critical: 25,
 };
 
-export function recordDiagnosedMistakeKnowledgeGap(input: {
+export async function recordDiagnosedMistakeKnowledgeGap(input: {
   userId?: string | null;
   subjectId: string;
   chunkId?: string | null;
   mistake: DiagnosedMistake;
-}): KnowledgeGap {
-  const db = getDb();
+}): Promise<KnowledgeGap> {
+  const db = await getDbClient();
   const uid = normalizeTutorUserId(input.userId);
   const chunkId = input.chunkId?.trim() || null;
   const conceptLabel = input.mistake.concept_label.trim();
   const ts = nowIso();
   const reasonText = `Tutor mistake (${input.mistake.severity}, ${input.mistake.step_reference}): ${input.mistake.misconception}`;
 
-  const existing = db
-    .prepare(
+  const existing =
+    (await db.queryOne<KnowledgeGapRow>(
       `SELECT * FROM knowledge_gaps
        WHERE user_id = ? AND subject_id = ?
          AND LOWER(concept_label) = LOWER(?)
          AND ${chunkId ? "chunk_id = ?" : "chunk_id IS NULL"}
        ORDER BY updated_at DESC
-       LIMIT 1`
-    )
-    .get(
-      ...(chunkId
+       LIMIT 1`,
+      chunkId
         ? [uid, input.subjectId, conceptLabel, chunkId]
-        : [uid, input.subjectId, conceptLabel])
-    ) as KnowledgeGapRow | undefined;
+        : [uid, input.subjectId, conceptLabel]
+    )) ?? undefined;
 
   if (existing) {
     let prevSignals: KnowledgeGapSignals;
@@ -1240,15 +1244,17 @@ export function recordDiagnosedMistakeKnowledgeGap(input: {
     const nextStatus: KnowledgeGapStatus =
       existing.status === "practicing" ? "practicing" : "open";
 
-    db.prepare(
+    await db.execute(
       `UPDATE knowledge_gaps
        SET gap_score = ?, signals_json = ?, status = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(nextScore, JSON.stringify(nextSignals), nextStatus, ts, existing.id);
+       WHERE id = ?`,
+      [nextScore, JSON.stringify(nextSignals), nextStatus, ts, existing.id]
+    );
 
-    const updated = db
-      .prepare("SELECT * FROM knowledge_gaps WHERE id = ?")
-      .get(existing.id) as KnowledgeGapRow;
+    const updated = (await db.queryOne<KnowledgeGapRow>(
+      "SELECT * FROM knowledge_gaps WHERE id = ?",
+      [existing.id]
+    ))!;
     return mapKnowledgeGapRow(updated);
   }
 
@@ -1266,53 +1272,55 @@ export function recordDiagnosedMistakeKnowledgeGap(input: {
   };
   const initialScore = SEVERITY_BASE_SCORE[input.mistake.severity];
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO knowledge_gaps (
       id, user_id, subject_id, chunk_id, block_index,
       concept_label, gap_score, signals_json, status, updated_at
-    ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'open', ?)`
-  ).run(
-    gapId,
-    uid,
-    input.subjectId,
-    chunkId,
-    conceptLabel,
-    initialScore,
-    JSON.stringify(initialSignals),
-    ts
+    ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'open', ?)`,
+    [
+      gapId,
+      uid,
+      input.subjectId,
+      chunkId,
+      conceptLabel,
+      initialScore,
+      JSON.stringify(initialSignals),
+      ts,
+    ]
   );
 
-  const inserted = db
-    .prepare("SELECT * FROM knowledge_gaps WHERE id = ?")
-    .get(gapId) as KnowledgeGapRow;
+  const inserted = (await db.queryOne<KnowledgeGapRow>(
+    "SELECT * FROM knowledge_gaps WHERE id = ?",
+    [gapId]
+  ))!;
   return mapKnowledgeGapRow(inserted);
 }
 
 // ---------------- CONTEXT & IMAGE HELPERS ----------------
 
-function loadSubjectAndChunkContext(
+async function loadSubjectAndChunkContext(
   subjectId: string,
   userId: string,
   chunkId: string | null
-): {
+): Promise<{
   subjectTitle: string;
   subjectObjective: string;
   domain: DomainCategory;
   languageMode: LanguageMode;
   chunkContextText: string;
-} {
-  const subject = getSubject(subjectId, userId);
+}> {
+  const subject = await getSubject(subjectId, userId);
   if (!subject) {
     throw new TutorNotFoundError("Subject not found.");
   }
 
-  const rawLang = getSetting("default_language", userId) || "english";
+  const rawLang = (await getSetting("default_language", userId)) || "english";
   const languageMode: LanguageMode =
     rawLang in LANGUAGE_MODE_MAP ? (rawLang as LanguageMode) : "english";
 
   let chunkContextText = "";
   if (chunkId) {
-    const chunk = getChunk(chunkId);
+    const chunk = await getChunk(chunkId);
     if (chunk && chunk.subject_id === subjectId) {
       chunkContextText = [
         `Active Topic: ${chunk.chapter_title} — ${chunk.topic_title}`,
@@ -1330,13 +1338,13 @@ function loadSubjectAndChunkContext(
   };
 }
 
-function loadAssetImageAttachment(
+async function loadAssetImageAttachment(
   subjectId: string,
   assetId: string | null,
   requireExist: boolean
-): { base64: string; mimeType: string } | null {
+): Promise<{ base64: string; mimeType: string } | null> {
   if (!assetId) return null;
-  const asset = getMediaAsset(assetId);
+  const asset = await getMediaAsset(assetId);
   if (!asset || asset.subject_id !== subjectId) {
     if (requireExist) {
       throw new TutorNotFoundError(
@@ -1360,7 +1368,7 @@ function loadAssetImageAttachment(
   };
 }
 
-function persistSessionUpdates(
+async function persistSessionUpdates(
   sessionId: string,
   userId: string,
   updates: {
@@ -1371,7 +1379,8 @@ function persistSessionUpdates(
     diagnosedMistakes?: DiagnosedMistake[];
     whiteboardSteps?: WhiteboardStep[];
   }
-): TutorSession {
+): Promise<TutorSession> {
+  const db = await getDbClient();
   const setClauses: string[] = ["updated_at = ?"];
   const params: unknown[] = [nowIso()];
 
@@ -1401,13 +1410,12 @@ function persistSessionUpdates(
   }
 
   params.push(sessionId, userId);
-  getDb()
-    .prepare(
-      `UPDATE tutor_sessions SET ${setClauses.join(", ")} WHERE id = ? AND user_id = ?`
-    )
-    .run(...params);
+  await db.execute(
+    `UPDATE tutor_sessions SET ${setClauses.join(", ")} WHERE id = ? AND user_id = ?`,
+    params
+  );
 
-  return getTutorSession(sessionId, userId)!;
+  return (await getTutorSession(sessionId, userId))!;
 }
 
 // ---------------- MODE 1: SOCRATIC GUIDED TUTOR ----------------
@@ -1425,7 +1433,7 @@ export async function runSocraticTutorTurn(input: {
   loggedGap: KnowledgeGap | null;
 }> {
   const uid = normalizeTutorUserId(input.userId);
-  const session = getTutorSession(input.sessionId, uid);
+  const session = await getTutorSession(input.sessionId, uid);
   if (!session) {
     throw new TutorNotFoundError("Tutor session not found.");
   }
@@ -1449,13 +1457,13 @@ export async function runSocraticTutorTurn(input: {
     );
   }
 
-  const attachedImage = loadAssetImageAttachment(
+  const attachedImage = await loadAssetImageAttachment(
     session.subject_id,
     activeAssetId,
     Boolean(explicitAssetId)
   );
 
-  const ctx = loadSubjectAndChunkContext(
+  const ctx = await loadSubjectAndChunkContext(
     session.subject_id,
     uid,
     session.chunk_id
@@ -1579,7 +1587,7 @@ export async function runSocraticTutorTurn(input: {
       recorded_at: tutorTurn.created_at,
     };
     nextMistakes = [...session.diagnosed_mistakes, recordedMistake];
-    loggedGap = recordDiagnosedMistakeKnowledgeGap({
+    loggedGap = await recordDiagnosedMistakeKnowledgeGap({
       userId: uid,
       subjectId: session.subject_id,
       chunkId: session.chunk_id,
@@ -1595,7 +1603,7 @@ export async function runSocraticTutorTurn(input: {
       ? rawMessage.slice(0, 80)
       : undefined;
 
-  const updatedSession = persistSessionUpdates(session.id, uid, {
+  const updatedSession = await persistSessionUpdates(session.id, uid, {
     ...(explicitAssetId ? { problemImageAssetId: explicitAssetId } : {}),
     ...(nextTitle ? { title: nextTitle } : {}),
     turns: nextTurns,
@@ -1623,7 +1631,7 @@ export async function runVisualSolverTurn(input: {
   finalAnswerMarkdown: string;
 }> {
   const uid = normalizeTutorUserId(input.userId);
-  const session = getTutorSession(input.sessionId, uid);
+  const session = await getTutorSession(input.sessionId, uid);
   if (!session) {
     throw new TutorNotFoundError("Tutor session not found.");
   }
@@ -1645,13 +1653,13 @@ export async function runVisualSolverTurn(input: {
     );
   }
 
-  const attachedImage = loadAssetImageAttachment(
+  const attachedImage = await loadAssetImageAttachment(
     session.subject_id,
     activeAssetId,
     Boolean(explicitAssetId)
   );
 
-  const ctx = loadSubjectAndChunkContext(
+  const ctx = await loadSubjectAndChunkContext(
     session.subject_id,
     uid,
     session.chunk_id
@@ -1764,7 +1772,7 @@ export async function runVisualSolverTurn(input: {
     created_at: nowIso(),
   };
 
-  const updatedSession = persistSessionUpdates(session.id, uid, {
+  const updatedSession = await persistSessionUpdates(session.id, uid, {
     ...(explicitAssetId ? { problemImageAssetId: explicitAssetId } : {}),
     title: parsed.title,
     whiteboardSteps: parsed.steps,
@@ -1789,7 +1797,7 @@ export async function generateFollowUpProblem(input: {
   targetMistake: DiagnosedMistake | null;
 }> {
   const uid = normalizeTutorUserId(input.userId);
-  const session = getTutorSession(input.sessionId, uid);
+  const session = await getTutorSession(input.sessionId, uid);
   if (!session) {
     throw new TutorNotFoundError("Tutor session not found.");
   }
@@ -1799,7 +1807,7 @@ export async function generateFollowUpProblem(input: {
       ? session.diagnosed_mistakes[session.diagnosed_mistakes.length - 1]
       : null;
 
-  const ctx = loadSubjectAndChunkContext(
+  const ctx = await loadSubjectAndChunkContext(
     session.subject_id,
     uid,
     session.chunk_id
@@ -1865,7 +1873,7 @@ export async function generateFollowUpProblem(input: {
     created_at: nowIso(),
   };
 
-  const updatedSession = persistSessionUpdates(session.id, uid, {
+  const updatedSession = await persistSessionUpdates(session.id, uid, {
     turns: [...session.turns, tutorTurn],
   });
 
@@ -1878,13 +1886,13 @@ export async function generateFollowUpProblem(input: {
 
 // ---------------- SAVE WHITEBOARD TO AI STUDIO ----------------
 
-export function saveWhiteboardToStudio(input: {
+export async function saveWhiteboardToStudio(input: {
   sessionId: string;
   userId?: string | null;
   title?: string;
-}): { session: TutorSession; artifact: StudioArtifact } {
+}): Promise<{ session: TutorSession; artifact: StudioArtifact }> {
   const uid = normalizeTutorUserId(input.userId);
-  const session = getTutorSession(input.sessionId, uid);
+  const session = await getTutorSession(input.sessionId, uid);
   if (!session) {
     throw new TutorNotFoundError("Tutor session not found.");
   }
@@ -1895,7 +1903,7 @@ export function saveWhiteboardToStudio(input: {
     );
   }
 
-  const db = getDb();
+  const db = await getDbClient();
   const title = (
     input.title?.trim() ||
     session.title ||
@@ -1915,34 +1923,35 @@ export function saveWhiteboardToStudio(input: {
     })),
   };
 
-  const maxRow = db
-    .prepare(
-      "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM studio_artifacts WHERE subject_id = ?"
-    )
-    .get(session.subject_id) as { max_idx: number };
+  const maxRow = await db.queryOne<{ max_idx: number | string }>(
+    "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM studio_artifacts WHERE subject_id = ?",
+    [session.subject_id]
+  );
 
   const artifactId = newId();
   const ts = nowIso();
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO studio_artifacts (
       id, subject_id, chunk_id, artifact_type, title, payload_json,
       order_index, is_pinned, created_at, updated_at
-    ) VALUES (?, ?, ?, 'whiteboard', ?, ?, ?, 0, ?, ?)`
-  ).run(
-    artifactId,
-    session.subject_id,
-    session.chunk_id,
-    title,
-    JSON.stringify(payload),
-    Number(maxRow?.max_idx ?? -1) + 1,
-    ts,
-    ts
+    ) VALUES (?, ?, ?, 'whiteboard', ?, ?, ?, 0, ?, ?)`,
+    [
+      artifactId,
+      session.subject_id,
+      session.chunk_id,
+      title,
+      JSON.stringify(payload),
+      Number(maxRow?.max_idx ?? -1) + 1,
+      ts,
+      ts,
+    ]
   );
 
-  const row = db
-    .prepare("SELECT * FROM studio_artifacts WHERE id = ?")
-    .get(artifactId) as StudioArtifactRow;
+  const row = (await db.queryOne<StudioArtifactRow>(
+    "SELECT * FROM studio_artifacts WHERE id = ?",
+    [artifactId]
+  ))!;
 
   return {
     session,
@@ -2001,7 +2010,7 @@ export async function captureLiveLecture(input: {
   artifacts: StudioArtifact[];
 }> {
   const uid = normalizeTutorUserId(input.userId);
-  const subject = getSubject(input.subjectId, uid);
+  const subject = await getSubject(input.subjectId, uid);
   if (!subject) {
     throw new TutorNotFoundError("Subject not found.");
   }
@@ -2020,7 +2029,7 @@ export async function captureLiveLecture(input: {
   const requestedTitle = input.title?.trim() || "";
   const rawLang =
     input.languageMode?.trim() ||
-    getSetting("default_language", uid) ||
+    (await getSetting("default_language", uid)) ||
     "english";
   const langInfo =
     LANGUAGE_MODE_MAP[rawLang as LanguageMode] || LANGUAGE_MODE_MAP.english;
@@ -2115,7 +2124,7 @@ export async function captureLiveLecture(input: {
     ),
   ].join("\n\n");
 
-  const { source, chunks } = createSourceWithChunks({
+  const { source, chunks } = await createSourceWithChunks({
     subject_id: input.subjectId,
     title: finalTitle,
     source_type: "manual",
@@ -2128,12 +2137,11 @@ export async function captureLiveLecture(input: {
     chunks: parsed.chunks,
   });
 
-  const db = getDb();
-  const maxRow = db
-    .prepare(
-      "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM studio_artifacts WHERE subject_id = ?"
-    )
-    .get(input.subjectId) as { max_idx: number };
+  const db = await getDbClient();
+  const maxRow = await db.queryOne<{ max_idx: number | string }>(
+    "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM studio_artifacts WHERE subject_id = ?",
+    [input.subjectId]
+  );
   let nextOrder = Number(maxRow?.max_idx ?? -1) + 1;
   const primaryChunkId = chunks[0]?.id ?? null;
 
@@ -2147,56 +2155,60 @@ export async function captureLiveLecture(input: {
   const ts = nowIso();
 
   const notesArtifactId = newId();
-  db.prepare(
+  await db.execute(
     `INSERT INTO studio_artifacts (
       id, subject_id, chunk_id, artifact_type, title, payload_json,
       order_index, is_pinned, created_at, updated_at
-    ) VALUES (?, ?, ?, 'lecture_notes', ?, ?, ?, 0, ?, ?)`
-  ).run(
-    notesArtifactId,
-    input.subjectId,
-    primaryChunkId,
-    `${finalTitle} — Lecture Notes`,
-    JSON.stringify({
-      title: finalTitle,
-      markdown: lectureNotesMarkdown,
-      summary_markdown: parsed.summary_markdown,
-      key_takeaways: parsed.key_takeaways,
-      sourceId: source.id,
-    }),
-    nextOrder++,
-    ts,
-    ts
-  );
-  const notesRow = db
-    .prepare("SELECT * FROM studio_artifacts WHERE id = ?")
-    .get(notesArtifactId) as StudioArtifactRow;
-  artifacts.push(mapStudioArtifactRow(notesRow));
-
-  if (parsed.flashcards.length > 0) {
-    const cardsArtifactId = newId();
-    db.prepare(
-      `INSERT INTO studio_artifacts (
-        id, subject_id, chunk_id, artifact_type, title, payload_json,
-        order_index, is_pinned, created_at, updated_at
-      ) VALUES (?, ?, ?, 'flashcards', ?, ?, ?, 0, ?, ?)`
-    ).run(
-      cardsArtifactId,
+    ) VALUES (?, ?, ?, 'lecture_notes', ?, ?, ?, 0, ?, ?)`,
+    [
+      notesArtifactId,
       input.subjectId,
       primaryChunkId,
-      `${finalTitle} — Flashcards`,
+      `${finalTitle} — Lecture Notes`,
       JSON.stringify({
-        title: `${finalTitle} — Flashcards`,
-        cards: parsed.flashcards,
+        title: finalTitle,
+        markdown: lectureNotesMarkdown,
+        summary_markdown: parsed.summary_markdown,
+        key_takeaways: parsed.key_takeaways,
         sourceId: source.id,
       }),
       nextOrder++,
       ts,
-      ts
+      ts,
+    ]
+  );
+  const notesRow = (await db.queryOne<StudioArtifactRow>(
+    "SELECT * FROM studio_artifacts WHERE id = ?",
+    [notesArtifactId]
+  ))!;
+  artifacts.push(mapStudioArtifactRow(notesRow));
+
+  if (parsed.flashcards.length > 0) {
+    const cardsArtifactId = newId();
+    await db.execute(
+      `INSERT INTO studio_artifacts (
+        id, subject_id, chunk_id, artifact_type, title, payload_json,
+        order_index, is_pinned, created_at, updated_at
+      ) VALUES (?, ?, ?, 'flashcards', ?, ?, ?, 0, ?, ?)`,
+      [
+        cardsArtifactId,
+        input.subjectId,
+        primaryChunkId,
+        `${finalTitle} — Flashcards`,
+        JSON.stringify({
+          title: `${finalTitle} — Flashcards`,
+          cards: parsed.flashcards,
+          sourceId: source.id,
+        }),
+        nextOrder++,
+        ts,
+        ts,
+      ]
     );
-    const cardsRow = db
-      .prepare("SELECT * FROM studio_artifacts WHERE id = ?")
-      .get(cardsArtifactId) as StudioArtifactRow;
+    const cardsRow = (await db.queryOne<StudioArtifactRow>(
+      "SELECT * FROM studio_artifacts WHERE id = ?",
+      [cardsArtifactId]
+    ))!;
     artifacts.push(mapStudioArtifactRow(cardsRow));
   }
 
@@ -2217,24 +2229,25 @@ export async function captureLiveLecture(input: {
     },
   ];
   const sessionTs = nowIso();
-  db.prepare(
+  await db.execute(
     `INSERT INTO tutor_sessions (
       id, user_id, subject_id, chunk_id, mode, title, problem_image_asset_id,
       turns_json, diagnosed_mistakes_json, whiteboard_steps_json,
       created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'live_lecture', ?, NULL, ?, '[]', '[]', ?, ?)`
-  ).run(
-    sessionId,
-    uid,
-    input.subjectId,
-    primaryChunkId,
-    finalTitle.slice(0, 140),
-    JSON.stringify(auditTurns),
-    sessionTs,
-    sessionTs
+    ) VALUES (?, ?, ?, ?, 'live_lecture', ?, NULL, ?, '[]', '[]', ?, ?)`,
+    [
+      sessionId,
+      uid,
+      input.subjectId,
+      primaryChunkId,
+      finalTitle.slice(0, 140),
+      JSON.stringify(auditTurns),
+      sessionTs,
+      sessionTs,
+    ]
   );
 
-  const session = getTutorSession(sessionId, uid)!;
+  const session = (await getTutorSession(sessionId, uid))!;
 
   return {
     session,

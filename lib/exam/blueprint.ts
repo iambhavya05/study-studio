@@ -1,5 +1,6 @@
 import { completeStructuredJson, hasConfiguredApiKey } from "@/lib/ai/provider";
-import { getDb, newId, nowIso } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
+import { newId, nowIso } from "@/lib/db";
 import {
   buildNlsat2027Config,
   NLSAT_2027_SLUG,
@@ -191,40 +192,43 @@ export function hydrateExamProfileRow(row: ExamProfileDbRow): ExamProfile {
   };
 }
 
-export function listExamProfiles(): ExamProfile[] {
-  const rows = getDb()
-    .prepare(
-      `SELECT * FROM exam_profiles
-       ORDER BY CASE WHEN status = 'verified' THEN 0 ELSE 1 END,
-                updated_at DESC,
-                created_at DESC`
-    )
-    .all() as ExamProfileDbRow[];
+export async function listExamProfiles(): Promise<ExamProfile[]> {
+  const db = await getDbClient();
+  const rows = await db.query<ExamProfileDbRow>(
+    `SELECT * FROM exam_profiles
+     ORDER BY CASE WHEN status = 'verified' THEN 0 ELSE 1 END,
+              updated_at DESC,
+              created_at DESC`
+  );
   return rows.map(hydrateExamProfileRow);
 }
 
-export function getExamProfileById(id: string): ExamProfile | null {
+export async function getExamProfileById(id: string): Promise<ExamProfile | null> {
   const cleanId = (id || "").trim();
   if (!cleanId) return null;
-  const row = getDb()
-    .prepare("SELECT * FROM exam_profiles WHERE id = ? LIMIT 1")
-    .get(cleanId) as ExamProfileDbRow | undefined;
+  const db = await getDbClient();
+  const row = await db.queryOne<ExamProfileDbRow>(
+    "SELECT * FROM exam_profiles WHERE id = ? LIMIT 1",
+    [cleanId]
+  );
   return row ? hydrateExamProfileRow(row) : null;
 }
 
-export function getExamProfileBySlug(slug: string): ExamProfile | null {
+export async function getExamProfileBySlug(slug: string): Promise<ExamProfile | null> {
   const cleanSlug = (slug || "").trim();
   if (!cleanSlug) return null;
-  const row = getDb()
-    .prepare("SELECT * FROM exam_profiles WHERE slug = ? LIMIT 1")
-    .get(cleanSlug) as ExamProfileDbRow | undefined;
+  const db = await getDbClient();
+  const row = await db.queryOne<ExamProfileDbRow>(
+    "SELECT * FROM exam_profiles WHERE slug = ? LIMIT 1",
+    [cleanSlug]
+  );
   return row ? hydrateExamProfileRow(row) : null;
 }
 
-export function getActiveOrDefaultExamProfile(): ExamProfile {
-  const profiles = listExamProfiles();
+export async function getActiveOrDefaultExamProfile(): Promise<ExamProfile> {
+  const profiles = await listExamProfiles();
   if (profiles.length === 0) {
-    return seedNlsat2027Profile().profile;
+    return (await seedNlsat2027Profile()).profile;
   }
   return profiles[0];
 }
@@ -251,11 +255,17 @@ const LEARNING_NODE_JOIN_SELECT = `SELECT
   nmf.last_review_at AS fsrs_last_review_at,
   nmf.next_review_at AS fsrs_next_review_at,
   nmf.evidence_count AS fsrs_evidence_count,
-  COUNT(ncl.id) AS linked_chunk_count,
-  COALESCE(SUM(ncl.conflict_flag), 0) AS conflict_count
+  COALESCE(ncl_agg.linked_chunk_count, 0) AS linked_chunk_count,
+  COALESCE(ncl_agg.conflict_count, 0) AS conflict_count
 FROM learning_nodes ln
 LEFT JOIN node_mastery_fsrs nmf ON nmf.node_id = ln.id
-LEFT JOIN node_chunk_links ncl ON ncl.node_id = ln.id`;
+LEFT JOIN (
+  SELECT node_id,
+         COUNT(*) AS linked_chunk_count,
+         COALESCE(SUM(conflict_flag), 0) AS conflict_count
+  FROM node_chunk_links
+  GROUP BY node_id
+) ncl_agg ON ncl_agg.node_id = ln.id`;
 
 function mapLearningNodeJoinRow(row: LearningNodeJoinRow): LearningNode {
   const mastery: FSRSRecord = row.fsrs_state
@@ -304,48 +314,46 @@ function mapLearningNodeJoinRow(row: LearningNodeJoinRow): LearningNode {
   };
 }
 
-export function getLearningNodeById(nodeId: string): LearningNode | null {
+export async function getLearningNodeById(
+  nodeId: string
+): Promise<LearningNode | null> {
   const cleanId = (nodeId || "").trim();
   if (!cleanId) return null;
-  const row = getDb()
-    .prepare(
-      `${LEARNING_NODE_JOIN_SELECT}
-       WHERE ln.id = ?
-       GROUP BY ln.id`
-    )
-    .get(cleanId) as LearningNodeJoinRow | undefined;
+  const db = await getDbClient();
+  const row = await db.queryOne<LearningNodeJoinRow>(
+    `${LEARNING_NODE_JOIN_SELECT}
+     WHERE ln.id = ?`,
+    [cleanId]
+  );
   return row ? mapLearningNodeJoinRow(row) : null;
 }
 
-export function listLearningNodesWithMastery(
+export async function listLearningNodesWithMastery(
   examProfileId: string
-): BlueprintGraphResult {
-  const profile = getExamProfileById(examProfileId);
+): Promise<BlueprintGraphResult> {
+  const profile = await getExamProfileById(examProfileId);
   if (!profile) {
     return { profile: null, nodes: [], edges: [] };
   }
 
-  const db = getDb();
-  const nodeRows = db
-    .prepare(
-      `${LEARNING_NODE_JOIN_SELECT}
-       WHERE ln.exam_profile_id = ?
-       GROUP BY ln.id
-       ORDER BY ln.sort_order ASC, ln.title ASC`
-    )
-    .all(profile.id) as LearningNodeJoinRow[];
+  const db = await getDbClient();
+  const nodeRows = await db.query<LearningNodeJoinRow>(
+    `${LEARNING_NODE_JOIN_SELECT}
+     WHERE ln.exam_profile_id = ?
+     ORDER BY ln.sort_order ASC, ln.title ASC`,
+    [profile.id]
+  );
 
   const nodes: LearningNode[] = nodeRows.map(mapLearningNodeJoinRow);
 
-  const edges = db
-    .prepare(
-      `SELECT ne.id, ne.from_node_id, ne.to_node_id, ne.relation_type
-       FROM node_edges ne
-       JOIN learning_nodes fn ON fn.id = ne.from_node_id
-       JOIN learning_nodes tn ON tn.id = ne.to_node_id
-       WHERE fn.exam_profile_id = ? AND tn.exam_profile_id = ?`
-    )
-    .all(profile.id, profile.id) as NodeEdge[];
+  const edges = await db.query<NodeEdge>(
+    `SELECT ne.id, ne.from_node_id, ne.to_node_id, ne.relation_type
+     FROM node_edges ne
+     JOIN learning_nodes fn ON fn.id = ne.from_node_id
+     JOIN learning_nodes tn ON tn.id = ne.to_node_id
+     WHERE fn.exam_profile_id = ? AND tn.exam_profile_id = ?`,
+    [profile.id, profile.id]
+  );
 
   return { profile, nodes, edges };
 }
@@ -2043,7 +2051,7 @@ export async function draftExamBlueprintFromPrompt(
     ...(notes.length > 0 ? { notes } : {}),
   };
 
-  if (!hasConfiguredApiKey()) {
+  if (!(await hasConfiguredApiKey())) {
     return deterministicDraft;
   }
 
@@ -2175,19 +2183,20 @@ Build 6 to 16 atomic learning_nodes across knowledge & competency, with exam_wei
   }
 }
 
-function ensureUniqueSlug(
+async function ensureUniqueSlug(
   baseSlug: string,
   excludeProfileId?: string | null
-): string {
-  const db = getDb();
+): Promise<string> {
+  const db = await getDbClient();
   const cleanBase = slugify(baseSlug);
   let candidate = cleanBase;
   let suffix = 2;
 
   while (true) {
-    const row = db
-      .prepare("SELECT id FROM exam_profiles WHERE slug = ? LIMIT 1")
-      .get(candidate) as { id: string } | undefined;
+    const row = await db.queryOne<{ id: string }>(
+      "SELECT id FROM exam_profiles WHERE slug = ? LIMIT 1",
+      [candidate]
+    );
     if (!row || (excludeProfileId && row.id === excludeProfileId)) {
       return candidate;
     }
@@ -2288,11 +2297,11 @@ function buildConfigForSave(rawProfile: ConfirmBlueprintInput["profile"]): ExamC
  * Human-in-the-Loop commit: persists a confirmed exam profile ('verified'),
  * its learning_nodes, node_edges, and initial 'untested' FSRS rows in one transaction.
  */
-export function saveConfirmedBlueprint(input: ConfirmBlueprintInput): {
+export async function saveConfirmedBlueprint(input: ConfirmBlueprintInput): Promise<{
   profile: ExamProfile;
   nodes: LearningNode[];
   edges: NodeEdge[];
-} {
+}> {
   const name = (input.profile?.name || "").trim();
   if (!name) {
     throw new BlueprintError("Profile name is required to confirm blueprint.", 400);
@@ -2304,7 +2313,7 @@ export function saveConfirmedBlueprint(input: ConfirmBlueprintInput): {
     );
   }
 
-  const db = getDb();
+  const db = await getDbClient();
   const ts = nowIso();
   const cycleYear = Math.round(
     clampNumber(
@@ -2321,7 +2330,9 @@ export function saveConfirmedBlueprint(input: ConfirmBlueprintInput): {
     typeof input.profile.id === "string" && input.profile.id.trim()
       ? input.profile.id.trim()
       : "";
-  const existingProfile = requestedId ? getExamProfileById(requestedId) : null;
+  const existingProfile = requestedId
+    ? await getExamProfileById(requestedId)
+    : null;
   const profileId = existingProfile
     ? existingProfile.id
     : requestedId && !requestedId.startsWith("draft-")
@@ -2332,11 +2343,11 @@ export function saveConfirmedBlueprint(input: ConfirmBlueprintInput): {
     typeof input.profile.slug === "string" && input.profile.slug.trim()
       ? input.profile.slug.trim()
       : `${name}-${cycleYear}`;
-  const slug = ensureUniqueSlug(desiredSlug, existingProfile?.id ?? null);
+  const slug = await ensureUniqueSlug(desiredSlug, existingProfile?.id ?? null);
 
-  const tx = db.transaction(() => {
+  await db.transaction(async (tx) => {
     if (existingProfile) {
-      db.prepare(
+      await tx.execute(
         `UPDATE exam_profiles
          SET slug = ?,
              name = ?,
@@ -2348,53 +2359,57 @@ export function saveConfirmedBlueprint(input: ConfirmBlueprintInput): {
              status = 'verified',
              config_json = ?,
              updated_at = ?
-         WHERE id = ?`
-      ).run(
-        slug,
-        name,
-        (input.profile.conducting_body || "").trim(),
-        cycleYear,
-        normalizeIsoDate(input.profile.exam_date),
-        normalizeIsoDate(input.profile.application_deadline),
-        input.profile.is_recurring === false ? 0 : 1,
-        configJson,
-        ts,
-        profileId
+         WHERE id = ?`,
+        [
+          slug,
+          name,
+          (input.profile.conducting_body || "").trim(),
+          cycleYear,
+          normalizeIsoDate(input.profile.exam_date),
+          normalizeIsoDate(input.profile.application_deadline),
+          input.profile.is_recurring === false ? 0 : 1,
+          configJson,
+          ts,
+          profileId,
+        ]
       );
 
-      db.prepare(
+      await tx.execute(
         `DELETE FROM node_edges
          WHERE from_node_id IN (SELECT id FROM learning_nodes WHERE exam_profile_id = ?)
-            OR to_node_id IN (SELECT id FROM learning_nodes WHERE exam_profile_id = ?)`
-      ).run(profileId, profileId);
+            OR to_node_id IN (SELECT id FROM learning_nodes WHERE exam_profile_id = ?)`,
+        [profileId, profileId]
+      );
     } else {
-      db.prepare(
+      await tx.execute(
         `INSERT INTO exam_profiles (
            id, slug, name, conducting_body, cycle_year,
            exam_date, application_deadline, is_recurring,
            status, config_json, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?, ?, ?)`
-      ).run(
-        profileId,
-        slug,
-        name,
-        (input.profile.conducting_body || "").trim(),
-        cycleYear,
-        normalizeIsoDate(input.profile.exam_date),
-        normalizeIsoDate(input.profile.application_deadline),
-        input.profile.is_recurring === false ? 0 : 1,
-        configJson,
-        ts,
-        ts
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?, ?, ?)`,
+        [
+          profileId,
+          slug,
+          name,
+          (input.profile.conducting_body || "").trim(),
+          cycleYear,
+          normalizeIsoDate(input.profile.exam_date),
+          normalizeIsoDate(input.profile.application_deadline),
+          input.profile.is_recurring === false ? 0 : 1,
+          configJson,
+          ts,
+          ts,
+        ]
       );
     }
 
     const existingNodeIdSet = existingProfile
       ? new Set(
           (
-            db
-              .prepare("SELECT id FROM learning_nodes WHERE exam_profile_id = ?")
-              .all(profileId) as { id: string }[]
+            await tx.query<{ id: string }>(
+              "SELECT id FROM learning_nodes WHERE exam_profile_id = ?",
+              [profileId]
+            )
           ).map((r) => r.id)
         )
       : new Set<string>();
@@ -2425,13 +2440,12 @@ export function saveConfirmedBlueprint(input: ConfirmBlueprintInput): {
     if (existingProfile) {
       for (const oldNodeId of existingNodeIdSet) {
         if (!keptIds.has(oldNodeId)) {
-          db.prepare("DELETE FROM learning_nodes WHERE id = ?").run(oldNodeId);
+          await tx.execute("DELETE FROM learning_nodes WHERE id = ?", [oldNodeId]);
         }
       }
     }
 
-    const upsertNode = db.prepare(
-      `INSERT INTO learning_nodes (
+    const upsertNodeSql = `INSERT INTO learning_nodes (
          id, exam_profile_id, parent_id, kind, section_key,
          title, description, exam_weightage, required_bloom_level,
          estimated_minutes, sort_order
@@ -2445,15 +2459,12 @@ export function saveConfirmedBlueprint(input: ConfirmBlueprintInput): {
          exam_weightage = excluded.exam_weightage,
          required_bloom_level = excluded.required_bloom_level,
          estimated_minutes = excluded.estimated_minutes,
-         sort_order = excluded.sort_order`
-    );
+         sort_order = excluded.sort_order`;
 
-    const insertFsrs = db.prepare(
-      `INSERT OR IGNORE INTO node_mastery_fsrs (
+    const insertFsrsSql = `INSERT OR IGNORE INTO node_mastery_fsrs (
          node_id, state, stability, difficulty, elapsed_days,
          scheduled_days, reps, lapses, last_review_at, next_review_at, evidence_count
-       ) VALUES (?, 'untested', 0, 0, 0, 0, 0, 0, NULL, NULL, 0)`
-    );
+       ) VALUES (?, 'untested', 0, 0, 0, 0, 0, 0, NULL, NULL, 0)`;
 
     for (const item of preparedNodes) {
       const n = item.raw;
@@ -2465,7 +2476,7 @@ export function saveConfirmedBlueprint(input: ConfirmBlueprintInput): {
           ? n.required_bloom_level.toLowerCase()
           : "understand";
 
-      upsertNode.run(
+      await tx.execute(upsertNodeSql, [
         item.persistedId,
         profileId,
         kind,
@@ -2475,28 +2486,24 @@ export function saveConfirmedBlueprint(input: ConfirmBlueprintInput): {
         clampNumber(n.exam_weightage, 0, 100, 10),
         bloom,
         Math.round(clampNumber(n.estimated_minutes, 1, 600, 30)),
-        Math.round(clampNumber(n.sort_order, 0, 100000, (item.idx + 1) * 10))
-      );
-      insertFsrs.run(item.persistedId);
+        Math.round(clampNumber(n.sort_order, 0, 100000, (item.idx + 1) * 10)),
+      ]);
+      await tx.execute(insertFsrsSql, [item.persistedId]);
     }
 
-    const updateParent = db.prepare(
-      "UPDATE learning_nodes SET parent_id = ? WHERE id = ?"
-    );
+    const updateParentSql = "UPDATE learning_nodes SET parent_id = ? WHERE id = ?";
     for (const item of preparedNodes) {
       const rawParent = item.raw.parent_id;
       if (typeof rawParent === "string" && rawParent.trim()) {
         const mappedParent = oldToNewId.get(rawParent.trim());
         if (mappedParent && mappedParent !== item.persistedId) {
-          updateParent.run(mappedParent, item.persistedId);
+          await tx.execute(updateParentSql, [mappedParent, item.persistedId]);
         }
       }
     }
 
-    const insertEdge = db.prepare(
-      `INSERT INTO node_edges (id, from_node_id, to_node_id, relation_type)
-       VALUES (?, ?, ?, ?)`
-    );
+    const insertEdgeSql = `INSERT INTO node_edges (id, from_node_id, to_node_id, relation_type)
+       VALUES (?, ?, ?, ?)`;
     const seenEdges = new Set<string>();
     for (const edge of input.edges ?? []) {
       const fromId =
@@ -2514,12 +2521,11 @@ export function saveConfirmedBlueprint(input: ConfirmBlueprintInput): {
       const sig = `${fromId}::${toId}::${rel}`;
       if (seenEdges.has(sig)) continue;
       seenEdges.add(sig);
-      insertEdge.run(newId(), fromId, toId, rel);
+      await tx.execute(insertEdgeSql, [newId(), fromId, toId, rel]);
     }
   });
 
-  tx();
-  const result = listLearningNodesWithMastery(profileId);
+  const result = await listLearningNodesWithMastery(profileId);
   if (!result.profile) {
     throw new BlueprintError("Failed to load confirmed blueprint.", 500);
   }
@@ -2538,11 +2544,11 @@ function normalizePartKey(key: string): string {
  * Updates editable ExamConfig (such as Part B subjective_templates, penalties,
  * daily target minutes) and top-level dates on an existing ExamProfile.
  */
-export function updateExamProfileConfig(
+export async function updateExamProfileConfig(
   profileId: string,
   patch: UpdateExamConfigPatch
-): ExamProfile {
-  const existing = getExamProfileById(profileId);
+): Promise<ExamProfile> {
+  const existing = await getExamProfileById(profileId);
   if (!existing) {
     throw new BlueprintError(`Exam profile "${profileId}" not found.`, 404, "NOT_FOUND");
   }
@@ -2683,21 +2689,20 @@ export function updateExamProfileConfig(
   const ts = nowIso();
   const configJson = JSON.stringify(mergedConfig);
 
-  getDb()
-    .prepare(
-      `UPDATE exam_profiles
-       SET name = ?,
-           conducting_body = ?,
-           cycle_year = ?,
-           exam_date = ?,
-           application_deadline = ?,
-           is_recurring = ?,
-           status = ?,
-           config_json = ?,
-           updated_at = ?
-       WHERE id = ?`
-    )
-    .run(
+  const db = await getDbClient();
+  await db.execute(
+    `UPDATE exam_profiles
+     SET name = ?,
+         conducting_body = ?,
+         cycle_year = ?,
+         exam_date = ?,
+         application_deadline = ?,
+         is_recurring = ?,
+         status = ?,
+         config_json = ?,
+         updated_at = ?
+     WHERE id = ?`,
+    [
       nextName,
       nextBody,
       nextCycleYear,
@@ -2707,10 +2712,11 @@ export function updateExamProfileConfig(
       nextStatus,
       configJson,
       ts,
-      profileId
-    );
+      profileId,
+    ]
+  );
 
-  const updated = getExamProfileById(profileId);
+  const updated = await getExamProfileById(profileId);
   if (!updated) {
     throw new BlueprintError("Failed to reload updated exam profile.", 500);
   }

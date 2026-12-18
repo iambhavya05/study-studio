@@ -27,15 +27,23 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      const chunk = assertChunkOwnership(id, scope);
+    return await withUserScope(req, async ({ scope }) => {
+      const chunk = await assertChunkOwnership(id, scope);
+      const [explanations, doubts, anomalies, notes, visuals] =
+        await Promise.all([
+          listExplanationsByChunk(id),
+          listDoubtsByChunk(id),
+          listAnomaliesByChunk(id),
+          listNotesByChunk(id),
+          listVisualExplanationsByChunk(id),
+        ]);
       return NextResponse.json({
         chunk,
-        explanations: listExplanationsByChunk(id),
-        doubts: listDoubtsByChunk(id),
-        anomalies: listAnomaliesByChunk(id),
-        notes: listNotesByChunk(id),
-        visuals: listVisualExplanationsByChunk(id),
+        explanations,
+        doubts,
+        anomalies,
+        notes,
+        visuals,
       });
     });
   } catch (err) {
@@ -50,7 +58,7 @@ export async function PATCH(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertChunkOwnership(id, scope);
+      await assertChunkOwnership(id, scope);
       const body = (await req.json()) as {
       chapter_title?: string;
       topic_title?: string;
@@ -93,7 +101,7 @@ export async function PATCH(
       );
     }
 
-    const updated = updateChunk(id, {
+    const updated = await updateChunk(id, {
       chapter_title: body.chapter_title,
       topic_title: body.topic_title,
       content_markdown: body.content_markdown,

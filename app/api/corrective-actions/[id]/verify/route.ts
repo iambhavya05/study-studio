@@ -29,11 +29,11 @@ export async function POST(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      const existing = getCorrectiveActionById(id);
+      const existing = await getCorrectiveActionById(id);
       if (!existing) {
         throw new EntityNotFoundError("Corrective action not found.");
       }
-      assertTrackOwnership(existing.track_id, scope ?? LOCAL_GUEST_USER_ID);
+      await assertTrackOwnership(existing.track_id, scope ?? LOCAL_GUEST_USER_ID);
 
       const body = (await req.json().catch(() => ({}))) as {
         verificationEvidenceId?: unknown;
@@ -80,7 +80,7 @@ export async function POST(
             ? null
             : undefined;
 
-      const result = verifyAndCloseCorrectiveAction({
+      const result = await verifyAndCloseCorrectiveAction({
         actionId: id,
         verificationEvidenceId,
         evidenceType,

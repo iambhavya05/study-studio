@@ -89,8 +89,8 @@ export async function PATCH(
       content_markdown = rawMarkdown;
     }
 
-    assertAiContentOwnership(id, scope, kind);
-    const updated = updateAiContentItem({
+    await assertAiContentOwnership(id, scope, kind);
+    const updated = await updateAiContentItem({
       id,
       kind,
       title,
@@ -151,8 +151,8 @@ export async function DELETE(
       kind = rawKind;
     }
 
-    assertAiContentOwnership(id, scope, kind);
-    const deleted = deleteAiContentItem({ id, kind });
+    await assertAiContentOwnership(id, scope, kind);
+    const deleted = await deleteAiContentItem({ id, kind });
     if (!deleted) {
       return NextResponse.json(
         { error: "AI content item not found." },

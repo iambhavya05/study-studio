@@ -1,4 +1,5 @@
-import { getDb, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
+import { nowIso } from "@/lib/db";
 import type {
   ExamConfig,
   ExamProfile,
@@ -683,48 +684,55 @@ function hydrateProfileRow(row: ExamProfileDbRow): ExamProfile {
   };
 }
 
-function loadProfileGraph(profileRow: ExamProfileDbRow): {
+async function loadProfileGraph(
+  profileRow: ExamProfileDbRow,
+  dbOverride?: DbClient
+): Promise<{
   profile: ExamProfile;
   nodes: LearningNode[];
   edges: NodeEdge[];
-} {
-  const db = getDb();
+}> {
+  const db = dbOverride ?? (await getDbClient());
   const profile = hydrateProfileRow(profileRow);
 
-  const nodeRows = db
-    .prepare(
-      `SELECT
-         ln.id,
-         ln.exam_profile_id,
-         ln.parent_id,
-         ln.kind,
-         ln.section_key,
-         ln.title,
-         ln.description,
-         ln.exam_weightage,
-         ln.required_bloom_level,
-         ln.estimated_minutes,
-         ln.sort_order,
-         nmf.state AS fsrs_state,
-         nmf.stability AS fsrs_stability,
-         nmf.difficulty AS fsrs_difficulty,
-         nmf.elapsed_days AS fsrs_elapsed_days,
-         nmf.scheduled_days AS fsrs_scheduled_days,
-         nmf.reps AS fsrs_reps,
-         nmf.lapses AS fsrs_lapses,
-         nmf.last_review_at AS fsrs_last_review_at,
-         nmf.next_review_at AS fsrs_next_review_at,
-         nmf.evidence_count AS fsrs_evidence_count,
-         COUNT(ncl.id) AS linked_chunk_count,
-         COALESCE(SUM(ncl.conflict_flag), 0) AS conflict_count
-       FROM learning_nodes ln
-       LEFT JOIN node_mastery_fsrs nmf ON nmf.node_id = ln.id
-       LEFT JOIN node_chunk_links ncl ON ncl.node_id = ln.id
-       WHERE ln.exam_profile_id = ?
-       GROUP BY ln.id
-       ORDER BY ln.sort_order ASC, ln.title ASC`
-    )
-    .all(profile.id) as LearningNodeJoinRow[];
+  const nodeRows = await db.query<LearningNodeJoinRow>(
+    `SELECT
+       ln.id,
+       ln.exam_profile_id,
+       ln.parent_id,
+       ln.kind,
+       ln.section_key,
+       ln.title,
+       ln.description,
+       ln.exam_weightage,
+       ln.required_bloom_level,
+       ln.estimated_minutes,
+       ln.sort_order,
+       nmf.state AS fsrs_state,
+       nmf.stability AS fsrs_stability,
+       nmf.difficulty AS fsrs_difficulty,
+       nmf.elapsed_days AS fsrs_elapsed_days,
+       nmf.scheduled_days AS fsrs_scheduled_days,
+       nmf.reps AS fsrs_reps,
+       nmf.lapses AS fsrs_lapses,
+       nmf.last_review_at AS fsrs_last_review_at,
+       nmf.next_review_at AS fsrs_next_review_at,
+       nmf.evidence_count AS fsrs_evidence_count,
+       COALESCE(l.linked_chunk_count, 0) AS linked_chunk_count,
+       COALESCE(l.conflict_count, 0) AS conflict_count
+     FROM learning_nodes ln
+     LEFT JOIN node_mastery_fsrs nmf ON nmf.node_id = ln.id
+     LEFT JOIN (
+       SELECT node_id,
+              COUNT(*) AS linked_chunk_count,
+              COALESCE(SUM(conflict_flag), 0) AS conflict_count
+       FROM node_chunk_links
+       GROUP BY node_id
+     ) l ON l.node_id = ln.id
+     WHERE ln.exam_profile_id = ?
+     ORDER BY ln.sort_order ASC, ln.title ASC`,
+    [profile.id]
+  );
 
   const nodes: LearningNode[] = nodeRows.map((row) => {
     const mastery: FSRSRecord = row.fsrs_state
@@ -773,20 +781,19 @@ function loadProfileGraph(profileRow: ExamProfileDbRow): {
     };
   });
 
-  const edgeRows = db
-    .prepare(
-      `SELECT ne.id, ne.from_node_id, ne.to_node_id, ne.relation_type
-       FROM node_edges ne
-       JOIN learning_nodes fn ON fn.id = ne.from_node_id
-       JOIN learning_nodes tn ON tn.id = ne.to_node_id
-       WHERE fn.exam_profile_id = ? AND tn.exam_profile_id = ?`
-    )
-    .all(profile.id, profile.id) as Array<{
+  const edgeRows = await db.query<{
     id: string;
     from_node_id: string;
     to_node_id: string;
     relation_type: NodeRelationType;
-  }>;
+  }>(
+    `SELECT ne.id, ne.from_node_id, ne.to_node_id, ne.relation_type
+     FROM node_edges ne
+     JOIN learning_nodes fn ON fn.id = ne.from_node_id
+     JOIN learning_nodes tn ON tn.id = ne.to_node_id
+     WHERE fn.exam_profile_id = ? AND tn.exam_profile_id = ?`,
+    [profile.id, profile.id]
+  );
 
   return { profile, nodes, edges: edgeRows };
 }
@@ -795,121 +802,129 @@ function loadProfileGraph(profileRow: ExamProfileDbRow): {
  * Idempotently seeds the verified NLSAT-LLB 2027 exam profile, competency graph,
  * prerequisite edges, and initial 'untested' FSRS mastery rows.
  */
-export function seedNlsat2027Profile(): {
+export async function seedNlsat2027Profile(): Promise<{
   profile: ExamProfile;
   nodes: LearningNode[];
   edges: NodeEdge[];
   seededNow: boolean;
-} {
-  const db = getDb();
+}> {
+  const db = await getDbClient();
 
-  const existing = db
-    .prepare("SELECT * FROM exam_profiles WHERE slug = ? LIMIT 1")
-    .get(NLSAT_2027_SLUG) as ExamProfileDbRow | undefined;
+  const existing = await db.queryOne<ExamProfileDbRow>(
+    "SELECT * FROM exam_profiles WHERE slug = ? LIMIT 1",
+    [NLSAT_2027_SLUG]
+  );
 
   if (existing) {
-    return { ...loadProfileGraph(existing), seededNow: false };
+    return { ...(await loadProfileGraph(existing, db)), seededNow: false };
   }
 
   const config = buildNlsat2027Config();
   const configJson = JSON.stringify(config);
   const ts = nowIso();
 
-  const insertAll = db.transaction(() => {
-    const insideExisting = db
-      .prepare("SELECT * FROM exam_profiles WHERE slug = ? LIMIT 1")
-      .get(NLSAT_2027_SLUG) as ExamProfileDbRow | undefined;
-
-    if (insideExisting) {
-      return { row: insideExisting, inserted: false };
-    }
-
-    db.prepare(
-      `INSERT INTO exam_profiles (
-         id, slug, name, conducting_body, cycle_year,
-         exam_date, application_deadline, is_recurring,
-         status, config_json, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?, ?, ?)`
-    ).run(
-      NLSAT_2027_PROFILE_ID,
-      NLSAT_2027_SLUG,
-      "NLSAT-LLB 2027",
-      "NLSIU Bengaluru",
-      2027,
-      "2027-04-25",
-      "2027-03-23",
-      1,
-      configJson,
-      ts,
-      ts
-    );
-
-    const insertNode = db.prepare(
-      `INSERT INTO learning_nodes (
-         id, exam_profile_id, parent_id, kind, section_key,
-         title, description, exam_weightage, required_bloom_level,
-         estimated_minutes, sort_order
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-
-    const insertFsrs = db.prepare(
-      `INSERT INTO node_mastery_fsrs (
-         node_id, state, stability, difficulty, elapsed_days,
-         scheduled_days, reps, lapses, last_review_at, next_review_at, evidence_count
-       ) VALUES (?, 'untested', 0, 0, 0, 0, 0, 0, NULL, NULL, 0)`
-    );
-
-    for (const node of NLSAT_NODE_SPECS) {
-      insertNode.run(
-        node.id,
-        NLSAT_2027_PROFILE_ID,
-        node.parent_id,
-        node.kind,
-        node.section_key,
-        node.title,
-        node.description,
-        node.exam_weightage,
-        node.required_bloom_level,
-        node.estimated_minutes,
-        node.sort_order
-      );
-      insertFsrs.run(node.id);
-    }
-
-    const insertEdge = db.prepare(
-      `INSERT INTO node_edges (id, from_node_id, to_node_id, relation_type)
-       VALUES (?, ?, ?, ?)`
-    );
-
-    for (const edge of NLSAT_EDGE_SPECS) {
-      insertEdge.run(
-        edge.id,
-        edge.from_node_id,
-        edge.to_node_id,
-        edge.relation_type
-      );
-    }
-
-    const created = db
-      .prepare("SELECT * FROM exam_profiles WHERE id = ? LIMIT 1")
-      .get(NLSAT_2027_PROFILE_ID) as ExamProfileDbRow;
-
-    return { row: created, inserted: true };
-  });
-
   try {
-    const result = insertAll();
-    return { ...loadProfileGraph(result.row), seededNow: result.inserted };
+    const result = await db.transaction(async (tx) => {
+      const insideExisting = await tx.queryOne<ExamProfileDbRow>(
+        "SELECT * FROM exam_profiles WHERE slug = ? LIMIT 1",
+        [NLSAT_2027_SLUG]
+      );
+
+      if (insideExisting) {
+        return { row: insideExisting, inserted: false };
+      }
+
+      await tx.execute(
+        `INSERT INTO exam_profiles (
+           id, slug, name, conducting_body, cycle_year,
+           exam_date, application_deadline, is_recurring,
+           status, config_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?, ?, ?)`,
+        [
+          NLSAT_2027_PROFILE_ID,
+          NLSAT_2027_SLUG,
+          "NLSAT-LLB 2027",
+          "NLSIU Bengaluru",
+          2027,
+          "2027-04-25",
+          "2027-03-23",
+          1,
+          configJson,
+          ts,
+          ts,
+        ]
+      );
+
+      for (const node of NLSAT_NODE_SPECS) {
+        await tx.execute(
+          `INSERT INTO learning_nodes (
+             id, exam_profile_id, parent_id, kind, section_key,
+             title, description, exam_weightage, required_bloom_level,
+             estimated_minutes, sort_order
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            node.id,
+            NLSAT_2027_PROFILE_ID,
+            node.parent_id,
+            node.kind,
+            node.section_key,
+            node.title,
+            node.description,
+            node.exam_weightage,
+            node.required_bloom_level,
+            node.estimated_minutes,
+            node.sort_order,
+          ]
+        );
+        await tx.execute(
+          `INSERT INTO node_mastery_fsrs (
+             node_id, state, stability, difficulty, elapsed_days,
+             scheduled_days, reps, lapses, last_review_at, next_review_at, evidence_count
+           ) VALUES (?, 'untested', 0, 0, 0, 0, 0, 0, NULL, NULL, 0)`,
+          [node.id]
+        );
+      }
+
+      for (const edge of NLSAT_EDGE_SPECS) {
+        await tx.execute(
+          `INSERT INTO node_edges (id, from_node_id, to_node_id, relation_type)
+           VALUES (?, ?, ?, ?)`,
+          [edge.id, edge.from_node_id, edge.to_node_id, edge.relation_type]
+        );
+      }
+
+      const created = await tx.queryOne<ExamProfileDbRow>(
+        "SELECT * FROM exam_profiles WHERE id = ? LIMIT 1",
+        [NLSAT_2027_PROFILE_ID]
+      );
+      if (!created) {
+        throw new Error("Failed to load seeded NLSAT-LLB 2027 exam profile.");
+      }
+
+      return { row: created, inserted: true };
+    });
+
+    return {
+      ...(await loadProfileGraph(result.row, db)),
+      seededNow: result.inserted,
+    };
   } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err ?? "");
+    const code =
+      err && typeof err === "object" && "code" in err
+        ? String((err as { code?: unknown }).code ?? "")
+        : "";
     if (
-      err instanceof Error &&
-      err.message.includes("UNIQUE constraint failed: exam_profiles.slug")
+      msg.includes("UNIQUE constraint failed: exam_profiles.slug") ||
+      msg.includes("duplicate key value violates unique constraint") ||
+      code === "23505"
     ) {
-      const raced = db
-        .prepare("SELECT * FROM exam_profiles WHERE slug = ? LIMIT 1")
-        .get(NLSAT_2027_SLUG) as ExamProfileDbRow | undefined;
+      const raced = await db.queryOne<ExamProfileDbRow>(
+        "SELECT * FROM exam_profiles WHERE slug = ? LIMIT 1",
+        [NLSAT_2027_SLUG]
+      );
       if (raced) {
-        return { ...loadProfileGraph(raced), seededNow: false };
+        return { ...(await loadProfileGraph(raced, db)), seededNow: false };
       }
     }
     throw err;

@@ -131,7 +131,7 @@ export async function isolateMediaAssetWithNanoBanana(params: {
 }): Promise<MediaAsset> {
   const { assetId, prompt, mode = "diagram" } = params;
 
-  const asset = getMediaAsset(assetId);
+  const asset = await getMediaAsset(assetId);
   if (!asset) {
     throw new NanoBananaError("Media asset not found.", 404, "ASSET_NOT_FOUND");
   }
@@ -146,7 +146,7 @@ export async function isolateMediaAssetWithNanoBanana(params: {
   }
 
   const apiKey = (
-    getSetting("gemini_api_key") ||
+    (await getSetting("gemini_api_key")) ||
     process.env.GEMINI_API_KEY ||
     ""
   ).trim();

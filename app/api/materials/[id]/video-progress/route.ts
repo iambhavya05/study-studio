@@ -21,9 +21,9 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertMaterialOwnership(id, scope);
-      const watchState = getVideoWatchState(id);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertMaterialOwnership(id, scope);
+      const watchState = await getVideoWatchState(id);
       if (!watchState) {
         return NextResponse.json(
           { error: "Video study material not found." },
@@ -31,7 +31,7 @@ export async function GET(
         );
       }
 
-      const bookmarks = listVideoBookmarks(id);
+      const bookmarks = await listVideoBookmarks(id);
       return NextResponse.json({ watchState, bookmarks });
     });
   } catch (err) {
@@ -46,7 +46,7 @@ export async function PATCH(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertMaterialOwnership(id, scope);
+      await assertMaterialOwnership(id, scope);
 
     let body: Record<string, unknown>;
     try {
@@ -138,7 +138,7 @@ export async function PATCH(
       }
     }
 
-    const result = upsertVideoWatchProgressWithResult({
+    const result = await upsertVideoWatchProgressWithResult({
       materialId: id,
       durationSec: rawDuration,
       lastPositionSec: rawLastPos,

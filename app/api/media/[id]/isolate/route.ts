@@ -20,7 +20,7 @@ export async function POST(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertMediaAssetOwnership(id, scope);
+      await assertMediaAssetOwnership(id, scope);
 
     let prompt: string | undefined;
     let mode: NanoBananaMode = "diagram";

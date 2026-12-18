@@ -1,0 +1,301 @@
+{
+  "exams": [
+    {
+      "slug": "college-semester-exam",
+      "name": "College / University Semester Exam",
+      "acronym": "Semester Exam",
+      "country": "Global",
+      "category": "University / College Semester",
+      "conducting_body": "University / Autonomous College Examination Cell (Upload Your Syllabus, PYQs & Date-Sheet)",
+      "objective_statement": "Organize Mid-Sem tests, Practical/Lab internals, and End-Sem university finals by uploading your course syllabus PDF, timetable date-sheet, or past university question papers.",
+      "aliases": [
+        "Semester Exam",
+        "College Finals",
+        "B.Tech Sem",
+        "BA Sem",
+        "LLB Sem",
+        "Mid-Sem",
+        "University Semester",
+        "End-Sem",
+        "College Semester"
+      ],
+      "official_urls": [
+        "https://www.ugc.gov.in/"
+      ],
+      "primary_portal_domain": "ugc.gov.in",
+      "delivery_mode": "offline_pen_paper",
+      "typical_cycle": "Semester Cycle (Mid-Sem · Lab/Internals · End-Sem Finals — Ready to Populate via PDF / Screenshot / Link)",
+      "default_daily_minutes": 90,
+      "include_current_affairs": false,
+      "cutoff_baselines": [
+        {
+          "stage_key": "end-sem",
+          "category": "University Credit Pass",
+          "label": "Typical Semester Pass & Distinction Baseline",
+          "score_or_percent": "40% Pass (Internals + End-Sem) · 75%+ Distinction / 8.5+ SGPA",
+          "source_note": "Standard CBCS / NEP semester weightage splits ~30% Mid-Sem/Internals/Labs and ~70% End-Sem University Theory; adjust to match your college syllabus."
+        }
+      ],
+      "subjective_templates": [
+        {
+          "id": "sem-endsem-long-answer",
+          "title": "University End-Sem Long Answer / Problem / Case Analysis",
+          "stage_key": "end-sem",
+          "part_key": "endsem_theory",
+          "question_count": 5,
+          "marks_per_question": 14,
+          "total_marks": 70,
+          "editable": true,
+          "rubric": [
+            {
+              "key": "core_definitions",
+              "label": "Definitions, Theorems / Statutory Provisions",
+              "max_marks": 4,
+              "description": "States formal definitions, equations, diagrams, or governing principles accurately."
+            },
+            {
+              "key": "derivation_analysis",
+              "label": "Stepwise Derivation / Analytical Reasoning",
+              "max_marks": 6,
+              "description": "Demonstrates complete logical steps, proofs, code/circuit walkthrough, or legal/case reasoning."
+            },
+            {
+              "key": "examples_diagrams",
+              "label": "Worked Examples, Diagrams & Synthesis",
+              "max_marks": 4,
+              "description": "Supports explanation with labeled diagrams, numerical checks, or comparative synthesis."
+            }
+          ]
+        }
+      ],
+      "stages": [
+        {
+          "stage_key": "mid-sem",
+          "title": "Mid-Sem Examination",
+          "stage_kind": "hybrid",
+          "typical_month": "Mid-Semester (Units 1-2)",
+          "stage_date": null,
+          "duration_minutes": 90,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 40,
+            "counts_toward_merit": true
+          },
+          "sections": [
+            {
+              "section_key": "sem-midsem-theory",
+              "title": "Mid-Sem Examination (Sessional Theory — Units 1-2)",
+              "modalities": ["written_short", "mcq_single", "numerical_tolerance"],
+              "question_count": 6,
+              "marks_weight": 30,
+              "section_duration_minutes": 90,
+              "scoring_rules": {
+                "correct_marks": 5,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other",
+              "syllabus_excerpt": "Opening semester units (typically Units 1 and 2); upload your syllabus PDF or date-sheet screenshot to auto-populate exact dates and topics."
+            }
+          ]
+        },
+        {
+          "stage_key": "practical-internals",
+          "title": "Practical / Lab & Internal Assignment",
+          "stage_kind": "practical_training",
+          "typical_month": "Pre-Finals / Lab Week",
+          "stage_date": null,
+          "duration_minutes": 120,
+          "timer_mode": "untimed_log",
+          "gate_rules": {
+            "qualifying_min_percent": 40,
+            "counts_toward_merit": true
+          },
+          "sections": [
+            {
+              "section_key": "sem-lab-internals",
+              "title": "Practical / Lab Viva, Records & Internal Assignments",
+              "modalities": ["oral_interview_viva", "written_short"],
+              "question_count": 4,
+              "marks_weight": 20,
+              "section_duration_minutes": 120,
+              "scoring_rules": {
+                "correct_marks": 5,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other",
+              "syllabus_excerpt": "Lab records, coding/case submissions, project demos, and external/internal viva-voce defense."
+            }
+          ]
+        },
+        {
+          "stage_key": "end-sem",
+          "title": "End-Sem University Examination",
+          "stage_kind": "hybrid",
+          "typical_month": "End-Semester (All Units)",
+          "stage_date": null,
+          "duration_minutes": 180,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 40,
+            "counts_toward_merit": true
+          },
+          "sections": [
+            {
+              "section_key": "sem-endsem-theory",
+              "title": "End-Sem University Theory Paper (Full 5-Unit Syllabus)",
+              "modalities": ["written_short", "written_essay", "numerical_tolerance"],
+              "question_count": 10,
+              "marks_weight": 70,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 7,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other",
+              "syllabus_excerpt": "Full 5-unit university theory examination; drop past university papers to surface high-frequency PYQ units first."
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "node_key": "sem-unit-1",
+          "parent_key": null,
+          "title": "Unit 1 — Core Foundations & Definitions (Mid-Sem)",
+          "description": "Starter template unit: upload your course syllabus PDF/image or paste unit titles to replace with exact module topics.",
+          "node_kind": "knowledge_topic",
+          "weight": 15,
+          "estimated_minutes": 120,
+          "order_index": 10,
+          "section_key": "sem-midsem-theory",
+          "subject_title": "Mid-Sem Theory (Units 1-2)",
+          "stage_targets": [
+            { "stage_key": "mid-sem", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "end-sem", "required_modality": "written_short", "target_bloom_level": "apply" }
+          ]
+        },
+        {
+          "node_key": "sem-unit-2",
+          "parent_key": null,
+          "title": "Unit 2 — Applied Principles & Problem Solving (Mid-Sem)",
+          "description": "Second Mid-Sem unit covering derivations, worked numericals, statutory/case applications, or algorithms.",
+          "node_kind": "knowledge_topic",
+          "weight": 15,
+          "estimated_minutes": 120,
+          "order_index": 20,
+          "section_key": "sem-midsem-theory",
+          "subject_title": "Mid-Sem Theory (Units 1-2)",
+          "stage_targets": [
+            { "stage_key": "mid-sem", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "end-sem", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "sem-unit-3",
+          "parent_key": null,
+          "title": "Unit 3 — Intermediate Theory & Core Methods (End-Sem)",
+          "description": "Core mid-semester-to-finals unit; commonly carries high university End-Sem paper weightage.",
+          "node_kind": "knowledge_topic",
+          "weight": 16,
+          "estimated_minutes": 135,
+          "order_index": 30,
+          "section_key": "sem-endsem-theory",
+          "subject_title": "End-Sem Theory (All Units)",
+          "stage_targets": [
+            { "stage_key": "end-sem", "required_modality": "written_essay", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "sem-unit-4",
+          "parent_key": null,
+          "title": "Unit 4 — Advanced Systems, Synthesis & Doctrines (End-Sem)",
+          "description": "Deep analytical mechanisms, architecture, or doctrinal tensions tested in long-answer Section B/C questions.",
+          "node_kind": "knowledge_topic",
+          "weight": 16,
+          "estimated_minutes": 135,
+          "order_index": 40,
+          "section_key": "sem-endsem-theory",
+          "subject_title": "End-Sem Theory (All Units)",
+          "stage_targets": [
+            { "stage_key": "end-sem", "required_modality": "written_essay", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "sem-unit-5",
+          "parent_key": null,
+          "title": "Unit 5 — Integration, Contemporary Topics & Case Applications (End-Sem)",
+          "description": "Final unit synthesizing cross-module concepts and real-world/research applications.",
+          "node_kind": "knowledge_topic",
+          "weight": 14,
+          "estimated_minutes": 120,
+          "order_index": 50,
+          "section_key": "sem-endsem-theory",
+          "subject_title": "End-Sem Theory (All Units)",
+          "stage_targets": [
+            { "stage_key": "end-sem", "required_modality": "written_essay", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "sem-lab-viva",
+          "parent_key": null,
+          "title": "Practical / Lab Experiments, Assignments & Viva Defense",
+          "description": "Hands-on lab procedures, assignment writeups, and oral viva-voce conceptual questioning.",
+          "node_kind": "skill_competency",
+          "weight": 10,
+          "estimated_minutes": 90,
+          "order_index": 60,
+          "section_key": "sem-lab-internals",
+          "subject_title": "Practical / Lab & Internals",
+          "stage_targets": [
+            { "stage_key": "practical-internals", "required_modality": "oral_interview_viva", "target_bloom_level": "apply" }
+          ]
+        },
+        {
+          "node_key": "sem-pyq-pattern",
+          "parent_key": null,
+          "title": "Past University Question Papers & High-Frequency Topics",
+          "description": "Upload past/sample semester papers in the wizard to auto-boost recurring high-yield university questions.",
+          "node_kind": "skill_competency",
+          "weight": 8,
+          "estimated_minutes": 75,
+          "order_index": 70,
+          "section_key": "sem-endsem-theory",
+          "subject_title": "End-Sem Theory (All Units)",
+          "stage_targets": [
+            { "stage_key": "mid-sem", "required_modality": "written_short", "target_bloom_level": "analyze" },
+            { "stage_key": "end-sem", "required_modality": "written_essay", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "sem-red-sheet-recall",
+          "parent_key": "sem-pyq-pattern",
+          "title": "Final Red-Sheet Formula, Diagram & Case-Law Recall Drill",
+          "description": "High-frequency spaced recall (6h -> 24h -> 3d) for rapid pre-exam sprint retention.",
+          "node_kind": "skill_competency",
+          "weight": 6,
+          "estimated_minutes": 60,
+          "order_index": 80,
+          "section_key": "sem-endsem-theory",
+          "subject_title": "End-Sem Theory (All Units)",
+          "stage_targets": [
+            { "stage_key": "end-sem", "required_modality": "written_short", "target_bloom_level": "remember" }
+          ]
+        }
+      ],
+      "edges": [
+        { "from_node_key": "sem-unit-1", "to_node_key": "sem-unit-2", "relation_type": "prerequisite" },
+        { "from_node_key": "sem-unit-2", "to_node_key": "sem-unit-3", "relation_type": "prerequisite" },
+        { "from_node_key": "sem-unit-3", "to_node_key": "sem-unit-4", "relation_type": "prerequisite" },
+        { "from_node_key": "sem-unit-4", "to_node_key": "sem-unit-5", "relation_type": "prerequisite" },
+        { "from_node_key": "sem-unit-2", "to_node_key": "sem-lab-viva", "relation_type": "related" },
+        { "from_node_key": "sem-unit-5", "to_node_key": "sem-pyq-pattern", "relation_type": "related" }
+      ]
+    }
+  ]
+}

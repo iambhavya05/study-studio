@@ -11,8 +11,8 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withSubjectAccess(req, id, () =>
-      NextResponse.json({ notes: listNotesBySubject(id) })
+    return await withSubjectAccess(req, id, async () =>
+      NextResponse.json({ notes: await listNotesBySubject(id) })
     );
   } catch (err) {
     return errorResponse(err, 401);
@@ -27,7 +27,7 @@ export async function POST(
     const { id } = await context.params;
     return await withSubjectAccess(req, id, async () => {
       const body = (await req.json()) as { content_markdown?: string };
-      const note = createNote({
+      const note = await createNote({
         subject_id: id,
         chunk_id: null,
         note_type: "manual",

@@ -29,12 +29,12 @@ export async function GET(
   await connection();
   try {
     const { id } = await context.params;
-    return await withSubjectAccess(req, id, ({ user }) => {
+    return await withSubjectAccess(req, id, async ({ user }) => {
       const recomputeParam = req.nextUrl.searchParams.get("recompute");
       const allGaps =
         recomputeParam === "true" || recomputeParam === "1"
-          ? recomputeSubjectKnowledgeGaps(id, user.id)
-          : listSubjectKnowledgeGaps(id, user.id);
+          ? await recomputeSubjectKnowledgeGaps(id, user.id)
+          : await listSubjectKnowledgeGaps(id, user.id);
 
       const statusParam = req.nextUrl.searchParams.get("status");
       let gaps = allGaps;
@@ -60,8 +60,8 @@ export async function POST(
 ) {
   try {
     const { id } = await context.params;
-    return await withSubjectAccess(req, id, ({ user }) => {
-      const gaps = recomputeSubjectKnowledgeGaps(id, user.id);
+    return await withSubjectAccess(req, id, async ({ user }) => {
+      const gaps = await recomputeSubjectKnowledgeGaps(id, user.id);
       return NextResponse.json({
         gaps,
         counts: summarizeCounts(gaps),
@@ -96,7 +96,7 @@ export async function PATCH(
         );
       }
 
-      const updated = updateKnowledgeGapStatus({
+      const updated = await updateKnowledgeGapStatus({
         gapId,
         userId: user.id,
         status,

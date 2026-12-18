@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from "next/server";
 import { connection } from "next/server";
 import {
   createSubject,
-  getDb,
   getSubject,
   listSubjects,
   LOCAL_GUEST_USER_ID,
@@ -10,6 +9,7 @@ import {
   nowIso,
   updateSubject,
 } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import { errorResponse } from "@/lib/api-helpers";
 import { EntityNotFoundError, withUserScope } from "@/lib/auth/guards";
 import { isValidDomain } from "@/lib/domains";
@@ -282,42 +282,44 @@ function toFiniteOrNull(val: unknown): number | null {
   return null;
 }
 
-function hydrateTrackBundle(trackId: string, scope: string | null) {
-  const db = getDb();
-  const track = db
-    .prepare("SELECT * FROM goal_tracks WHERE id = ?")
-    .get(trackId) as GoalTrack;
+async function hydrateTrackBundle(trackId: string, scope: string | null) {
+  const db = await getDbClient();
+  const track = await db.queryOne<GoalTrack>(
+    "SELECT * FROM goal_tracks WHERE id = ?",
+    [trackId]
+  );
+  if (!track) {
+    throw new EntityNotFoundError("Goal track not found.");
+  }
 
-  const stages = db
-    .prepare("SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC")
-    .all(trackId) as ExamStage[];
+  const stages = await db.query<ExamStage>(
+    "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
 
-  const rawSections = db
-    .prepare(
-      "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(trackId) as RawSectionRow[];
+  const rawSections = await db.query<RawSectionRow>(
+    "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
   const sections: ExamSection[] = rawSections.map((r) => ({
     ...r,
     is_optional: Boolean(r.is_optional),
     is_exempt: Boolean(r.is_exempt),
   }));
 
-  const rawMilestones = db
-    .prepare(
-      "SELECT * FROM track_milestones WHERE track_id = ? ORDER BY event_date ASC, order_index ASC"
-    )
-    .all(trackId) as RawMilestoneRow[];
+  const rawMilestones = await db.query<RawMilestoneRow>(
+    "SELECT * FROM track_milestones WHERE track_id = ? ORDER BY event_date ASC, order_index ASC",
+    [trackId]
+  );
   const milestones: TrackMilestone[] = rawMilestones.map((m) => ({
     ...m,
     is_completed: Boolean(m.is_completed),
   }));
 
-  const rawLinks = db
-    .prepare(
-      "SELECT * FROM track_subjects WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(trackId) as TrackSubjectLink[];
+  const rawLinks = await db.query<TrackSubjectLink>(
+    "SELECT * FROM track_subjects WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
 
   const subjectIdSet = new Set<string>();
   for (const l of rawLinks) subjectIdSet.add(l.subject_id);
@@ -328,7 +330,7 @@ function hydrateTrackBundle(trackId: string, scope: string | null) {
   const subjects: Subject[] = [];
   const subjectMap = new Map<string, Subject>();
   for (const sid of subjectIdSet) {
-    const subj = getSubject(sid, scope);
+    const subj = await getSubject(sid, scope);
     if (subj) {
       subjects.push(subj);
       subjectMap.set(sid, subj);
@@ -346,33 +348,29 @@ function hydrateTrackBundle(trackId: string, scope: string | null) {
     };
   });
 
-  const rawAttempts = db
-    .prepare(
-      "SELECT * FROM exam_mock_attempts WHERE track_id = ? ORDER BY created_at DESC"
-    )
-    .all(trackId) as RawAttemptRow[];
+  const rawAttempts = await db.query<RawAttemptRow>(
+    "SELECT * FROM exam_mock_attempts WHERE track_id = ? ORDER BY created_at DESC",
+    [trackId]
+  );
   const attempts: ExamMockAttempt[] = rawAttempts.map((a) => ({
     ...a,
     qualified: a.qualified === null ? null : Boolean(a.qualified),
   }));
 
-  const approaches = db
-    .prepare(
-      "SELECT * FROM research_approaches WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(trackId) as ResearchApproach[];
+  const approaches = await db.query<ResearchApproach>(
+    "SELECT * FROM research_approaches WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
 
-  const vaultFiles = db
-    .prepare(
-      "SELECT * FROM track_vault_files WHERE track_id = ? ORDER BY created_at DESC"
-    )
-    .all(trackId) as TrackVaultFile[];
+  const vaultFiles = await db.query<TrackVaultFile>(
+    "SELECT * FROM track_vault_files WHERE track_id = ? ORDER BY created_at DESC",
+    [trackId]
+  );
 
-  const deliverables = db
-    .prepare(
-      "SELECT * FROM work_deliverables WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(trackId) as WorkDeliverable[];
+  const deliverables = await db.query<WorkDeliverable>(
+    "SELECT * FROM work_deliverables WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
 
   return {
     track,
@@ -391,8 +389,8 @@ function hydrateTrackBundle(trackId: string, scope: string | null) {
 export async function GET(req: NextRequest) {
   try {
     await connection();
-    return await withUserScope(req, ({ scope }) => {
-      const db = getDb();
+    return await withUserScope(req, async ({ scope }) => {
+      const db = await getDbClient();
       const effectiveUserId = scope ?? LOCAL_GUEST_USER_ID;
       const trackTypeParam = req.nextUrl.searchParams.get("track_type");
       const statusParam = req.nextUrl.searchParams.get("status");
@@ -422,11 +420,10 @@ export async function GET(req: NextRequest) {
       }
 
       const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-      const tracks = db
-        .prepare(
-          `SELECT * FROM goal_tracks ${whereSql} ORDER BY updated_at DESC`
-        )
-        .all(...params) as GoalTrack[];
+      const tracks = await db.query<GoalTrack>(
+        `SELECT * FROM goal_tracks ${whereSql} ORDER BY updated_at DESC`,
+        params
+      );
 
       if (tracks.length === 0) {
         return NextResponse.json({ tracks: [] });
@@ -435,44 +432,41 @@ export async function GET(req: NextRequest) {
       const ids = tracks.map((t) => t.id);
       const ph = ids.map(() => "?").join(",");
 
-      const stagesCountRows = db
-        .prepare(
-          `SELECT track_id, COUNT(*) AS cnt FROM exam_stages WHERE track_id IN (${ph}) GROUP BY track_id`
-        )
-        .all(...ids) as { track_id: string; cnt: number }[];
-      const sectionsCountRows = db
-        .prepare(
-          `SELECT track_id, COUNT(*) AS cnt FROM exam_sections WHERE track_id IN (${ph}) GROUP BY track_id`
-        )
-        .all(...ids) as { track_id: string; cnt: number }[];
-      const milestonesRows = db
-        .prepare(
-          `SELECT track_id, COUNT(*) AS total_cnt, SUM(CASE WHEN is_completed = 1 THEN 1 ELSE 0 END) AS done_cnt
-           FROM track_milestones WHERE track_id IN (${ph}) GROUP BY track_id`
-        )
-        .all(...ids) as { track_id: string; total_cnt: number; done_cnt: number }[];
-      const attemptsCountRows = db
-        .prepare(
-          `SELECT track_id, COUNT(*) AS cnt FROM exam_mock_attempts WHERE track_id IN (${ph}) GROUP BY track_id`
-        )
-        .all(...ids) as { track_id: string; cnt: number }[];
-      const approachesCountRows = db
-        .prepare(
-          `SELECT track_id, COUNT(*) AS cnt FROM research_approaches WHERE track_id IN (${ph}) GROUP BY track_id`
-        )
-        .all(...ids) as { track_id: string; cnt: number }[];
-      const deliverablesCountRows = db
-        .prepare(
-          `SELECT track_id, COUNT(*) AS cnt FROM work_deliverables WHERE track_id IN (${ph}) GROUP BY track_id`
-        )
-        .all(...ids) as { track_id: string; cnt: number }[];
-      const linkRows = db
-        .prepare(
-          `SELECT * FROM track_subjects WHERE track_id IN (${ph}) ORDER BY order_index ASC`
-        )
-        .all(...ids) as TrackSubjectLink[];
+      const stagesCountRows = await db.query<{ track_id: string; cnt: number }>(
+        `SELECT track_id, COUNT(*) AS cnt FROM exam_stages WHERE track_id IN (${ph}) GROUP BY track_id`,
+        ids
+      );
+      const sectionsCountRows = await db.query<{ track_id: string; cnt: number }>(
+        `SELECT track_id, COUNT(*) AS cnt FROM exam_sections WHERE track_id IN (${ph}) GROUP BY track_id`,
+        ids
+      );
+      const milestonesRows = await db.query<{
+        track_id: string;
+        total_cnt: number;
+        done_cnt: number;
+      }>(
+        `SELECT track_id, COUNT(*) AS total_cnt, SUM(CASE WHEN is_completed = 1 THEN 1 ELSE 0 END) AS done_cnt
+         FROM track_milestones WHERE track_id IN (${ph}) GROUP BY track_id`,
+        ids
+      );
+      const attemptsCountRows = await db.query<{ track_id: string; cnt: number }>(
+        `SELECT track_id, COUNT(*) AS cnt FROM exam_mock_attempts WHERE track_id IN (${ph}) GROUP BY track_id`,
+        ids
+      );
+      const approachesCountRows = await db.query<{ track_id: string; cnt: number }>(
+        `SELECT track_id, COUNT(*) AS cnt FROM research_approaches WHERE track_id IN (${ph}) GROUP BY track_id`,
+        ids
+      );
+      const deliverablesCountRows = await db.query<{ track_id: string; cnt: number }>(
+        `SELECT track_id, COUNT(*) AS cnt FROM work_deliverables WHERE track_id IN (${ph}) GROUP BY track_id`,
+        ids
+      );
+      const linkRows = await db.query<TrackSubjectLink>(
+        `SELECT * FROM track_subjects WHERE track_id IN (${ph}) ORDER BY order_index ASC`,
+        ids
+      );
 
-      const userSubjects = listSubjects(scope);
+      const userSubjects = await listSubjects(scope);
       const subjectMap = new Map(userSubjects.map((s) => [s.id, s]));
 
       const linksByTrack = new Map<string, TrackSubjectLink[]>();
@@ -490,19 +484,21 @@ export async function GET(req: NextRequest) {
         linksByTrack.set(l.track_id, arr);
       }
 
-      const stageCounts = new Map(stagesCountRows.map((r) => [r.track_id, r.cnt]));
+      const stageCounts = new Map(
+        stagesCountRows.map((r) => [r.track_id, Number(r.cnt ?? 0)])
+      );
       const sectionCounts = new Map(
-        sectionsCountRows.map((r) => [r.track_id, r.cnt])
+        sectionsCountRows.map((r) => [r.track_id, Number(r.cnt ?? 0)])
       );
       const milestoneMap = new Map(milestonesRows.map((r) => [r.track_id, r]));
       const attemptCounts = new Map(
-        attemptsCountRows.map((r) => [r.track_id, r.cnt])
+        attemptsCountRows.map((r) => [r.track_id, Number(r.cnt ?? 0)])
       );
       const approachCounts = new Map(
-        approachesCountRows.map((r) => [r.track_id, r.cnt])
+        approachesCountRows.map((r) => [r.track_id, Number(r.cnt ?? 0)])
       );
       const deliverableCounts = new Map(
-        deliverablesCountRows.map((r) => [r.track_id, r.cnt])
+        deliverablesCountRows.map((r) => [r.track_id, Number(r.cnt ?? 0)])
       );
 
       const enriched = tracks.map((t) => {
@@ -512,8 +508,8 @@ export async function GET(req: NextRequest) {
           ...t,
           stagesCount: stageCounts.get(t.id) ?? 0,
           sectionsCount: sectionCounts.get(t.id) ?? 0,
-          milestonesCount: m?.total_cnt ?? 0,
-          completedMilestonesCount: m?.done_cnt ?? 0,
+          milestonesCount: Number(m?.total_cnt ?? 0),
+          completedMilestonesCount: Number(m?.done_cnt ?? 0),
           attemptsCount: attemptCounts.get(t.id) ?? 0,
           approachesCount: approachCounts.get(t.id) ?? 0,
           deliverablesCount: deliverableCounts.get(t.id) ?? 0,
@@ -686,7 +682,7 @@ export async function POST(req: NextRequest) {
         }
       }
       for (const sid of referencedIds) {
-        const found = getSubject(sid, scope);
+        const found = await getSubject(sid, scope);
         if (!found) {
           throw new EntityNotFoundError(
             `Referenced study subject (${sid}) was not found.`
@@ -694,7 +690,7 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      const db = getDb();
+      const db = await getDbClient();
       const trackId = newId();
       const ts = nowIso();
 
@@ -771,11 +767,11 @@ export async function POST(req: NextRequest) {
           ? applyPastPaperWeightBoosts(customNodes, mergedBoosts)
           : customNodes;
 
-      const clockPrefRow = db
-        .prepare(
-          "SELECT timezone FROM user_clock_preferences WHERE user_id = ? LIMIT 1"
-        )
-        .get(effectiveUserId) as { timezone?: string } | undefined;
+      const clockPrefRow =
+        (await db.queryOne<{ timezone?: string }>(
+          "SELECT timezone FROM user_clock_preferences WHERE user_id = ? LIMIT 1",
+          [effectiveUserId]
+        )) ?? undefined;
       const resolvedTimezone = resolveEffectiveTimezone(
         clockPrefRow?.timezone || "auto"
       );
@@ -835,42 +831,39 @@ export async function POST(req: NextRequest) {
         createdStageTargets: number;
       } | null = null;
 
-      const tx = db.transaction(() => {
-        db.prepare(
+      await db.transaction(async (tx) => {
+        await tx.execute(
           `INSERT INTO goal_tracks (
             id, user_id, track_type, title, objective_statement,
             target_date, daily_minutes, config_json, status, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          trackId,
-          effectiveUserId,
-          trackType,
-          title,
-          objectiveStatement,
-          targetDate,
-          dailyMinutes,
-          finalConfigJson,
-          status,
-          ts,
-          ts
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            trackId,
+            effectiveUserId,
+            trackType,
+            title,
+            objectiveStatement,
+            targetDate,
+            dailyMinutes,
+            finalConfigJson,
+            status,
+            ts,
+            ts,
+          ]
         );
 
         if (intakeUploadIds.length > 0) {
-          const linkUploadStmt = db.prepare(
-            `UPDATE blueprint_intake_uploads
+          const linkUploadSql = `UPDATE blueprint_intake_uploads
              SET track_id = ?
-             WHERE id = ? AND (track_id IS NULL OR track_id = ?)`
-          );
+             WHERE id = ? AND (track_id IS NULL OR track_id = ?)`;
           for (const uploadId of intakeUploadIds) {
-            linkUploadStmt.run(trackId, uploadId, trackId);
+            await tx.execute(linkUploadSql, [trackId, uploadId, trackId]);
           }
         }
         if (inlineIntakeResults.length > 0) {
-          const insertIntakeStmt = db.prepare(
-            `INSERT INTO blueprint_intake_uploads (
+          const insertIntakeSql = `INSERT INTO blueprint_intake_uploads (
               id, track_id, intake_kind, source_type, file_name, source_url, extracted_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-          );
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
           for (const item of inlineIntakeResults) {
             if (!item || item.intakeId) continue;
             const kind =
@@ -885,7 +878,7 @@ export async function POST(req: NextRequest) {
               item.sourceType === "url"
                 ? item.sourceType
                 : "text";
-            insertIntakeStmt.run(
+            await tx.execute(insertIntakeSql, [
               newId(),
               trackId,
               kind,
@@ -893,22 +886,20 @@ export async function POST(req: NextRequest) {
               item.fileName ?? null,
               item.sourceUrl ?? null,
               JSON.stringify(item),
-              ts
-            );
+              ts,
+            ]);
           }
         }
 
-        const upsertTrackSubject = db.prepare(
-          `INSERT INTO track_subjects (id, track_id, subject_id, role_label, weight, order_index)
+        const upsertTrackSubjectSql = `INSERT INTO track_subjects (id, track_id, subject_id, role_label, weight, order_index)
            VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT(track_id, subject_id) DO UPDATE SET
              role_label = excluded.role_label,
-             weight = excluded.weight`
-        );
+             weight = excluded.weight`;
         let linkOrderCounter = 0;
         let hasCaSubject = false;
 
-        const createOrUpdateLinkedSubject = (params: {
+        const createOrUpdateLinkedSubject = async (params: {
           mode: "create" | "link";
           existingId?: string | null;
           title?: string;
@@ -918,27 +909,29 @@ export async function POST(req: NextRequest) {
           syllabusText?: string;
           roleLabel?: string;
           weight?: number;
-        }): string | null => {
+        }): Promise<string | null> => {
           const isCa = Boolean(params.isCa);
           if (params.mode === "link" && params.existingId) {
-            const existing = getSubject(params.existingId, scope);
+            const existing = await getSubject(params.existingId, scope);
             if (!existing) {
               throw new EntityNotFoundError("Linked subject not found.");
             }
             if (isCa && existing.subject_mode !== "current_affairs") {
-              updateSubject(existing.id, { subject_mode: "current_affairs" });
+              await updateSubject(existing.id, {
+                subject_mode: "current_affairs",
+              });
             }
             if (isCa || existing.subject_mode === "current_affairs") {
               hasCaSubject = true;
             }
-            upsertTrackSubject.run(
+            await tx.execute(upsertTrackSubjectSql, [
               newId(),
               trackId,
               existing.id,
               (params.roleLabel || existing.title || "core").slice(0, 120),
               toFiniteOrNull(params.weight) ?? 1.0,
-              linkOrderCounter++
-            );
+              linkOrderCounter++,
+            ]);
             return existing.id;
           }
 
@@ -959,7 +952,7 @@ export async function POST(req: NextRequest) {
                 })
               : null;
 
-            const createdSubj = createSubject({
+            const createdSubj = await createSubject({
               title: subjTitle,
               objective: subjObj,
               domain_category: domain,
@@ -970,42 +963,35 @@ export async function POST(req: NextRequest) {
                 : null,
               user_id: scope,
             });
-            if (
-              parsedSyllabus &&
-              parsedSyllabus.parts.length > 0
-            ) {
-              seedObjectivesFromSyllabus(createdSubj.id, parsedSyllabus, {
+            if (parsedSyllabus && parsedSyllabus.parts.length > 0) {
+              await seedObjectivesFromSyllabus(createdSubj.id, parsedSyllabus, {
                 replaceExisting: true,
               });
             }
             if (isCa) {
               hasCaSubject = true;
             }
-            upsertTrackSubject.run(
+            await tx.execute(upsertTrackSubjectSql, [
               newId(),
               trackId,
               createdSubj.id,
               (params.roleLabel || subjTitle || "core").slice(0, 120),
               toFiniteOrNull(params.weight) ?? 1.0,
-              linkOrderCounter++
-            );
+              linkOrderCounter++,
+            ]);
             return createdSubj.id;
           }
           return null;
         };
 
-        const insertStage = db.prepare(
-          `INSERT INTO exam_stages (
+        const insertStageSql = `INSERT INTO exam_stages (
             id, track_id, title, stage_kind, stage_date, duration_minutes, timer_mode, gate_rules_json, order_index
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        );
-        const insertSection = db.prepare(
-          `INSERT INTO exam_sections (
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+        const insertSectionSql = `INSERT INTO exam_sections (
             id, track_id, stage_id, subject_id, title, modalities_json,
             question_count, marks_weight, section_duration_minutes,
             scoring_rules_json, is_optional, is_exempt, order_index
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        );
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
         const createdStageIds: string[] = [];
         const stageIdByKey: Record<string, string> = {};
@@ -1026,7 +1012,8 @@ export async function POST(req: NextRequest) {
           scoring_rules_json: string;
         }> = [];
 
-        stageInputs.forEach((st, sIdx) => {
+        for (let sIdx = 0; sIdx < stageInputs.length; sIdx++) {
+          const st = stageInputs[sIdx];
           const stageId = newId();
           createdStageIds.push(stageId);
           const catalogStage = effectiveCatalogEntry?.stages?.[sIdx];
@@ -1056,7 +1043,7 @@ export async function POST(req: NextRequest) {
           );
           const stageOrderIdx = toFiniteOrNull(st.order_index) ?? sIdx;
 
-          insertStage.run(
+          await tx.execute(insertStageSql, [
             stageId,
             trackId,
             stageTitle,
@@ -1065,8 +1052,8 @@ export async function POST(req: NextRequest) {
             durationMins,
             timerMode,
             gateRulesJson,
-            stageOrderIdx
-          );
+            stageOrderIdx,
+          ]);
           seededStages.push({
             id: stageId,
             title: stageTitle,
@@ -1078,13 +1065,14 @@ export async function POST(req: NextRequest) {
           });
 
           const secs = Array.isArray(st.sections) ? st.sections : [];
-          secs.forEach((sec, secIdx) => {
+          for (let secIdx = 0; secIdx < secs.length; secIdx++) {
+            const sec = secs[secIdx];
             const secTitle = (sec.title || `Section ${secIdx + 1}`).trim();
             let resolvedSubjectId: string | null = null;
 
             const map = sec.subject_mapping;
             if (map?.mode === "link" && map.existing_subject_id) {
-              resolvedSubjectId = createOrUpdateLinkedSubject({
+              resolvedSubjectId = await createOrUpdateLinkedSubject({
                 mode: "link",
                 existingId: map.existing_subject_id,
                 isCa: map.is_current_affairs,
@@ -1092,7 +1080,7 @@ export async function POST(req: NextRequest) {
                 weight: sec.marks_weight ?? 1.0,
               });
             } else if (map?.mode === "create") {
-              resolvedSubjectId = createOrUpdateLinkedSubject({
+              resolvedSubjectId = await createOrUpdateLinkedSubject({
                 mode: "create",
                 title: map.new_subject_title || secTitle,
                 objective: map.new_subject_objective,
@@ -1103,7 +1091,7 @@ export async function POST(req: NextRequest) {
                 weight: sec.marks_weight ?? 1.0,
               });
             } else if (sec.create_subject?.title) {
-              resolvedSubjectId = createOrUpdateLinkedSubject({
+              resolvedSubjectId = await createOrUpdateLinkedSubject({
                 mode: "create",
                 title: sec.create_subject.title,
                 objective: sec.create_subject.objective,
@@ -1116,7 +1104,7 @@ export async function POST(req: NextRequest) {
                 weight: sec.marks_weight ?? 1.0,
               });
             } else if (sec.subject_id) {
-              resolvedSubjectId = createOrUpdateLinkedSubject({
+              resolvedSubjectId = await createOrUpdateLinkedSubject({
                 mode: "link",
                 existingId: sec.subject_id,
                 roleLabel: secTitle,
@@ -1165,7 +1153,7 @@ export async function POST(req: NextRequest) {
 
             const sectionId = newId();
             const marksWeightVal = toFiniteOrNull(sec.marks_weight);
-            insertSection.run(
+            await tx.execute(insertSectionSql, [
               sectionId,
               trackId,
               stageId,
@@ -1178,20 +1166,20 @@ export async function POST(req: NextRequest) {
               scoringJson,
               sec.is_optional ? 1 : 0,
               sec.is_exempt ? 1 : 0,
-              toFiniteOrNull(sec.order_index) ?? secIdx
-            );
+              toFiniteOrNull(sec.order_index) ?? secIdx,
+            ]);
             seededSections.push({
               id: sectionId,
               stage_id: stageId,
               marks_weight: marksWeightVal,
               scoring_rules_json: scoringJson,
             });
-          });
-        });
+          }
+        }
 
         for (const link of linkInputs) {
           if (link.create_subject?.title) {
-            createOrUpdateLinkedSubject({
+            await createOrUpdateLinkedSubject({
               mode: "create",
               title: link.create_subject.title,
               objective: link.create_subject.objective,
@@ -1206,7 +1194,7 @@ export async function POST(req: NextRequest) {
               weight: link.weight ?? 1.0,
             });
           } else if (link.subject_id) {
-            createOrUpdateLinkedSubject({
+            await createOrUpdateLinkedSubject({
               mode: "link",
               existingId: link.subject_id,
               isCa:
@@ -1224,7 +1212,7 @@ export async function POST(req: NextRequest) {
           parsedConfigObj.includeCurrentAffairs === true &&
           !hasCaSubject
         ) {
-          createOrUpdateLinkedSubject({
+          await createOrUpdateLinkedSubject({
             mode: "create",
             title: `${title} — Current Affairs`,
             objective: `Daily temporal current affairs, issue threads, and date-range recall for ${title}.`,
@@ -1236,13 +1224,12 @@ export async function POST(req: NextRequest) {
         }
 
         if (Array.isArray(body.milestones)) {
-          const insertMilestone = db.prepare(
-            `INSERT INTO track_milestones (
+          const insertMilestoneSql = `INSERT INTO track_milestones (
               id, track_id, stage_id, title, event_date, date_end, badge_type, is_completed, order_index
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          );
-          body.milestones.forEach((m, mIdx) => {
-            if (!m?.title?.trim() || !m?.event_date?.trim()) return;
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+          for (let mIdx = 0; mIdx < body.milestones.length; mIdx++) {
+            const m = body.milestones[mIdx];
+            if (!m?.title?.trim() || !m?.event_date?.trim()) continue;
             const resolvedStageId =
               m.stage_id ??
               (typeof m.stage_index === "number" &&
@@ -1253,7 +1240,7 @@ export async function POST(req: NextRequest) {
               m.badge_type && VALID_BADGE_TYPES.has(m.badge_type)
                 ? m.badge_type
                 : "milestone";
-            insertMilestone.run(
+            await tx.execute(insertMilestoneSql, [
               newId(),
               trackId,
               resolvedStageId,
@@ -1264,20 +1251,19 @@ export async function POST(req: NextRequest) {
                 : null,
               badge,
               m.is_completed ? 1 : 0,
-              toFiniteOrNull(m.order_index) ?? mIdx
-            );
-          });
+              toFiniteOrNull(m.order_index) ?? mIdx,
+            ]);
+          }
         }
 
         if (Array.isArray(body.approaches)) {
-          const insertApproach = db.prepare(
-            `INSERT INTO research_approaches (
+          const insertApproachSql = `INSERT INTO research_approaches (
               id, track_id, title, hypothesis, methodology_markdown,
               assumptions_json, findings_markdown, status, order_index, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          );
-          body.approaches.forEach((ap, aIdx) => {
-            if (!ap?.title?.trim()) return;
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+          for (let aIdx = 0; aIdx < body.approaches.length; aIdx++) {
+            const ap = body.approaches[aIdx];
+            if (!ap?.title?.trim()) continue;
             const apStatus: ResearchApproachStatus =
               ap.status && VALID_APPROACH_STATUSES.has(ap.status)
                 ? ap.status
@@ -1286,7 +1272,7 @@ export async function POST(req: NextRequest) {
               ap.assumptions_json ?? ap.assumptions,
               []
             );
-            insertApproach.run(
+            await tx.execute(insertApproachSql, [
               newId(),
               trackId,
               ap.title.trim(),
@@ -1297,20 +1283,19 @@ export async function POST(req: NextRequest) {
               apStatus,
               toFiniteOrNull(ap.order_index) ?? aIdx,
               ts,
-              ts
-            );
-          });
+              ts,
+            ]);
+          }
         }
 
         if (Array.isArray(body.deliverables)) {
-          const insertDeliverable = db.prepare(
-            `INSERT INTO work_deliverables (
+          const insertDeliverableSql = `INSERT INTO work_deliverables (
               id, track_id, title, description, required_subject_ids_json,
               status, due_date, order_index, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          );
-          body.deliverables.forEach((del, dIdx) => {
-            if (!del?.title?.trim()) return;
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+          for (let dIdx = 0; dIdx < body.deliverables.length; dIdx++) {
+            const del = body.deliverables[dIdx];
+            if (!del?.title?.trim()) continue;
             const delStatus: WorkDeliverableStatus =
               del.status && VALID_DELIVERABLE_STATUSES.has(del.status)
                 ? del.status
@@ -1319,7 +1304,7 @@ export async function POST(req: NextRequest) {
               del.required_subject_ids_json ?? del.required_subject_ids,
               []
             );
-            insertDeliverable.run(
+            await tx.execute(insertDeliverableSql, [
               newId(),
               trackId,
               del.title.trim(),
@@ -1330,16 +1315,16 @@ export async function POST(req: NextRequest) {
                 ? del.due_date.trim()
                 : null,
               toFiniteOrNull(del.order_index) ?? dIdx,
-              ts
-            );
-          });
+              ts,
+            ]);
+          }
         }
 
         if (
           boostedCatalogEntry ||
           (Array.isArray(boostedCustomNodes) && boostedCustomNodes.length > 0)
         ) {
-          const res = hydrateCatalogSyllabusToTrack(db, {
+          const res = await hydrateCatalogSyllabusToTrack(tx, {
             trackId,
             catalogEntry: boostedCatalogEntry,
             customNodes: boostedCustomNodes,
@@ -1355,7 +1340,7 @@ export async function POST(req: NextRequest) {
         }
 
         if (trackType === "exam") {
-          seedTrackObjectiveHierarchy(db, {
+          await seedTrackObjectiveHierarchy(tx, {
             trackId,
             trackTitle: title,
             objectiveStatement,
@@ -1365,33 +1350,32 @@ export async function POST(req: NextRequest) {
             sections: seededSections,
             catalogEntry: effectiveCatalogEntry,
           });
-          seedDefaultAttemptWindows(
+          await seedDefaultAttemptWindows(
             {
               trackId,
               stages: seededStages,
             },
-            db
+            tx
           );
-          persistTrackPrepPhases(
+          await persistTrackPrepPhases(
             {
               trackId,
               stages: seededStages,
               targetDate,
             },
-            db
+            tx
           );
-          generateCadenceBlocks(
+          await generateCadenceBlocks(
             {
               trackId,
               horizon: "all",
             },
-            db
+            tx
           );
         }
       });
 
-      tx();
-      const hydrated = hydrateTrackBundle(trackId, scope);
+      const hydrated = await hydrateTrackBundle(trackId, scope);
       return NextResponse.json(
         { ...hydrated, syllabusHydrated },
         { status: 201 }

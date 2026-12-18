@@ -23,8 +23,8 @@ export async function POST(
   try {
     const { id: sessionId } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertLiveSessionOwnership(sessionId, scope);
-      const data = getLiveSessionWithTurns(sessionId);
+      await assertLiveSessionOwnership(sessionId, scope);
+      const data = await getLiveSessionWithTurns(sessionId);
     if (!data) {
       return NextResponse.json(
         { error: "Live session not found." },
@@ -49,12 +49,12 @@ export async function POST(
       )
     );
 
-    const subject = getSubject(data.session.subject_id, scope);
+    const subject = await getSubject(data.session.subject_id, scope);
     if (!subject) {
       return NextResponse.json({ error: "Subject not found." }, { status: 404 });
     }
 
-    const allChunks = listChunksBySubject(subject.id);
+    const allChunks = await listChunksBySubject(subject.id);
     const groundedChunks = allChunks.filter((c) =>
       data.session.syllabus_chunk_ids.includes(c.id)
     );
@@ -104,8 +104,8 @@ export async function POST(
         };
       }
     } else if (isTeachToMaster) {
-      const profile = getActiveOrDefaultExamProfile();
-      const node = teachNodeId ? getLearningNodeById(teachNodeId) : null;
+      const profile = await getActiveOrDefaultExamProfile();
+      const node = teachNodeId ? await getLearningNodeById(teachNodeId) : null;
       if (node) {
         teachToMasterEvaluation = await evaluateTeachToMasterSession({
           node,
@@ -156,7 +156,7 @@ export async function POST(
       });
     }
 
-    const completed = completeLiveSessionAndUpdateChunks({
+    const completed = await completeLiveSessionAndUpdateChunks({
       session_id: sessionId,
       actual_duration_sec: actualDurationSec,
       mastery_score: graded.mastery_score,

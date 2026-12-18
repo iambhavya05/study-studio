@@ -18,7 +18,7 @@ export async function GET(
   await connection();
   try {
     const { id } = await context.params;
-    return await withSubjectAccess(req, id, () => {
+    return await withSubjectAccess(req, id, async () => {
       const chunkId = req.nextUrl.searchParams.get("chunkId") || undefined;
       const rawColor = req.nextUrl.searchParams.get("color");
       let color: VibgyorColor | undefined;
@@ -32,7 +32,7 @@ export async function GET(
         color = rawColor;
       }
 
-      const highlights = listHighlights({
+      const highlights = await listHighlights({
         subjectId: id,
         chunkId,
         color,
@@ -55,7 +55,7 @@ export async function POST(
     const { id } = await context.params;
     return await withSubjectAccess(req, id, async () => {
       const body = (await req.json()) as Record<string, unknown>;
-      const highlight = createHighlight({
+      const highlight = await createHighlight({
         subject_id: id,
         chunk_id: (body.chunk_id ?? body.chunkId) as string,
         color: body.color as VibgyorColor,

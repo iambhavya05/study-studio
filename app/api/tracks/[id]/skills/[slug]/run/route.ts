@@ -26,7 +26,7 @@ export async function GET(
       );
     }
 
-    return await withTrackAccess(req, id, ({ track }) => {
+    return await withTrackAccess(req, id, async ({ track }) => {
       const scopeAll = req.nextUrl.searchParams.get("scope") === "all";
       const rawLimit = req.nextUrl.searchParams.get("limit");
       const parsedLimit = rawLimit ? Number(rawLimit) : undefined;
@@ -35,7 +35,7 @@ export async function GET(
           ? parsedLimit
           : undefined;
 
-      const data = listCoachingSkillRuns(track.id, {
+      const data = await listCoachingSkillRuns(track.id, {
         ...(scopeAll ? {} : { slug }),
         limit,
       });

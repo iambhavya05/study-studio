@@ -21,17 +21,17 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withTrackAccess(req, id, ({ track }) => {
+    return await withTrackAccess(req, id, async ({ track }) => {
       const rawStatus = req.nextUrl.searchParams.get("status")?.trim();
       const statusFilter =
         rawStatus && VALID_STATUSES.has(rawStatus as NoticeDiffStatus)
           ? (rawStatus as NoticeDiffStatus)
           : undefined;
-      const diffs = listTrackNoticeDiffs(track.id, statusFilter);
+      const diffs = await listTrackNoticeDiffs(track.id, statusFilter);
       const pendingCount = statusFilter
         ? statusFilter === "pending"
           ? diffs.length
-          : listTrackNoticeDiffs(track.id, "pending").length
+          : (await listTrackNoticeDiffs(track.id, "pending")).length
         : diffs.filter((d) => d.status === "pending").length;
       return NextResponse.json({
         trackId: track.id,
@@ -84,7 +84,7 @@ export async function POST(
         dryRun,
       });
 
-      const pendingDiffs = listTrackNoticeDiffs(track.id, "pending");
+      const pendingDiffs = await listTrackNoticeDiffs(track.id, "pending");
 
       if (includeBundle) {
         let catalogSlug: string | null = null;

@@ -11,8 +11,8 @@ export async function GET(
   try {
     await connection();
     const { id: subjectId } = await context.params;
-    return await withSubjectAccess(req, subjectId, () => {
-      const materials = listMaterialsBySubject(subjectId);
+    return await withSubjectAccess(req, subjectId, async () => {
+      const materials = await listMaterialsBySubject(subjectId);
       return NextResponse.json({ materials });
     });
   } catch (err) {

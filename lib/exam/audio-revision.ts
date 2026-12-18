@@ -1,7 +1,7 @@
-import type Database from "better-sqlite3";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { completeStructuredJson, hasConfiguredApiKey } from "@/lib/ai/provider";
-import { getDb, getSetting, newId, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
+import { getSetting, newId, nowIso } from "@/lib/db";
 import type { VibgyorColor } from "@/types/study-studio-v4";
 import {
   ERROR_BUCKET_META,
@@ -10,7 +10,7 @@ import {
   type ErrorBucket,
 } from "@/types/study-studio-v6-7";
 
-const FAST_GEMINI_MODEL = "gemini-4-hydrogen";
+const FAST_GEMINI_MODEL = "gemini-helium";
 
 const VIBGYOR_PRIORITY_RANK: Record<VibgyorColor, number> = {
   red: 0,
@@ -402,8 +402,8 @@ async function maybeRefineAudioScriptWithAi(params: {
 
   const prompt = `Polish this audio revision script into smooth spoken narration:\n\n${params.draftScript}`;
 
-  const geminiKey = (getSetting("gemini_api_key") || "").trim();
-  const configuredProvider = (getSetting("ai_provider") || "gemini").trim();
+  const geminiKey = ((await getSetting("gemini_api_key")) || "").trim();
+  const configuredProvider = ((await getSetting("ai_provider")) || "gemini").trim();
 
   if (geminiKey && configuredProvider === "gemini") {
     try {
@@ -431,7 +431,7 @@ async function maybeRefineAudioScriptWithAi(params: {
     return null;
   }
 
-  if (hasConfiguredApiKey()) {
+  if (await hasConfiguredApiKey()) {
     try {
       const raw = await completeStructuredJson({
         systemInstruction,
@@ -479,19 +479,18 @@ export async function generateWeakNodeAudioRevision(
     maxMinutes?: number;
     useAi?: boolean;
   },
-  dbOverride?: Database.Database
+  dbOverride?: DbClient
 ): Promise<AudioRevisionScript> {
-  const db = dbOverride ?? getDb();
+  const db = dbOverride ?? (await getDbClient());
   const trackId = (params.trackId || "").trim();
   if (!trackId) {
     throw new AudioRevisionError("trackId is required.", 400, "MISSING_TRACK_ID");
   }
 
-  const track = db
-    .prepare(
-      "SELECT id, title, objective_statement FROM goal_tracks WHERE id = ? LIMIT 1"
-    )
-    .get(trackId) as RawTrackRow | undefined;
+  const track = await db.queryOne<RawTrackRow>(
+    "SELECT id, title, objective_statement FROM goal_tracks WHERE id = ? LIMIT 1",
+    [trackId]
+  );
   if (!track) {
     throw new AudioRevisionError("Goal track not found.", 404, "TRACK_NOT_FOUND");
   }
@@ -499,12 +498,12 @@ export async function generateWeakNodeAudioRevision(
   const requestedSheetId = (params.redSheetId || "").trim() || null;
   let targetSheet: RawSheetRow | undefined;
   if (requestedSheetId) {
-    targetSheet = db
-      .prepare(
+    targetSheet =
+      (await db.queryOne<RawSheetRow>(
         `SELECT id, track_id, syllabus_node_id, title, markdown_content, audio_language
-         FROM red_sheets WHERE id = ? AND track_id = ? LIMIT 1`
-      )
-      .get(requestedSheetId, trackId) as RawSheetRow | undefined;
+         FROM red_sheets WHERE id = ? AND track_id = ? LIMIT 1`,
+        [requestedSheetId, trackId]
+      )) ?? undefined;
     if (!targetSheet) {
       throw new AudioRevisionError(
         "Red Sheet not found on this track.",
@@ -513,12 +512,12 @@ export async function generateWeakNodeAudioRevision(
       );
     }
   } else {
-    targetSheet = db
-      .prepare(
+    targetSheet =
+      (await db.queryOne<RawSheetRow>(
         `SELECT id, track_id, syllabus_node_id, title, markdown_content, audio_language
-         FROM red_sheets WHERE track_id = ? ORDER BY updated_at DESC LIMIT 1`
-      )
-      .get(trackId) as RawSheetRow | undefined;
+         FROM red_sheets WHERE track_id = ? ORDER BY updated_at DESC LIMIT 1`,
+        [trackId]
+      )) ?? undefined;
   }
 
   const fallbackLang: AudioRevisionLanguage =
@@ -530,14 +529,13 @@ export async function generateWeakNodeAudioRevision(
   const language = normalizeLanguage(params.language, fallbackLang);
   const maxMinutes = clampMinutes(params.maxMinutes);
 
-  const allNodes = db
-    .prepare(
-      `SELECT id, parent_id, subject_id, title, description, weight, maturity_level, order_index
-       FROM syllabus_nodes
-       WHERE track_id = ?
-       ORDER BY weight DESC, maturity_level ASC, order_index ASC`
-    )
-    .all(trackId) as RawNodeRow[];
+  const allNodes = await db.query<RawNodeRow>(
+    `SELECT id, parent_id, subject_id, title, description, weight, maturity_level, order_index
+     FROM syllabus_nodes
+     WHERE track_id = ?
+     ORDER BY weight DESC, maturity_level ASC, order_index ASC`,
+    [trackId]
+  );
 
   const parentIds = new Set(
     allNodes.map((n) => n.parent_id).filter((id): id is string => Boolean(id))
@@ -572,14 +570,14 @@ export async function generateWeakNodeAudioRevision(
   const focusNodeTitles = focusNodes.map((n) => n.title);
 
   // Gather subject & chunk scope for highlights
-  const trackSubjectRows = db
-    .prepare("SELECT subject_id FROM track_subjects WHERE track_id = ?")
-    .all(trackId) as Array<{ subject_id: string }>;
-  const sectionSubjectRows = db
-    .prepare(
-      "SELECT DISTINCT subject_id FROM exam_sections WHERE track_id = ? AND subject_id IS NOT NULL"
-    )
-    .all(trackId) as Array<{ subject_id: string }>;
+  const trackSubjectRows = await db.query<{ subject_id: string }>(
+    "SELECT subject_id FROM track_subjects WHERE track_id = ?",
+    [trackId]
+  );
+  const sectionSubjectRows = await db.query<{ subject_id: string }>(
+    "SELECT DISTINCT subject_id FROM exam_sections WHERE track_id = ? AND subject_id IS NOT NULL",
+    [trackId]
+  );
 
   const subjectIds = Array.from(
     new Set([
@@ -593,38 +591,35 @@ export async function generateWeakNodeAudioRevision(
 
   const linkedChunkIds =
     focusNodeIds.length > 0
-      ? (db
-          .prepare(
+      ? (
+          await db.query<{ target_id: string }>(
             `SELECT target_id FROM syllabus_node_links
              WHERE syllabus_node_id IN (${makePlaceholders(focusNodeIds.length)})
-               AND link_type IN ('chunk', 'video_segment')`
+               AND link_type IN ('chunk', 'video_segment')`,
+            focusNodeIds
           )
-          .all(...focusNodeIds) as Array<{ target_id: string }>).map(
-          (r) => r.target_id
-        )
+        ).map((r) => r.target_id)
       : [];
 
   const highlightMap = new Map<string, RawHighlightRow>();
   if (linkedChunkIds.length > 0) {
-    const rows = db
-      .prepare(
-        `SELECT h.id, h.color, h.exact_text, h.note, c.topic_title
-         FROM highlights h
-         LEFT JOIN chunks c ON c.id = h.chunk_id
-         WHERE h.chunk_id IN (${makePlaceholders(linkedChunkIds.length)})`
-      )
-      .all(...linkedChunkIds) as RawHighlightRow[];
+    const rows = await db.query<RawHighlightRow>(
+      `SELECT h.id, h.color, h.exact_text, h.note, c.topic_title
+       FROM highlights h
+       LEFT JOIN chunks c ON c.id = h.chunk_id
+       WHERE h.chunk_id IN (${makePlaceholders(linkedChunkIds.length)})`,
+      linkedChunkIds
+    );
     for (const r of rows) highlightMap.set(r.id, r);
   }
   if (subjectIds.length > 0) {
-    const rows = db
-      .prepare(
-        `SELECT h.id, h.color, h.exact_text, h.note, c.topic_title
-         FROM highlights h
-         LEFT JOIN chunks c ON c.id = h.chunk_id
-         WHERE h.subject_id IN (${makePlaceholders(subjectIds.length)})`
-      )
-      .all(...subjectIds) as RawHighlightRow[];
+    const rows = await db.query<RawHighlightRow>(
+      `SELECT h.id, h.color, h.exact_text, h.note, c.topic_title
+       FROM highlights h
+       LEFT JOIN chunks c ON c.id = h.chunk_id
+       WHERE h.subject_id IN (${makePlaceholders(subjectIds.length)})`,
+      subjectIds
+    );
     for (const r of rows) {
       if (!highlightMap.has(r.id)) highlightMap.set(r.id, r);
     }
@@ -636,16 +631,15 @@ export async function generateWeakNodeAudioRevision(
       (VIBGYOR_PRIORITY_RANK[b.color] ?? 99)
   );
 
-  const actions = db
-    .prepare(
-      `SELECT ca.id, ca.syllabus_node_id, ca.error_bucket, ca.root_cause_note, sn.title AS node_title
-       FROM corrective_actions ca
-       LEFT JOIN syllabus_nodes sn ON sn.id = ca.syllabus_node_id
-       WHERE ca.track_id = ? AND ca.status != 'verified_closed'
-       ORDER BY ca.created_at DESC
-       LIMIT 6`
-    )
-    .all(trackId) as RawActionRow[];
+  const actions = await db.query<RawActionRow>(
+    `SELECT ca.id, ca.syllabus_node_id, ca.error_bucket, ca.root_cause_note, sn.title AS node_title
+     FROM corrective_actions ca
+     LEFT JOIN syllabus_nodes sn ON sn.id = ca.syllabus_node_id
+     WHERE ca.track_id = ? AND ca.status != 'verified_closed'
+     ORDER BY ca.created_at DESC
+     LIMIT 6`,
+    [trackId]
+  );
 
   const prioritizedActions =
     focusNodeIds.length > 0
@@ -681,7 +675,7 @@ export async function generateWeakNodeAudioRevision(
 
   let mode: AudioRevisionScript["mode"] = "deterministic";
 
-  if (params.useAi !== false && hasConfiguredApiKey()) {
+  if (params.useAi !== false && (await hasConfiguredApiKey())) {
     const refined = await maybeRefineAudioScriptWithAi({
       draftScript: scriptText,
       language,
@@ -696,11 +690,12 @@ export async function generateWeakNodeAudioRevision(
 
   const ts = nowIso();
   if (targetSheet) {
-    db.prepare(
+    await db.execute(
       `UPDATE red_sheets
        SET audio_summary_script = ?, audio_language = ?, updated_at = ?
-       WHERE id = ? AND track_id = ?`
-    ).run(scriptText, language, ts, targetSheet.id, trackId);
+       WHERE id = ? AND track_id = ?`,
+      [scriptText, language, ts, targetSheet.id, trackId]
+    );
   }
 
   const langTitle =

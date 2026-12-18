@@ -23,9 +23,9 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertChunkOwnership(id, scope);
-      return NextResponse.json({ notes: listNotesByChunk(id) });
+    return await withUserScope(req, async ({ scope }) => {
+      await assertChunkOwnership(id, scope);
+      return NextResponse.json({ notes: await listNotesByChunk(id) });
     });
   } catch (err) {
     return errorResponse(err, 401);
@@ -39,8 +39,8 @@ export async function POST(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      const chunk = assertChunkOwnership(id, scope);
-      const subject = getSubject(chunk.subject_id, scope);
+      const chunk = await assertChunkOwnership(id, scope);
+      const subject = await getSubject(chunk.subject_id, scope);
       if (!subject) {
         return NextResponse.json({ error: "Subject not found." }, { status: 404 });
       }
@@ -88,7 +88,7 @@ export async function POST(
       );
 
       try {
-        const note = createNote({
+        const note = await createNote({
           subject_id: chunk.subject_id,
           chunk_id: id,
           note_type: "handwritten_image",
@@ -123,7 +123,7 @@ export async function POST(
         subjectObjective: subject.objective,
         domain: subject.domain_category,
       });
-      const note = createNote({
+      const note = await createNote({
         subject_id: chunk.subject_id,
         chunk_id: id,
         note_type: "ai_generated",
@@ -132,7 +132,7 @@ export async function POST(
       return NextResponse.json({ note }, { status: 201 });
     }
 
-    const note = createNote({
+    const note = await createNote({
       subject_id: chunk.subject_id,
       chunk_id: id,
       note_type: "manual",

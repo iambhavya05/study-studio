@@ -24,7 +24,7 @@ export async function GET(
     const { filename } = await context.params;
     const safeName = path.basename(filename);
     return await withUserScope(req, async ({ scope }) => {
-      assertAudioFileOwnership(safeName, scope);
+      await assertAudioFileOwnership(safeName, scope);
       const root = path.resolve(AUDIO_DIR);
       const abs = path.resolve(root, safeName);
 

@@ -1,4 +1,6 @@
-import { getDb, LOCAL_GUEST_USER_ID, newId, nowIso } from "@/lib/db";
+import { LOCAL_GUEST_USER_ID, newId, nowIso } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
+import { sqlGroupConcat } from "@/lib/db/dialect";
 import type { ChunkStatus } from "@/lib/types";
 import type {
   CaDaySummary,
@@ -558,34 +560,32 @@ export type CaEntryWithSourceMeta = CaEntry & {
   coverage_type?: string;
 };
 
-export function listCaSources(
+export async function listCaSources(
   subjectId: string,
   userId?: string | null
-): CaSource[] {
-  const db = getDb();
+): Promise<CaSource[]> {
+  const db = await getDbClient();
   if (userId) {
-    return db
-      .prepare(
-        `SELECT * FROM ca_sources
-         WHERE subject_id = ? AND user_id = ?
-         ORDER BY edition_date DESC, created_at DESC`
-      )
-      .all(subjectId, userId) as CaSource[];
-  }
-  return db
-    .prepare(
+    return db.query<CaSource>(
       `SELECT * FROM ca_sources
+         WHERE subject_id = ? AND user_id = ?
+         ORDER BY edition_date DESC, created_at DESC`,
+      [subjectId, userId]
+    );
+  }
+  return db.query<CaSource>(
+    `SELECT * FROM ca_sources
        WHERE subject_id = ?
-       ORDER BY edition_date DESC, created_at DESC`
-    )
-    .all(subjectId) as CaSource[];
+       ORDER BY edition_date DESC, created_at DESC`,
+    [subjectId]
+  );
 }
 
-export function listCaEntries(
+export async function listCaEntries(
   subjectId: string,
   filters: CaEntryFilters = {}
-): CaEntryWithSourceMeta[] {
-  const db = getDb();
+): Promise<CaEntryWithSourceMeta[]> {
+  const db = await getDbClient();
   const clauses: string[] = ["e.subject_id = ?"];
   const params: unknown[] = [subjectId];
 
@@ -654,72 +654,79 @@ export function listCaEntries(
     params.push(q, q, q);
   }
 
-  return db
-    .prepare(
-      `SELECT e.*,
+  return db.query<CaEntryWithSourceMeta>(
+    `SELECT e.*,
               cs.language AS source_language,
               cs.source_format AS source_format,
               cs.coverage_type AS coverage_type
        FROM ca_entries e
        JOIN ca_sources cs ON cs.id = e.ca_source_id
        WHERE ${clauses.join(" AND ")}
-       ORDER BY e.event_date DESC, e.created_at DESC`
-    )
-    .all(...params) as CaEntryWithSourceMeta[];
+       ORDER BY e.event_date DESC, e.created_at DESC`,
+    params
+  );
 }
 
-export function getCaEntry(entryId: string): CaEntryWithSourceMeta | null {
-  const row = getDb()
-    .prepare(
+export async function getCaEntry(
+  entryId: string
+): Promise<CaEntryWithSourceMeta | null> {
+  const db = await getDbClient();
+  const row =
+    (await db.queryOne<CaEntryWithSourceMeta>(
       `SELECT e.*,
               cs.language AS source_language,
               cs.source_format AS source_format,
               cs.coverage_type AS coverage_type
        FROM ca_entries e
        JOIN ca_sources cs ON cs.id = e.ca_source_id
-       WHERE e.id = ?`
-    )
-    .get(entryId) as CaEntryWithSourceMeta | undefined;
+       WHERE e.id = ?`,
+      [entryId]
+    )) ?? undefined;
   return row ?? null;
 }
 
-export function recomputeIssueThreadStats(threadId: string): CaIssueThread | null {
-  const db = getDb();
-  const thread = db
-    .prepare("SELECT * FROM ca_issue_threads WHERE id = ?")
-    .get(threadId) as CaIssueThread | undefined;
+export async function recomputeIssueThreadStats(
+  threadId: string
+): Promise<CaIssueThread | null> {
+  const db = await getDbClient();
+  const thread =
+    (await db.queryOne<CaIssueThread>(
+      "SELECT * FROM ca_issue_threads WHERE id = ?",
+      [threadId]
+    )) ?? undefined;
   if (!thread) return null;
 
-  const stats = db
-    .prepare(
-      `SELECT COUNT(*) AS cnt,
+  const stats = await db.queryOne<{
+    cnt: number | string;
+    min_date: string | null;
+    max_date: string | null;
+  }>(
+    `SELECT COUNT(*) AS cnt,
               MIN(event_date) AS min_date,
               MAX(event_date) AS max_date
        FROM ca_entries
-       WHERE issue_thread_id = ?`
-    )
-    .get(threadId) as {
-    cnt: number;
-    min_date: string | null;
-    max_date: string | null;
-  };
+       WHERE issue_thread_id = ?`,
+    [threadId]
+  );
 
   const cnt = Number(stats?.cnt ?? 0);
-  if (cnt <= 0 || !stats.min_date || !stats.max_date) {
-    db.prepare("DELETE FROM ca_issue_threads WHERE id = ?").run(threadId);
+  if (cnt <= 0 || !stats?.min_date || !stats?.max_date) {
+    await db.execute("DELETE FROM ca_issue_threads WHERE id = ?", [threadId]);
     return null;
   }
 
   const ts = nowIso();
-  db.prepare(
+  await db.execute(
     `UPDATE ca_issue_threads
      SET first_date = ?, latest_date = ?, entry_count = ?, updated_at = ?
-     WHERE id = ?`
-  ).run(stats.min_date, stats.max_date, cnt, ts, threadId);
+     WHERE id = ?`,
+    [stats.min_date, stats.max_date, cnt, ts, threadId]
+  );
 
-  return db
-    .prepare("SELECT * FROM ca_issue_threads WHERE id = ?")
-    .get(threadId) as CaIssueThread;
+  return (await db.queryOne<CaIssueThread>(
+    "SELECT * FROM ca_issue_threads WHERE id = ?",
+    [threadId]
+  ))!;
 }
 
 /**
@@ -727,7 +734,7 @@ export function recomputeIssueThreadStats(threadId: string): CaIssueThread | nul
  * same subject using normalized headline + key-fact topic tokens and theme, or
  * creates a new thread if no existing continuing thread matches.
  */
-export function linkEntryToIssueThread(params: {
+export async function linkEntryToIssueThread(params: {
   subjectId: string;
   userId?: string | null;
   headline: string;
@@ -735,8 +742,8 @@ export function linkEntryToIssueThread(params: {
   eventDate: string;
   keyFacts?: string[];
   summaryMarkdown?: string;
-}): CaIssueThread {
-  const db = getDb();
+}): Promise<CaIssueThread> {
+  const db = await getDbClient();
   const effectiveUserId = params.userId?.trim() || LOCAL_GUEST_USER_ID;
   const entryTokens = extractTopicTokens(
     [
@@ -745,19 +752,18 @@ export function linkEntryToIssueThread(params: {
     ].join(" ")
   );
 
-  const existingThreads = db
-    .prepare(
-      `SELECT t.*,
-              (SELECT GROUP_CONCAT(e.headline, ' | ')
+  const existingThreads = await db.query<
+    CaIssueThread & { entry_headlines?: string | null }
+  >(
+    `SELECT t.*,
+              (SELECT ${sqlGroupConcat("e.headline", "' | '", db.dialect)}
                FROM ca_entries e
                WHERE e.issue_thread_id = t.id) AS entry_headlines
        FROM ca_issue_threads t
        WHERE t.subject_id = ?
-       ORDER BY t.latest_date DESC, t.entry_count DESC`
-    )
-    .all(params.subjectId) as Array<
-    CaIssueThread & { entry_headlines?: string | null }
-  >;
+       ORDER BY t.latest_date DESC, t.entry_count DESC`,
+    [params.subjectId]
+  );
 
   let bestThread: CaIssueThread | null = null;
   let bestScore = 0;
@@ -794,40 +800,44 @@ export function linkEntryToIssueThread(params: {
         ? params.eventDate
         : bestThread.latest_date;
 
-    db.prepare(
+    await db.execute(
       `UPDATE ca_issue_threads
        SET first_date = ?, latest_date = ?, entry_count = entry_count + 1, updated_at = ?
-       WHERE id = ?`
-    ).run(nextFirst, nextLatest, ts, bestThread.id);
+       WHERE id = ?`,
+      [nextFirst, nextLatest, ts, bestThread.id]
+    );
 
-    return db
-      .prepare("SELECT * FROM ca_issue_threads WHERE id = ?")
-      .get(bestThread.id) as CaIssueThread;
+    return (await db.queryOne<CaIssueThread>(
+      "SELECT * FROM ca_issue_threads WHERE id = ?",
+      [bestThread.id]
+    ))!;
   }
 
   const id = newId();
   const title = deriveThreadTitleFromHeadline(params.headline, params.theme);
-  db.prepare(
+  await db.execute(
     `INSERT INTO ca_issue_threads (
       id, user_id, subject_id, title, theme, first_date, latest_date, entry_count, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
-  ).run(
-    id,
-    effectiveUserId,
-    params.subjectId,
-    title,
-    params.theme,
-    params.eventDate,
-    params.eventDate,
-    ts
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+    [
+      id,
+      effectiveUserId,
+      params.subjectId,
+      title,
+      params.theme,
+      params.eventDate,
+      params.eventDate,
+      ts,
+    ]
   );
 
-  return db
-    .prepare("SELECT * FROM ca_issue_threads WHERE id = ?")
-    .get(id) as CaIssueThread;
+  return (await db.queryOne<CaIssueThread>(
+    "SELECT * FROM ca_issue_threads WHERE id = ?",
+    [id]
+  ))!;
 }
 
-export function updateCaEntry(
+export async function updateCaEntry(
   entryId: string,
   patch: {
     status?: CaEntryStatus;
@@ -841,11 +851,11 @@ export function updateCaEntry(
     issue_thread_id?: string | null;
     last_tested_at?: string | null;
   }
-): CaEntryWithSourceMeta | null {
-  const existing = getCaEntry(entryId);
+): Promise<CaEntryWithSourceMeta | null> {
+  const existing = await getCaEntry(entryId);
   if (!existing) return null;
 
-  const db = getDb();
+  const db = await getDbClient();
   const ts = nowIso();
   const nextStatus =
     patch.status && isValidCaStatus(patch.status)
@@ -888,70 +898,73 @@ export function updateCaEntry(
       ? patch.last_tested_at
       : existing.last_tested_at;
 
-  const tx = db.transaction(() => {
-    db.prepare(
+  await db.transaction(async (tx) => {
+    await tx.execute(
       `UPDATE ca_entries
        SET headline = ?, theme = ?, relevance = ?, status = ?, summary_markdown = ?,
            key_facts_json = ?, event_date = ?, publication_name = ?,
            issue_thread_id = ?, last_tested_at = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(
-      nextHeadline,
-      nextTheme,
-      nextRelevance,
-      nextStatus,
-      nextSummary,
-      nextKeyFacts,
-      nextEventDate,
-      nextPublication,
-      nextThreadId,
-      nextTestedAt,
-      ts,
-      entryId
+       WHERE id = ?`,
+      [
+        nextHeadline,
+        nextTheme,
+        nextRelevance,
+        nextStatus,
+        nextSummary,
+        nextKeyFacts,
+        nextEventDate,
+        nextPublication,
+        nextThreadId,
+        nextTestedAt,
+        ts,
+        entryId,
+      ]
     );
 
     if (patch.status !== undefined && existing.chunk_id) {
-      db.prepare(
-        "UPDATE chunks SET status = ?, last_read_at = COALESCE(last_read_at, ?) WHERE id = ?"
-      ).run(CA_TO_CHUNK_STATUS[nextStatus], ts, existing.chunk_id);
+      await tx.execute(
+        "UPDATE chunks SET status = ?, last_read_at = COALESCE(last_read_at, ?) WHERE id = ?",
+        [CA_TO_CHUNK_STATUS[nextStatus], ts, existing.chunk_id]
+      );
     }
   });
-  tx();
 
   if (
     existing.issue_thread_id &&
     (existing.issue_thread_id !== nextThreadId ||
       existing.event_date !== nextEventDate)
   ) {
-    recomputeIssueThreadStats(existing.issue_thread_id);
+    await recomputeIssueThreadStats(existing.issue_thread_id);
   }
   if (nextThreadId) {
-    recomputeIssueThreadStats(nextThreadId);
+    await recomputeIssueThreadStats(nextThreadId);
   }
 
   return getCaEntry(entryId);
 }
 
-export function deleteCaEntry(entryId: string): boolean {
-  const existing = getCaEntry(entryId);
+export async function deleteCaEntry(entryId: string): Promise<boolean> {
+  const existing = await getCaEntry(entryId);
   if (!existing) return false;
 
-  const db = getDb();
-  const tx = db.transaction(() => {
-    const res = db.prepare("DELETE FROM ca_entries WHERE id = ?").run(entryId);
+  const db = await getDbClient();
+  const deleted = await db.transaction(async (tx) => {
+    const res = await tx.execute("DELETE FROM ca_entries WHERE id = ?", [
+      entryId,
+    ]);
     if (res.changes > 0) {
-      db.prepare(
+      await tx.execute(
         `UPDATE ca_sources
          SET entry_count = (SELECT COUNT(*) FROM ca_entries WHERE ca_source_id = ca_sources.id)
-         WHERE id = ?`
-      ).run(existing.ca_source_id);
+         WHERE id = ?`,
+        [existing.ca_source_id]
+      );
     }
     return res.changes > 0;
   });
 
-  const deleted = tx();
   if (deleted && existing.issue_thread_id) {
-    recomputeIssueThreadStats(existing.issue_thread_id);
+    await recomputeIssueThreadStats(existing.issue_thread_id);
   }
   return deleted;
 }
@@ -960,11 +973,11 @@ export interface CaIssueThreadWithEntries extends CaIssueThread {
   entries: CaEntryWithSourceMeta[];
 }
 
-export function listCaIssueThreads(
+export async function listCaIssueThreads(
   subjectId: string,
   options?: { theme?: string; minEntries?: number; userId?: string | null }
-): CaIssueThreadWithEntries[] {
-  const db = getDb();
+): Promise<CaIssueThreadWithEntries[]> {
+  const db = await getDbClient();
   const clauses: string[] = ["subject_id = ?"];
   const params: unknown[] = [subjectId];
 
@@ -977,17 +990,16 @@ export function listCaIssueThreads(
     params.push(options.theme.trim());
   }
 
-  const threads = db
-    .prepare(
-      `SELECT * FROM ca_issue_threads
+  const threads = await db.query<CaIssueThread>(
+    `SELECT * FROM ca_issue_threads
        WHERE ${clauses.join(" AND ")}
-       ORDER BY (CASE WHEN entry_count > 1 THEN 0 ELSE 1 END) ASC, latest_date DESC, entry_count DESC`
-    )
-    .all(...params) as CaIssueThread[];
+       ORDER BY (CASE WHEN entry_count > 1 THEN 0 ELSE 1 END) ASC, latest_date DESC, entry_count DESC`,
+    params
+  );
 
   if (threads.length === 0) return [];
 
-  const allEntries = listCaEntries(subjectId, {
+  const allEntries = await listCaEntries(subjectId, {
     userId: options?.userId,
   });
   const byThread = new Map<string, CaEntryWithSourceMeta[]>();
@@ -1041,7 +1053,7 @@ export interface CaCalendarResponse {
   latestEntryDate: string | null;
 }
 
-export function getCaCalendarData(
+export async function getCaCalendarData(
   subjectId: string,
   opts: {
     month?: string;
@@ -1054,9 +1066,9 @@ export function getCaCalendarData(
     status?: CaEntryStatus;
     userId?: string | null;
   } = {}
-): CaCalendarResponse {
-  const allEntries = listCaEntries(subjectId, { userId: opts.userId });
-  const sources = listCaSources(subjectId, opts.userId);
+): Promise<CaCalendarResponse> {
+  const allEntries = await listCaEntries(subjectId, { userId: opts.userId });
+  const sources = await listCaSources(subjectId, opts.userId);
 
   const pubSet = new Set<string>();
   const langSet = new Set<string>();
@@ -1074,7 +1086,7 @@ export function getCaCalendarData(
     }
   }
 
-  const filteredEntries = listCaEntries(subjectId, {
+  const filteredEntries = await listCaEntries(subjectId, {
     userId: opts.userId,
     publication: opts.publication,
     language: opts.language,

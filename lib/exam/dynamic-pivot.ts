@@ -1,5 +1,5 @@
-import type Database from "better-sqlite3";
-import { getDb, newId, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
+import { newId, nowIso } from "@/lib/db";
 import {
   createObjectiveRevision,
   listTrackObjectiveHierarchy,
@@ -180,32 +180,34 @@ function safeParseJsonObject(
   }
 }
 
-function loadTrackOrThrow(db: Database.Database, trackId: string): GoalTrackRow {
+async function loadTrackOrThrow(db: DbClient, trackId: string): Promise<GoalTrackRow> {
   const trimmed = typeof trackId === "string" ? trackId.trim() : "";
   if (!trimmed) {
     throw new DynamicPivotError("trackId is required.", 400, "MISSING_TRACK_ID");
   }
-  const row = db
-    .prepare("SELECT * FROM goal_tracks WHERE id = ?")
-    .get(trimmed) as GoalTrackRow | undefined;
+  const row = await db.queryOne<GoalTrackRow>(
+    "SELECT * FROM goal_tracks WHERE id = ?",
+    [trimmed]
+  );
   if (!row) {
     throw new DynamicPivotError("Goal track not found.", 404, "TRACK_NOT_FOUND");
   }
   return row;
 }
 
-function hydrateCadenceBlocks(
-  db: Database.Database,
+async function hydrateCadenceBlocks(
+  db: DbClient,
   rows: RawCadenceBlockRow[],
   nodeTitleById?: Map<string, string>
-): CadenceBlock[] {
+): Promise<CadenceBlock[]> {
   if (rows.length === 0) return [];
   let titlesMap = nodeTitleById;
   if (!titlesMap) {
     const trackId = rows[0].track_id;
-    const nodeRows = db
-      .prepare("SELECT id, title FROM syllabus_nodes WHERE track_id = ?")
-      .all(trackId) as Array<{ id: string; title: string }>;
+    const nodeRows = await db.query<{ id: string; title: string }>(
+      "SELECT id, title FROM syllabus_nodes WHERE track_id = ?",
+      [trackId]
+    );
     titlesMap = new Map(nodeRows.map((n) => [n.id, n.title]));
   }
 
@@ -222,20 +224,19 @@ function hydrateCadenceBlocks(
   });
 }
 
-function getLeafSyllabusNodes(
-  db: Database.Database,
+async function getLeafSyllabusNodes(
+  db: DbClient,
   trackId: string,
   openRiskNodeIds: Set<string>
-): { allNodes: SyllabusNodeRow[]; leaves: ScoredLeafNode[] } {
-  const allNodes = db
-    .prepare(
-      `SELECT id, track_id, subject_id, parent_id, title, node_kind,
-              weight, estimated_minutes, order_index, source_count, maturity_level
-       FROM syllabus_nodes
-       WHERE track_id = ?
-       ORDER BY order_index ASC, title ASC`
-    )
-    .all(trackId) as SyllabusNodeRow[];
+): Promise<{ allNodes: SyllabusNodeRow[]; leaves: ScoredLeafNode[] }> {
+  const allNodes = await db.query<SyllabusNodeRow>(
+    `SELECT id, track_id, subject_id, parent_id, title, node_kind,
+            weight, estimated_minutes, order_index, source_count, maturity_level
+     FROM syllabus_nodes
+     WHERE track_id = ?
+     ORDER BY order_index ASC, title ASC`,
+    [trackId]
+  );
 
   const parentIds = new Set<string>();
   for (const node of allNodes) {
@@ -264,14 +265,14 @@ function getLeafSyllabusNodes(
   return { allNodes, leaves };
 }
 
-function computeOverallMarginEstimate(
-  db: Database.Database,
+async function computeOverallMarginEstimate(
+  db: DbClient,
   trackId: string,
   stages: ExamStageRow[],
   sections: ExamSectionRow[],
   leaves: ScoredLeafNode[],
-  hierarchy: ReturnType<typeof listTrackObjectiveHierarchy>
-): number | null {
+  hierarchy: Awaited<ReturnType<typeof listTrackObjectiveHierarchy>>
+): Promise<number | null> {
   const rootObjective =
     hierarchy.find((o) => o.parent_objective_id === null) ?? hierarchy[0] ?? null;
 
@@ -285,14 +286,13 @@ function computeOverallMarginEstimate(
     if (obj.stage_id) stageObjByStageId.set(obj.stage_id, obj);
   }
 
-  const stageTargetRows = db
-    .prepare(
-      `SELECT snt.stage_id, snt.syllabus_node_id, snt.stage_maturity_level
-       FROM stage_node_targets snt
-       JOIN syllabus_nodes sn ON sn.id = snt.syllabus_node_id
-       WHERE sn.track_id = ?`
-    )
-    .all(trackId) as StageNodeTargetRow[];
+  const stageTargetRows = await db.query<StageNodeTargetRow>(
+    `SELECT snt.stage_id, snt.syllabus_node_id, snt.stage_maturity_level
+     FROM stage_node_targets snt
+     JOIN syllabus_nodes sn ON sn.id = snt.syllabus_node_id
+     WHERE sn.track_id = ?`,
+    [trackId]
+  );
 
   const stageMaturityLookup = new Map<string, number>();
   for (const row of stageTargetRows) {
@@ -302,14 +302,13 @@ function computeOverallMarginEstimate(
     );
   }
 
-  const attempts = db
-    .prepare(
-      `SELECT id, stage_id, raw_score, scaled_score, max_score, created_at
-       FROM exam_mock_attempts
-       WHERE track_id = ?
-       ORDER BY created_at DESC`
-    )
-    .all(trackId) as MockAttemptRow[];
+  const attempts = await db.query<MockAttemptRow>(
+    `SELECT id, stage_id, raw_score, scaled_score, max_score, created_at
+     FROM exam_mock_attempts
+     WHERE track_id = ?
+     ORDER BY created_at DESC`,
+    [trackId]
+  );
 
   const totalLeafWeight = leaves.reduce((acc, n) => acc + n.weight, 0);
 
@@ -474,52 +473,45 @@ function computeOverallMarginEstimate(
  * (`pending` or `in_progress`) from prior dates into `'rolled_over'` and appends
  * condensed buffer blocks into the current week while preserving user momentum.
  */
-export function runDailyMicroCalibration(
+export async function runDailyMicroCalibration(
   trackId: string,
   asOfDate?: string
-): { rolledOverCount: number; adjustedBlocks: CadenceBlock[] } {
-  const db = getDb();
-  loadTrackOrThrow(db, trackId);
+): Promise<{ rolledOverCount: number; adjustedBlocks: CadenceBlock[] }> {
+  const db = await getDbClient();
+  await loadTrackOrThrow(db, trackId);
   const today = resolveAsOfDate(asOfDate);
 
-  const overdueRows = db
-    .prepare(
-      `SELECT *
-       FROM cadence_blocks
-       WHERE track_id = ?
-         AND horizon = 'daily'
-         AND status IN ('pending', 'in_progress')
-         AND scheduled_date < ?
-       ORDER BY scheduled_date ASC, planned_minutes DESC`
-    )
-    .all(trackId, today) as RawCadenceBlockRow[];
+  const overdueRows = await db.query<RawCadenceBlockRow>(
+    `SELECT *
+     FROM cadence_blocks
+     WHERE track_id = ?
+       AND horizon = 'daily'
+       AND status IN ('pending', 'in_progress')
+       AND scheduled_date < ?
+     ORDER BY scheduled_date ASC, planned_minutes DESC`,
+    [trackId, today]
+  );
 
   if (overdueRows.length === 0) {
     return { rolledOverCount: 0, adjustedBlocks: [] };
   }
 
-  const nodeRows = db
-    .prepare("SELECT id, title FROM syllabus_nodes WHERE track_id = ?")
-    .all(trackId) as Array<{ id: string; title: string }>;
+  const nodeRows = await db.query<{ id: string; title: string }>(
+    "SELECT id, title FROM syllabus_nodes WHERE track_id = ?",
+    [trackId]
+  );
   const nodeTitleById = new Map(nodeRows.map((n) => [n.id, n.title]));
 
-  const tx = db.transaction((): {
-    rolledOverCount: number;
-    adjustedBlocks: CadenceBlock[];
-  } => {
-    const markRolledOver = db.prepare(
-      `UPDATE cadence_blocks
+  return db.transaction(async (tx) => {
+    const markRolledOverSql = `UPDATE cadence_blocks
        SET status = 'rolled_over', yield_delta_json = ?
-       WHERE id = ? AND status IN ('pending', 'in_progress')`
-    );
+       WHERE id = ? AND status IN ('pending', 'in_progress')`;
 
-    const insertBuffer = db.prepare(
-      `INSERT INTO cadence_blocks (
+    const insertBufferSql = `INSERT INTO cadence_blocks (
         id, track_id, objective_id, horizon, block_kind, effort_bucket,
         scheduled_date, planned_minutes, actual_minutes, syllabus_node_ids_json,
         status, yield_delta_json, completed_at
-      ) VALUES (?, ?, ?, 'daily', ?, ?, ?, ?, 0, ?, 'pending', ?, NULL)`
-    );
+      ) VALUES (?, ?, ?, 'daily', ?, ?, ?, ?, 0, ?, 'pending', ?, NULL)`;
 
     let rolledOverCount = 0;
     const groupedByKey = new Map<
@@ -541,7 +533,10 @@ export function runDailyMicroCalibration(
         rolledOverOn: today,
         originalScheduledDate: row.scheduled_date,
       };
-      const upd = markRolledOver.run(JSON.stringify(nextYield), row.id);
+      const upd = await tx.execute(markRolledOverSql, [
+        JSON.stringify(nextYield),
+        row.id,
+      ]);
       if (upd.changes === 0) continue;
       rolledOverCount += 1;
 
@@ -572,7 +567,8 @@ export function runDailyMicroCalibration(
 
     const createdBufferRows: RawCadenceBlockRow[] = [];
     const groups = Array.from(groupedByKey.values());
-    groups.forEach((group, idx) => {
+    for (let idx = 0; idx < groups.length; idx += 1) {
+      const group = groups[idx];
       // Condense backlog by 30% (keeping 70% momentum workload) and cap each buffer block safely
       const condensedMinutes = clampMinutes(
         Math.round(group.remainingMinutes * 0.7),
@@ -591,7 +587,7 @@ export function runDailyMicroCalibration(
         condensedMinutes,
       });
 
-      insertBuffer.run(
+      await tx.execute(insertBufferSql, [
         bufferId,
         trackId,
         group.objectiveId,
@@ -600,8 +596,8 @@ export function runDailyMicroCalibration(
         scheduledDate,
         condensedMinutes,
         nodeIdsJson,
-        yieldJson
-      );
+        yieldJson,
+      ]);
 
       createdBufferRows.push({
         id: bufferId,
@@ -618,22 +614,20 @@ export function runDailyMicroCalibration(
         yield_delta_json: yieldJson,
         completed_at: null,
       });
-    });
+    }
 
     return {
       rolledOverCount,
-      adjustedBlocks: hydrateCadenceBlocks(db, createdBufferRows, nodeTitleById),
+      adjustedBlocks: await hydrateCadenceBlocks(tx, createdBufferRows, nodeTitleById),
     };
   });
-
-  return tx();
 }
 
-function buildPivotAnalysis(
-  db: Database.Database,
+async function buildPivotAnalysis(
+  db: DbClient,
   trackId: string,
   opts?: { triggerReason?: string; asOfDate?: string }
-): {
+): Promise<{
   track: GoalTrackRow;
   today: string;
   bundle: PivotProposalBundle;
@@ -651,11 +645,11 @@ function buildPivotAnalysis(
   currentWeekdayMin: number;
   currentWeekendMin: number;
   currentTargetDate: string;
-} {
-  const track = loadTrackOrThrow(db, trackId);
+}> {
+  const track = await loadTrackOrThrow(db, trackId);
   const today = resolveAsOfDate(opts?.asOfDate);
 
-  const hierarchy = listTrackObjectiveHierarchy(trackId, db);
+  const hierarchy = await listTrackObjectiveHierarchy(trackId, db);
   const rootObjective =
     hierarchy.find((o) => o.parent_objective_id === null) ?? hierarchy[0] ?? null;
 
@@ -673,18 +667,19 @@ function buildPivotAnalysis(
     track.target_date ??
     addDaysIso(today, 180);
 
-  const stages = db
-    .prepare("SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC")
-    .all(trackId) as ExamStageRow[];
-  const sections = db
-    .prepare("SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC")
-    .all(trackId) as ExamSectionRow[];
+  const stages = await db.query<ExamStageRow>(
+    "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
+  const sections = await db.query<ExamSectionRow>(
+    "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
 
-  const openRisks = db
-    .prepare(
-      "SELECT * FROM critical_risks WHERE track_id = ? AND status = 'open' ORDER BY detected_at DESC"
-    )
-    .all(trackId) as CriticalRiskItem[];
+  const openRisks = await db.query<CriticalRiskItem>(
+    "SELECT * FROM critical_risks WHERE track_id = ? AND status = 'open' ORDER BY detected_at DESC",
+    [trackId]
+  );
   const openRiskNodeIds = new Set(
     openRisks
       .map((r) => r.syllabus_node_id)
@@ -696,7 +691,7 @@ function buildPivotAnalysis(
       .filter((id): id is string => typeof id === "string" && id.length > 0)
   );
 
-  const { allNodes, leaves } = getLeafSyllabusNodes(
+  const { allNodes, leaves } = await getLeafSyllabusNodes(
     db,
     trackId,
     openRiskNodeIds
@@ -706,16 +701,15 @@ function buildPivotAnalysis(
 
   // Weekly block completion telemetry (7-day window ending asOfDate, excluding double-counted micro-buffers)
   const weekStart = addDaysIso(today, -6);
-  const recentBlocks = db
-    .prepare(
-      `SELECT *
-       FROM cadence_blocks
-       WHERE track_id = ?
-         AND horizon IN ('daily', 'weekly')
-         AND scheduled_date >= ?
-         AND scheduled_date <= ?`
-    )
-    .all(trackId, weekStart, today) as RawCadenceBlockRow[];
+  const recentBlocks = await db.query<RawCadenceBlockRow>(
+    `SELECT *
+     FROM cadence_blocks
+     WHERE track_id = ?
+       AND horizon IN ('daily', 'weekly')
+       AND scheduled_date >= ?
+       AND scheduled_date <= ?`,
+    [trackId, weekStart, today]
+  );
 
   const adherenceBlocks = recentBlocks.filter((b) => {
     const meta = safeParseJsonObject(b.yield_delta_json);
@@ -730,16 +724,15 @@ function buildPivotAnalysis(
     weeklyCompletionRate =
       Math.round((completedCount / adherenceBlocks.length) * 10000) / 10000;
   } else {
-    const pastBlocks = db
-      .prepare(
-        `SELECT status, yield_delta_json
-         FROM cadence_blocks
-         WHERE track_id = ? AND scheduled_date <= ?`
-      )
-      .all(trackId, today) as Array<{
+    const pastBlocks = await db.query<{
       status: CadenceBlockStatus;
       yield_delta_json: string;
-    }>;
+    }>(
+      `SELECT status, yield_delta_json
+       FROM cadence_blocks
+       WHERE track_id = ? AND scheduled_date <= ?`,
+      [trackId, today]
+    );
     const pastFiltered = pastBlocks.filter(
       (b) => safeParseJsonObject(b.yield_delta_json).isMicroBuffer !== true
     );
@@ -750,21 +743,19 @@ function buildPivotAnalysis(
     }
   }
 
-  const rolledOverRow = db
-    .prepare(
-      "SELECT COUNT(*) AS cnt FROM cadence_blocks WHERE track_id = ? AND status = 'rolled_over'"
-    )
-    .get(trackId) as { cnt: number };
+  const rolledOverRow = (await db.queryOne<{ cnt: number }>(
+    "SELECT COUNT(*) AS cnt FROM cadence_blocks WHERE track_id = ? AND status = 'rolled_over'",
+    [trackId]
+  ))!;
   const rolledOverCount = Number(rolledOverRow.cnt ?? 0);
 
-  const noticeDiffRow = db
-    .prepare(
-      "SELECT COUNT(*) AS cnt FROM official_notice_diffs WHERE track_id = ? AND status = 'pending'"
-    )
-    .get(trackId) as { cnt: number };
+  const noticeDiffRow = (await db.queryOne<{ cnt: number }>(
+    "SELECT COUNT(*) AS cnt FROM official_notice_diffs WHERE track_id = ? AND status = 'pending'",
+    [trackId]
+  ))!;
   const pendingNoticeDiffCount = Number(noticeDiffRow.cnt ?? 0);
 
-  const overallMargin = computeOverallMarginEstimate(
+  const overallMargin = await computeOverallMarginEstimate(
     db,
     trackId,
     stages,
@@ -867,16 +858,14 @@ function buildPivotAnalysis(
   // Identify qualifying stage nodes if a stage has an open risk
   const qualifyingStageNodeIds = new Set<string>();
   if (openRiskStageIds.size > 0) {
-    const placeholders = Array.from(openRiskStageIds).map(() => "?").join(", ");
-    const rows = db
-      .prepare(
-        `SELECT DISTINCT syllabus_node_id
-         FROM stage_node_targets
-         WHERE stage_id IN (${placeholders})`
-      )
-      .all(...Array.from(openRiskStageIds)) as Array<{
-      syllabus_node_id: string;
-    }>;
+    const stageIds = Array.from(openRiskStageIds);
+    const placeholders = stageIds.map(() => "?").join(", ");
+    const rows = await db.query<{ syllabus_node_id: string }>(
+      `SELECT DISTINCT syllabus_node_id
+       FROM stage_node_targets
+       WHERE stage_id IN (${placeholders})`,
+      stageIds
+    );
     for (const r of rows) qualifyingStageNodeIds.add(r.syllabus_node_id);
   }
 
@@ -914,16 +903,15 @@ function buildPivotAnalysis(
   );
 
   // --- Rank pending daily/weekly blocks & lower-weight nodes for Re-Sequence ---
-  const pendingDailyWeekly = db
-    .prepare(
-      `SELECT *
-       FROM cadence_blocks
-       WHERE track_id = ?
-         AND status IN ('pending', 'in_progress')
-         AND horizon IN ('daily', 'weekly')
-       ORDER BY scheduled_date ASC, planned_minutes DESC`
-    )
-    .all(trackId) as RawCadenceBlockRow[];
+  const pendingDailyWeekly = await db.query<RawCadenceBlockRow>(
+    `SELECT *
+     FROM cadence_blocks
+     WHERE track_id = ?
+       AND status IN ('pending', 'in_progress')
+       AND horizon IN ('daily', 'weekly')
+     ORDER BY scheduled_date ASC, planned_minutes DESC`,
+    [trackId]
+  );
 
   const weightsAsc = [...leaves]
     .map((n) => n.weight)
@@ -1220,21 +1208,21 @@ function buildPivotAnalysis(
  * projected cut-off margin, pending notice diffs, and rolled-over count)
  * and deterministically proposes all 3 bounded pivot options.
  */
-export function proposeDynamicPivots(
+export async function proposeDynamicPivots(
   trackId: string,
   opts?: { triggerReason?: string; asOfDate?: string }
-): PivotProposalBundle {
-  const db = getDb();
-  return buildPivotAnalysis(db, trackId, opts).bundle;
+): Promise<PivotProposalBundle> {
+  const db = await getDbClient();
+  return (await buildPivotAnalysis(db, trackId, opts)).bundle;
 }
 
 /**
  * Atomically applies a chosen bounded pivot strategy:
  * - Ensures an objective hierarchy exists for the track
  * - Logs an immutable objective_version (vN -> vN+1) + objective_revision with 6-Factor JSON
- * - Updates pending/future cadence_blocks in SQLite without touching completed/historical records
+ * - Updates pending/future cadence_blocks without touching completed/historical records
  */
-export function applyDynamicPivot(params: {
+export async function applyDynamicPivot(params: {
   trackId: string;
   strategy: PivotStrategy;
   objectiveId?: string;
@@ -1243,13 +1231,13 @@ export function applyDynamicPivot(params: {
   customDailyMinutesWeekday?: number;
   customDailyMinutesWeekend?: number;
   customTargetDate?: string;
-}): {
+}): Promise<{
   objective: ObjectiveRecord;
   version: ObjectiveVersion;
   revision: ObjectiveRevision;
   impactedChildren: ObjectiveRecord[];
   updatedBlocks: CadenceBlock[];
-} {
+}> {
   if (!VALID_STRATEGIES.has(params.strategy)) {
     throw new DynamicPivotError(
       `Invalid pivot strategy '${String(params.strategy)}'.`,
@@ -1258,25 +1246,23 @@ export function applyDynamicPivot(params: {
     );
   }
 
-  const db = getDb();
+  const db = await getDbClient();
 
-  const tx = db.transaction(() => {
-    const track = loadTrackOrThrow(db, params.trackId);
-    let hierarchy = listTrackObjectiveHierarchy(track.id, db);
+  return db.transaction(async (tx) => {
+    const track = await loadTrackOrThrow(tx, params.trackId);
+    let hierarchy = await listTrackObjectiveHierarchy(track.id, tx);
 
     if (hierarchy.length === 0) {
-      const stages = db
-        .prepare(
-          "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC"
-        )
-        .all(track.id) as ExamStageRow[];
-      const sections = db
-        .prepare(
-          "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC"
-        )
-        .all(track.id) as ExamSectionRow[];
+      const stages = await tx.query<ExamStageRow>(
+        "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC",
+        [track.id]
+      );
+      const sections = await tx.query<ExamSectionRow>(
+        "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC",
+        [track.id]
+      );
 
-      hierarchy = seedTrackObjectiveHierarchy(
+      hierarchy = await seedTrackObjectiveHierarchy(
         {
           trackId: track.id,
           trackTitle: track.title,
@@ -1286,17 +1272,16 @@ export function applyDynamicPivot(params: {
           stages,
           sections,
         },
-        db
+        tx
       );
     }
 
     let targetObjectiveId = params.objectiveId?.trim();
     if (targetObjectiveId) {
-      const objRow = db
-        .prepare("SELECT id, track_id FROM objectives WHERE id = ?")
-        .get(targetObjectiveId) as
-        | { id: string; track_id: string }
-        | undefined;
+      const objRow = await tx.queryOne<{ id: string; track_id: string }>(
+        "SELECT id, track_id FROM objectives WHERE id = ?",
+        [targetObjectiveId]
+      );
       if (!objRow || objRow.track_id !== track.id) {
         throw new DynamicPivotError(
           "Objective not found for this goal track.",
@@ -1317,7 +1302,7 @@ export function applyDynamicPivot(params: {
       targetObjectiveId = root.id;
     }
 
-    const analysis = buildPivotAnalysis(db, track.id, {
+    const analysis = await buildPivotAnalysis(tx, track.id, {
       triggerReason: params.triggerReason,
     });
     const chosenOption =
@@ -1353,7 +1338,7 @@ export function applyDynamicPivot(params: {
       analysis.bundle.triggerReasons[0] ||
       `Applied ${params.strategy} meso-pivot calibration`;
 
-    const revisionResult = createObjectiveRevision(
+    const revisionResult = await createObjectiveRevision(
       {
         objectiveId: targetObjectiveId,
         revisionType,
@@ -1380,47 +1365,45 @@ export function applyDynamicPivot(params: {
         cascadeToChildren: true,
         nextLifecycleState: "active",
       },
-      db
+      tx
     );
 
     const ts = nowIso();
     if (revisionResult.objective.parent_objective_id === null) {
-      db.prepare(
+      await tx.execute(
         `UPDATE goal_tracks
          SET daily_minutes = ?,
              target_date = COALESCE(?, target_date),
              updated_at = ?
-         WHERE id = ?`
-      ).run(
-        nextWeekdayMin,
-        params.strategy === "re_sequence" || customTargetMatch
-          ? nextTargetDate
-          : null,
-        ts,
-        track.id
+         WHERE id = ?`,
+        [
+          nextWeekdayMin,
+          params.strategy === "re_sequence" || customTargetMatch
+            ? nextTargetDate
+            : null,
+          ts,
+          track.id,
+        ]
       );
     }
 
     // Update pending/future cadence blocks cleanly according to chosen strategy
-    const pendingRows = db
-      .prepare(
-        `SELECT *
-         FROM cadence_blocks
-         WHERE track_id = ?
-           AND status IN ('pending', 'in_progress')
-         ORDER BY scheduled_date ASC, planned_minutes DESC`
-      )
-      .all(track.id) as RawCadenceBlockRow[];
+    const pendingRows = await tx.query<RawCadenceBlockRow>(
+      `SELECT *
+       FROM cadence_blocks
+       WHERE track_id = ?
+         AND status IN ('pending', 'in_progress')
+       ORDER BY scheduled_date ASC, planned_minutes DESC`,
+      [track.id]
+    );
 
-    const updateBlockStmt = db.prepare(
-      `UPDATE cadence_blocks
+    const updateBlockSql = `UPDATE cadence_blocks
        SET horizon = ?,
            scheduled_date = ?,
            planned_minutes = ?,
            syllabus_node_ids_json = ?,
            yield_delta_json = ?
-       WHERE id = ? AND status IN ('pending', 'in_progress')`
-    );
+       WHERE id = ? AND status IN ('pending', 'in_progress')`;
 
     const updatedRows: RawCadenceBlockRow[] = [];
     const top70Set = new Set(analysis.top70NodeIds);
@@ -1434,7 +1417,8 @@ export function applyDynamicPivot(params: {
 
     let deferCounter = 0;
 
-    pendingRows.forEach((row, idx) => {
+    for (let idx = 0; idx < pendingRows.length; idx += 1) {
+      const row = pendingRows[idx];
       const nodeIds = safeParseStringArray(row.syllabus_node_ids_json);
       const prevYield = safeParseJsonObject(row.yield_delta_json);
 
@@ -1524,14 +1508,14 @@ export function applyDynamicPivot(params: {
       const nextNodeIdsJson = JSON.stringify(nextNodeIds);
       const nextYieldJson = JSON.stringify(nextYield);
 
-      updateBlockStmt.run(
+      await tx.execute(updateBlockSql, [
         nextHorizon,
         nextScheduledDate,
         nextPlannedMinutes,
         nextNodeIdsJson,
         nextYieldJson,
-        row.id
-      );
+        row.id,
+      ]);
 
       updatedRows.push({
         ...row,
@@ -1541,20 +1525,18 @@ export function applyDynamicPivot(params: {
         syllabus_node_ids_json: nextNodeIdsJson,
         yield_delta_json: nextYieldJson,
       });
-    });
+    }
 
     return {
       objective: revisionResult.objective,
       version: revisionResult.version,
       revision: revisionResult.revision,
       impactedChildren: revisionResult.impactedChildren,
-      updatedBlocks: hydrateCadenceBlocks(
-        db,
+      updatedBlocks: await hydrateCadenceBlocks(
+        tx,
         updatedRows,
         analysis.nodeTitleById
       ),
     };
   });
-
-  return tx();
 }

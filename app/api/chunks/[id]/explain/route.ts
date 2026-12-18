@@ -17,14 +17,14 @@ export async function POST(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      const chunk = assertChunkOwnership(id, scope);
-      if (!isChunkMaterialActive(chunk)) {
+      const chunk = await assertChunkOwnership(id, scope);
+      if (!(await isChunkMaterialActive(chunk))) {
         return NextResponse.json(
           { error: INACTIVE_MATERIAL_AI_ERROR },
           { status: 400 }
         );
       }
-      const subject = getSubject(chunk.subject_id, scope);
+      const subject = await getSubject(chunk.subject_id, scope);
       if (!subject) {
         return NextResponse.json({ error: "Subject not found." }, { status: 404 });
       }
@@ -43,7 +43,7 @@ export async function POST(
       );
     }
 
-    const fallbackLang = (getSetting("default_language") ||
+    const fallbackLang = ((await getSetting("default_language")) ||
       "english") as LanguageMode;
     const languageMode: LanguageMode = isValidLanguageMode(body.language_mode)
       ? body.language_mode
@@ -61,7 +61,7 @@ export async function POST(
       customPrompt: typeof body.custom_prompt === "string" ? body.custom_prompt : undefined,
     });
 
-    const explanation = createExplanation({
+    const explanation = await createExplanation({
       chunk_id: chunk.id,
       selected_text: selectedText,
       language_mode: languageMode,

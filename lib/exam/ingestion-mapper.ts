@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
-import { getDb, getSetting, newId, nowIso } from "@/lib/db";
+import { getSetting, newId, nowIso } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import { completeStructuredJson, hasConfiguredApiKey } from "@/lib/ai/provider";
 import { detectMojibake } from "@/lib/pdf/mojibake";
 import type {
@@ -9,7 +10,7 @@ import type {
   ProvenanceLayer,
 } from "@/lib/exam/types";
 
-const FAST_GEMINI_MODEL = "gemini-4-hydrogen";
+const FAST_GEMINI_MODEL = "gemini-helium";
 const DEDUPE_SHINGLE_THRESHOLD = 0.85;
 
 export type ChunkProvenanceSourceType =
@@ -295,8 +296,12 @@ async function callFastStructuredJson<T>(opts: {
   temperature?: number;
   maxTokens?: number;
 }): Promise<T | null> {
-  const geminiKey = (getSetting("gemini_api_key") || "").trim();
-  const configuredProvider = (getSetting("ai_provider") || "gemini").trim();
+  const [rawGeminiKey, rawConfiguredProvider] = await Promise.all([
+    getSetting("gemini_api_key"),
+    getSetting("ai_provider"),
+  ]);
+  const geminiKey = (rawGeminiKey || "").trim();
+  const configuredProvider = (rawConfiguredProvider || "gemini").trim();
 
   if (geminiKey && configuredProvider === "gemini") {
     try {
@@ -322,7 +327,7 @@ async function callFastStructuredJson<T>(opts: {
     return null;
   }
 
-  if (hasConfiguredApiKey()) {
+  if (await hasConfiguredApiKey()) {
     try {
       const raw = await completeStructuredJson({
         systemInstruction: opts.systemInstruction,
@@ -607,12 +612,12 @@ function buildSqlInClause(items: string[]): string {
   return items.map(() => "?").join(",");
 }
 
-function fetchTargetChunks(opts: {
+async function fetchTargetChunks(opts: {
   chunkIds?: string[];
   subjectId?: string;
   limit?: number;
-}): ChunkQueryRow[] {
-  const db = getDb();
+}): Promise<ChunkQueryRow[]> {
+  const db = await getDbClient();
   const clauses: string[] = [];
   const params: unknown[] = [];
 
@@ -636,9 +641,8 @@ function fetchTargetChunks(opts: {
       ? `LIMIT ${Math.min(500, Math.round(opts.limit))}`
       : "";
 
-  return db
-    .prepare(
-      `SELECT c.id, c.subject_id, c.source_id, c.material_id, c.chapter_title,
+  return db.query<ChunkQueryRow>(
+    `SELECT c.id, c.subject_id, c.source_id, c.material_id, c.chapter_title,
               c.topic_title, c.order_index, c.content_markdown, c.raw_text,
               c.cleaned_text, c.provenance_type, c.source_page_ref, c.is_verified,
               c.media_start_sec, c.media_end_sec,
@@ -652,24 +656,26 @@ function fetchTargetChunks(opts: {
        LEFT JOIN subjects subj ON subj.id = c.subject_id
        ${where}
        ORDER BY c.order_index ASC, c.rowid ASC
-       ${limitClause}`
-    )
-    .all(...params) as ChunkQueryRow[];
+       ${limitClause}`,
+    params
+  );
 }
 
-function loadCaEntriesByChunkIds(chunkIds: string[]): Map<string, CaEntryRow> {
+async function loadCaEntriesByChunkIds(
+  chunkIds: string[]
+): Promise<Map<string, CaEntryRow>> {
   const map = new Map<string, CaEntryRow>();
   if (chunkIds.length === 0) return map;
 
-  const rows = getDb()
-    .prepare(
-      `SELECT id, subject_id, chunk_id, event_date, publication_name, headline,
+  const db = await getDbClient();
+  const rows = await db.query<CaEntryRow>(
+    `SELECT id, subject_id, chunk_id, event_date, publication_name, headline,
               theme, summary_markdown, key_facts_json
        FROM ca_entries
        WHERE chunk_id IN (${buildSqlInClause(chunkIds)})
-       ORDER BY event_date DESC, created_at DESC`
-    )
-    .all(...chunkIds) as CaEntryRow[];
+       ORDER BY event_date DESC, created_at DESC`,
+    chunkIds
+  );
 
   for (const row of rows) {
     if (row.chunk_id && !map.has(row.chunk_id)) {
@@ -679,28 +685,29 @@ function loadCaEntriesByChunkIds(chunkIds: string[]): Map<string, CaEntryRow> {
   return map;
 }
 
-function loadMediaByChunks(chunks: Array<{
-  id: string;
-  material_id: string | null;
-  source_id?: string | null;
-}>): {
+async function loadMediaByChunks(
+  chunks: Array<{
+    id: string;
+    material_id: string | null;
+    source_id?: string | null;
+  }>
+): Promise<{
   pathsByChunk: Map<string, string[]>;
   pagesByChunk: Map<string, number[]>;
-} {
+}> {
   const pathsByChunk = new Map<string, string[]>();
   const pagesByChunk = new Map<string, number[]>();
   if (chunks.length === 0) return { pathsByChunk, pagesByChunk };
 
-  const db = getDb();
+  const db = await getDbClient();
   const chunkIds = Array.from(new Set(chunks.map((c) => c.id)));
-  const directAssets = db
-    .prepare(
-      `SELECT id, subject_id, material_id, chunk_id, page_number, file_path
+  const directAssets = await db.query<MediaAssetRow>(
+    `SELECT id, subject_id, material_id, chunk_id, page_number, file_path
        FROM media_assets
        WHERE chunk_id IN (${buildSqlInClause(chunkIds)})
-       ORDER BY COALESCE(page_number, 0) ASC, created_at ASC`
-    )
-    .all(...chunkIds) as MediaAssetRow[];
+       ORDER BY COALESCE(page_number, 0) ASC, created_at ASC`,
+    chunkIds
+  );
 
   const pushAsset = (chunkId: string, asset: MediaAssetRow) => {
     const pathList = pathsByChunk.get(chunkId) ?? [];
@@ -736,28 +743,26 @@ function loadMediaByChunks(chunks: Array<{
   );
   if (matIds.length > 0) {
     const matCounts = new Map<string, number>();
-    const countRows = db
-      .prepare(
-        `SELECT COALESCE(material_id, source_id) AS mat_id, COUNT(*) AS cnt
+    const countRows = await db.query<{ mat_id: string; cnt: number }>(
+      `SELECT COALESCE(material_id, source_id) AS mat_id, COUNT(*) AS cnt
          FROM chunks
          WHERE COALESCE(material_id, source_id) IN (${buildSqlInClause(matIds)})
-         GROUP BY COALESCE(material_id, source_id)`
-      )
-      .all(...matIds) as Array<{ mat_id: string; cnt: number }>;
+         GROUP BY COALESCE(material_id, source_id)`,
+      matIds
+    );
     for (const r of countRows) {
       matCounts.set(r.mat_id, Number(r.cnt ?? 0));
     }
 
     const singleChunkMatIds = matIds.filter((id) => matCounts.get(id) === 1);
     if (singleChunkMatIds.length > 0) {
-      const matAssets = db
-        .prepare(
-          `SELECT id, subject_id, material_id, chunk_id, page_number, file_path
+      const matAssets = await db.query<MediaAssetRow>(
+        `SELECT id, subject_id, material_id, chunk_id, page_number, file_path
            FROM media_assets
            WHERE chunk_id IS NULL AND material_id IN (${buildSqlInClause(singleChunkMatIds)})
-           ORDER BY COALESCE(page_number, 0) ASC, created_at ASC`
-        )
-        .all(...singleChunkMatIds) as MediaAssetRow[];
+           ORDER BY COALESCE(page_number, 0) ASC, created_at ASC`,
+        singleChunkMatIds
+      );
       const chunkByMat = new Map<string, string>();
       for (const c of chunksWithoutAssets) {
         const mid = c.material_id || c.source_id;
@@ -785,7 +790,7 @@ export async function buildChunkProvenanceLayers(
   subjectId?: string,
   opts?: { useAi?: boolean; forceReclean?: boolean }
 ): Promise<BuildProvenanceResult> {
-  const chunks = fetchTargetChunks({
+  const chunks = await fetchTargetChunks({
     chunkIds,
     subjectId,
     limit: chunkIds || subjectId ? undefined : 250,
@@ -800,18 +805,17 @@ export async function buildChunkProvenanceLayers(
     };
   }
 
-  const db = getDb();
+  const db = await getDbClient();
   const ids = chunks.map((c) => c.id);
-  const caMap = loadCaEntriesByChunkIds(ids);
-  const { pathsByChunk, pagesByChunk } = loadMediaByChunks(chunks);
+  const [caMap, { pathsByChunk, pagesByChunk }] = await Promise.all([
+    loadCaEntriesByChunkIds(ids),
+    loadMediaByChunks(chunks),
+  ]);
 
   const useAi = opts?.useAi !== false;
   const forceReclean = Boolean(opts?.forceReclean);
 
-  let rawBackfilledCount = 0;
-  let cleanedCount = 0;
   let mediaLinkedCount = 0;
-  const processedSummaries: BuildProvenanceResult["chunks"] = [];
 
   const preparedUpdates: Array<{
     id: string;
@@ -864,57 +868,65 @@ export async function buildChunkProvenanceLayers(
     });
   }
 
-  const tx = db.transaction(() => {
-    const backfillRawStmt = db.prepare(
-      "UPDATE chunks SET raw_text = ? WHERE id = ? AND raw_text IS NULL"
-    );
-    const updateLayerStmt = db.prepare(
-      `UPDATE chunks
+  const { rawBackfilledCount, cleanedCount, processedSummaries } =
+    await db.transaction(async (tx) => {
+      const backfillRawSql =
+        "UPDATE chunks SET raw_text = ? WHERE id = ? AND raw_text IS NULL";
+      const updateLayerSql = `UPDATE chunks
        SET cleaned_text = COALESCE(?, cleaned_text),
            provenance_type = ?,
            source_page_ref = COALESCE(?, source_page_ref)
-       WHERE id = ?`
-    );
-    const forceLayerStmt = db.prepare(
-      `UPDATE chunks
+       WHERE id = ?`;
+      const forceLayerSql = `UPDATE chunks
        SET cleaned_text = ?,
            provenance_type = ?,
            source_page_ref = ?
-       WHERE id = ?`
-    );
+       WHERE id = ?`;
 
-    for (const item of preparedUpdates) {
-      if (item.needsRawBackfill) {
-        const res = backfillRawStmt.run(item.rawToBackfill, item.id);
-        if (res.changes > 0) rawBackfilledCount += 1;
+      let rawCnt = 0;
+      let cleanedCnt = 0;
+      const summaries: BuildProvenanceResult["chunks"] = [];
+
+      for (const item of preparedUpdates) {
+        if (item.needsRawBackfill) {
+          const res = await tx.execute(backfillRawSql, [
+            item.rawToBackfill,
+            item.id,
+          ]);
+          if (res.changes > 0) rawCnt += 1;
+        }
+
+        if (item.updateCleaned) {
+          cleanedCnt += 1;
+          await tx.execute(forceLayerSql, [
+            item.cleanedText,
+            item.provenanceType,
+            item.sourcePageRef,
+            item.id,
+          ]);
+        } else {
+          await tx.execute(updateLayerSql, [
+            null,
+            item.provenanceType,
+            item.sourcePageRef,
+            item.id,
+          ]);
+        }
+
+        summaries.push({
+          id: item.id,
+          provenance_type: item.provenanceType,
+          source_page_ref: item.sourcePageRef,
+          diagram_paths: item.diagramPaths,
+        });
       }
 
-      if (item.updateCleaned) {
-        cleanedCount += 1;
-        forceLayerStmt.run(
-          item.cleanedText,
-          item.provenanceType,
-          item.sourcePageRef,
-          item.id
-        );
-      } else {
-        updateLayerStmt.run(
-          null,
-          item.provenanceType,
-          item.sourcePageRef,
-          item.id
-        );
-      }
-
-      processedSummaries.push({
-        id: item.id,
-        provenance_type: item.provenanceType,
-        source_page_ref: item.sourcePageRef,
-        diagram_paths: item.diagramPaths,
-      });
-    }
-  });
-  tx();
+      return {
+        rawBackfilledCount: rawCnt,
+        cleanedCount: cleanedCnt,
+        processedSummaries: summaries,
+      };
+    });
 
   return {
     processedCount: chunks.length,
@@ -929,16 +941,39 @@ export async function buildChunkProvenanceLayers(
  * Assembles Layer 3 student-facing ProvenanceBlocks for a learning node,
  * ordered by relevance_score DESC, with Layer 1/2 text, diagrams, and diff metadata.
  */
-export function getProvenanceBlocksForNode(
+export async function getProvenanceBlocksForNode(
   nodeId: string
-): ProvenanceBlockWithMeta[] {
+): Promise<ProvenanceBlockWithMeta[]> {
   const cleanNodeId = (nodeId || "").trim();
   if (!cleanNodeId) return [];
 
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT ncl.id AS link_id,
+  const db = await getDbClient();
+  const rows = await db.query<{
+    link_id: string;
+    node_id: string;
+    chunk_id: string;
+    provenance_layer: string;
+    relevance_score: number;
+    conflict_flag: number;
+    conflict_note: string | null;
+    created_at: string;
+    subject_id: string;
+    source_id: string;
+    material_id: string | null;
+    chapter_title: string;
+    topic_title: string;
+    content_markdown: string;
+    raw_text: string | null;
+    cleaned_text: string | null;
+    provenance_type: string | null;
+    source_page_ref: string | null;
+    is_verified: number;
+    media_start_sec: number | null;
+    source_type: string;
+    source_title: string | null;
+    source_original_ref: string | null;
+  }>(
+    `SELECT ncl.id AS link_id,
               ncl.node_id,
               ncl.chunk_id,
               ncl.provenance_layer,
@@ -966,45 +1001,23 @@ export function getProvenanceBlocksForNode(
        LEFT JOIN sources s ON s.id = c.source_id
        LEFT JOIN study_materials sm ON sm.id = COALESCE(c.material_id, c.source_id)
        WHERE ncl.node_id = ?
-       ORDER BY ncl.relevance_score DESC, ncl.created_at DESC`
-    )
-    .all(cleanNodeId) as Array<{
-    link_id: string;
-    node_id: string;
-    chunk_id: string;
-    provenance_layer: string;
-    relevance_score: number;
-    conflict_flag: number;
-    conflict_note: string | null;
-    created_at: string;
-    subject_id: string;
-    source_id: string;
-    material_id: string | null;
-    chapter_title: string;
-    topic_title: string;
-    content_markdown: string;
-    raw_text: string | null;
-    cleaned_text: string | null;
-    provenance_type: string | null;
-    source_page_ref: string | null;
-    is_verified: number;
-    media_start_sec: number | null;
-    source_type: string;
-    source_title: string | null;
-    source_original_ref: string | null;
-  }>;
+       ORDER BY ncl.relevance_score DESC, ncl.created_at DESC`,
+    [cleanNodeId]
+  );
 
   if (rows.length === 0) return [];
 
   const chunkIds = rows.map((r) => r.chunk_id);
-  const caMap = loadCaEntriesByChunkIds(chunkIds);
-  const { pathsByChunk, pagesByChunk } = loadMediaByChunks(
-    rows.map((r) => ({
-      id: r.chunk_id,
-      material_id: r.material_id,
-      source_id: r.source_id,
-    }))
-  );
+  const [caMap, { pathsByChunk, pagesByChunk }] = await Promise.all([
+    loadCaEntriesByChunkIds(chunkIds),
+    loadMediaByChunks(
+      rows.map((r) => ({
+        id: r.chunk_id,
+        material_id: r.material_id,
+        source_id: r.source_id,
+      }))
+    ),
+  ]);
 
   return rows.map((row) => {
     const caEntry = caMap.get(row.chunk_id);
@@ -1723,18 +1736,17 @@ export async function mapChunksToLearningNodes(
   }
 
   const useAi = input.useAi !== false;
-  const db = getDb();
+  const db = await getDbClient();
 
-  const nodes = db
-    .prepare(
-      `SELECT id, exam_profile_id, parent_id, kind, section_key, title,
+  const nodes = await db.query<LearningNode>(
+    `SELECT id, exam_profile_id, parent_id, kind, section_key, title,
               description, exam_weightage, required_bloom_level,
               estimated_minutes, sort_order
        FROM learning_nodes
        WHERE exam_profile_id = ?
-       ORDER BY sort_order ASC`
-    )
-    .all(examProfileId) as LearningNode[];
+       ORDER BY sort_order ASC`,
+    [examProfileId]
+  );
 
   await buildChunkProvenanceLayers(input.chunkIds, input.subjectId, { useAi });
 
@@ -1749,7 +1761,7 @@ export async function mapChunksToLearningNodes(
     };
   }
 
-  const chunks = fetchTargetChunks({
+  const chunks = await fetchTargetChunks({
     chunkIds: input.chunkIds,
     subjectId: input.subjectId,
     limit: input.chunkIds || input.subjectId ? undefined : 250,
@@ -1766,7 +1778,7 @@ export async function mapChunksToLearningNodes(
     };
   }
 
-  const caMap = loadCaEntriesByChunkIds(chunks.map((c) => c.id));
+  const caMap = await loadCaEntriesByChunkIds(chunks.map((c) => c.id));
   const chunkEntries = chunks.map((chunk) => ({
     chunk,
     caEntry: caMap.get(chunk.id),
@@ -1776,8 +1788,7 @@ export async function mapChunksToLearningNodes(
     ? await mapChunksWithAiBatch({ chunks: chunkEntries, nodes })
     : new Map<string, CandidateNodeScore[]>();
 
-  const existingByNodeStmt = db.prepare(
-    `SELECT ncl.id AS link_id,
+  const existingByNodeSql = `SELECT ncl.id AS link_id,
             ncl.node_id,
             ncl.chunk_id,
             ncl.provenance_layer,
@@ -1797,21 +1808,20 @@ export async function mapChunksToLearningNodes(
      JOIN chunks c ON c.id = ncl.chunk_id
      LEFT JOIN sources s ON s.id = c.source_id
      WHERE ncl.node_id = ?
-     ORDER BY ncl.created_at DESC`
-  );
+     ORDER BY ncl.created_at DESC`;
 
-  const insertLinkStmt = db.prepare(
-    `INSERT INTO node_chunk_links (
+  const insertLinkSql = `INSERT INTO node_chunk_links (
       id, node_id, chunk_id, provenance_layer, relevance_score,
       conflict_flag, conflict_note, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  );
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
 
   const existingCache = new Map<string, ExistingLinkWithChunk[]>();
-  const getExistingForNode = (nodeId: string): ExistingLinkWithChunk[] => {
+  const getExistingForNode = async (
+    nodeId: string
+  ): Promise<ExistingLinkWithChunk[]> => {
     let list = existingCache.get(nodeId);
     if (!list) {
-      list = existingByNodeStmt.all(nodeId) as ExistingLinkWithChunk[];
+      list = await db.query<ExistingLinkWithChunk>(existingByNodeSql, [nodeId]);
       existingCache.set(nodeId, list);
     }
     return list;
@@ -1862,7 +1872,7 @@ export async function mapChunksToLearningNodes(
           : "verbatim";
 
     for (const candidate of candidates) {
-      const existingList = getExistingForNode(candidate.nodeId);
+      const existingList = await getExistingForNode(candidate.nodeId);
 
       // Exact chunk already linked to this node
       if (existingList.some((e) => e.chunk_id === chunk.id)) {
@@ -1925,7 +1935,7 @@ export async function mapChunksToLearningNodes(
           )}": ${conflictFound.reason}`
         : null;
 
-      insertLinkStmt.run(
+      await db.execute(insertLinkSql, [
         linkId,
         candidate.nodeId,
         chunk.id,
@@ -1933,8 +1943,8 @@ export async function mapChunksToLearningNodes(
         candidate.score,
         conflictFlag,
         conflictNote,
-        ts
-      );
+        ts,
+      ]);
 
       if (conflictFlag === 1) {
         flaggedConflicts += 1;
@@ -1994,20 +2004,27 @@ function buildSnippet(text: string, maxLen = 220): string {
   return `${clean.slice(0, maxLen - 1)}…`;
 }
 
-function findMatchingPeerLink(
+async function findMatchingPeerLink(
   nodeId: string,
   excludeLinkId: string,
   conflictNote: string | null
-): {
+): Promise<{
   link_id: string;
   chunk_id: string;
   topic_title: string;
   source_page_ref: string | null;
   snippet: string;
-} | null {
-  const peers = getDb()
-    .prepare(
-      `SELECT ncl.id AS link_id,
+} | null> {
+  const db = await getDbClient();
+  const peers = await db.query<{
+    link_id: string;
+    chunk_id: string;
+    topic_title: string;
+    source_page_ref: string | null;
+    body: string;
+    source_title: string | null;
+  }>(
+    `SELECT ncl.id AS link_id,
               ncl.chunk_id,
               c.topic_title,
               c.source_page_ref,
@@ -2017,16 +2034,9 @@ function findMatchingPeerLink(
        JOIN chunks c ON c.id = ncl.chunk_id
        LEFT JOIN sources s ON s.id = c.source_id
        WHERE ncl.node_id = ? AND ncl.id != ?
-       ORDER BY ncl.created_at DESC`
-    )
-    .all(nodeId, excludeLinkId) as Array<{
-    link_id: string;
-    chunk_id: string;
-    topic_title: string;
-    source_page_ref: string | null;
-    body: string;
-    source_title: string | null;
-  }>;
+       ORDER BY ncl.created_at DESC`,
+    [nodeId, excludeLinkId]
+  );
 
   if (peers.length === 0) return null;
 
@@ -2079,15 +2089,34 @@ function findMatchingPeerLink(
  * Lists unresolved conflict links (`conflict_flag = 1`) joined with learning node
  * metadata, chunk snippets, and matched conflicting peer information.
  */
-export function listConflicts(examProfileId?: string): ConflictItem[] {
-  const db = getDb();
+export async function listConflicts(
+  examProfileId?: string
+): Promise<ConflictItem[]> {
+  const db = await getDbClient();
   const cleanProfileId = examProfileId?.trim() || "";
   const whereProfile = cleanProfileId ? "AND ln.exam_profile_id = ?" : "";
   const params = cleanProfileId ? [cleanProfileId] : [];
 
-  const rows = db
-    .prepare(
-      `SELECT ncl.id AS link_id,
+  const rows = await db.query<{
+    link_id: string;
+    node_id: string;
+    node_title: string;
+    section_key: string;
+    exam_profile_id: string;
+    chunk_id: string;
+    subject_id: string;
+    chapter_title: string;
+    topic_title: string;
+    source_type: string;
+    source_page_ref: string | null;
+    provenance_type: string;
+    relevance_score: number;
+    body: string;
+    conflict_flag: number;
+    conflict_note: string | null;
+    created_at: string;
+  }>(
+    `SELECT ncl.id AS link_id,
               ncl.node_id,
               ln.title AS node_title,
               ln.section_key,
@@ -2110,83 +2139,67 @@ export function listConflicts(examProfileId?: string): ConflictItem[] {
        LEFT JOIN sources s ON s.id = c.source_id
        LEFT JOIN study_materials sm ON sm.id = COALESCE(c.material_id, c.source_id)
        WHERE ncl.conflict_flag = 1 ${whereProfile}
-       ORDER BY ncl.created_at DESC`
-    )
-    .all(...params) as Array<{
-    link_id: string;
-    node_id: string;
-    node_title: string;
-    section_key: string;
-    exam_profile_id: string;
-    chunk_id: string;
-    subject_id: string;
-    chapter_title: string;
-    topic_title: string;
-    source_type: string;
-    source_page_ref: string | null;
-    provenance_type: string;
-    relevance_score: number;
-    body: string;
-    conflict_flag: number;
-    conflict_note: string | null;
-    created_at: string;
-  }>;
+       ORDER BY ncl.created_at DESC`,
+    params
+  );
 
-  return rows.map((row) => {
-    const peer = findMatchingPeerLink(row.node_id, row.link_id, row.conflict_note);
-    return {
-      link_id: row.link_id,
-      node_id: row.node_id,
-      node_title: row.node_title,
-      section_key: row.section_key,
-      exam_profile_id: row.exam_profile_id,
-      chunk_id: row.chunk_id,
-      subject_id: row.subject_id,
-      chapter_title: row.chapter_title,
-      topic_title: row.topic_title,
-      source_type: row.source_type,
-      source_page_ref: row.source_page_ref,
-      provenance_type: row.provenance_type,
-      relevance_score: Number(row.relevance_score ?? 1),
-      chunk_snippet: buildSnippet(row.body),
-      conflict_flag: 1,
-      conflict_note: row.conflict_note,
-      conflicting_link_id: peer?.link_id ?? null,
-      conflicting_chunk_id: peer?.chunk_id ?? null,
-      conflicting_topic_title: peer?.topic_title ?? null,
-      conflicting_source_page_ref: peer?.source_page_ref ?? null,
-      conflicting_snippet: peer?.snippet ?? null,
-      created_at: row.created_at,
-    };
-  });
+  return Promise.all(
+    rows.map(async (row) => {
+      const peer = await findMatchingPeerLink(
+        row.node_id,
+        row.link_id,
+        row.conflict_note
+      );
+      return {
+        link_id: row.link_id,
+        node_id: row.node_id,
+        node_title: row.node_title,
+        section_key: row.section_key,
+        exam_profile_id: row.exam_profile_id,
+        chunk_id: row.chunk_id,
+        subject_id: row.subject_id,
+        chapter_title: row.chapter_title,
+        topic_title: row.topic_title,
+        source_type: row.source_type,
+        source_page_ref: row.source_page_ref,
+        provenance_type: row.provenance_type,
+        relevance_score: Number(row.relevance_score ?? 1),
+        chunk_snippet: buildSnippet(row.body),
+        conflict_flag: 1,
+        conflict_note: row.conflict_note,
+        conflicting_link_id: peer?.link_id ?? null,
+        conflicting_chunk_id: peer?.chunk_id ?? null,
+        conflicting_topic_title: peer?.topic_title ?? null,
+        conflicting_source_page_ref: peer?.source_page_ref ?? null,
+        conflicting_snippet: peer?.snippet ?? null,
+        created_at: row.created_at,
+      };
+    })
+  );
 }
 
 /**
  * Resolves a flagged link conflict (`keep_this`, `dismiss_other`, `keep_both`, or
  * `mark_resolved`), updating or removing the superseded `node_chunk_links` row.
  */
-export function resolveConflict(
+export async function resolveConflict(
   input: ResolveConflictInput
-): ResolveConflictResult | null {
-  const db = getDb();
-  const linkRow = db
-    .prepare(
-      "SELECT id, node_id, chunk_id, conflict_note FROM node_chunk_links WHERE id = ?"
-    )
-    .get(input.linkId) as
-    | {
-        id: string;
-        node_id: string;
-        chunk_id: string;
-        conflict_note: string | null;
-      }
-    | undefined;
+): Promise<ResolveConflictResult | null> {
+  const db = await getDbClient();
+  const linkRow = await db.queryOne<{
+    id: string;
+    node_id: string;
+    chunk_id: string;
+    conflict_note: string | null;
+  }>("SELECT id, node_id, chunk_id, conflict_note FROM node_chunk_links WHERE id = ?", [
+    input.linkId,
+  ]);
 
   if (!linkRow) return null;
 
   let peerId = input.conflictingLinkId?.trim() || null;
   if (!peerId) {
-    const inferred = findMatchingPeerLink(
+    const inferred = await findMatchingPeerLink(
       linkRow.node_id,
       linkRow.id,
       linkRow.conflict_note
@@ -2195,39 +2208,44 @@ export function resolveConflict(
   }
 
   const nextNote = input.resolutionNote?.trim() || null;
-  let removedLinkId: string | null = null;
 
-  const tx = db.transaction(() => {
-    db.prepare(
+  const removedLinkId = await db.transaction(async (tx) => {
+    let removed: string | null = null;
+
+    await tx.execute(
       `UPDATE node_chunk_links
        SET conflict_flag = 0, conflict_note = ?
-       WHERE id = ?`
-    ).run(nextNote, linkRow.id);
+       WHERE id = ?`,
+      [nextNote, linkRow.id]
+    );
 
     if (
       (input.action === "keep_this" || input.action === "dismiss_other") &&
       peerId &&
       peerId !== linkRow.id
     ) {
-      const delRes = db
-        .prepare("DELETE FROM node_chunk_links WHERE id = ? AND node_id = ?")
-        .run(peerId, linkRow.node_id);
+      const delRes = await tx.execute(
+        "DELETE FROM node_chunk_links WHERE id = ? AND node_id = ?",
+        [peerId, linkRow.node_id]
+      );
       if (delRes.changes > 0) {
-        removedLinkId = peerId;
+        removed = peerId;
       }
     } else if (
       (input.action === "keep_both" || input.action === "mark_resolved") &&
       peerId &&
       peerId !== linkRow.id
     ) {
-      db.prepare(
+      await tx.execute(
         `UPDATE node_chunk_links
          SET conflict_flag = 0, conflict_note = COALESCE(?, conflict_note)
-         WHERE id = ? AND node_id = ? AND conflict_flag = 1`
-      ).run(nextNote, peerId, linkRow.node_id);
+         WHERE id = ? AND node_id = ? AND conflict_flag = 1`,
+        [nextNote, peerId, linkRow.node_id]
+      );
     }
+
+    return removed;
   });
-  tx();
 
   return {
     linkId: linkRow.id,

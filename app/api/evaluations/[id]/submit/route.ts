@@ -19,8 +19,8 @@ export async function POST(
   try {
     const { id: evalId } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertEvaluationOwnership(evalId, scope);
-      const initial = getEvaluationWithQuestions(evalId);
+      await assertEvaluationOwnership(evalId, scope);
+      const initial = await getEvaluationWithQuestions(evalId);
     if (!initial) {
       return NextResponse.json(
         { error: "Evaluation not found." },
@@ -48,15 +48,15 @@ export async function POST(
     // Persist any final in-flight answers/timings before grading
     if (Array.isArray(body.answers)) {
       for (const a of body.answers) {
-        updateEvaluationQuestionAnswer(a.question_id, {
+        await updateEvaluationQuestionAnswer(a.question_id, {
           user_answer_text: a.user_answer_text,
           time_spent_sec: a.time_spent_sec,
         });
       }
     }
 
-    const latest = getEvaluationWithQuestions(evalId)!;
-    const subject = getSubject(latest.evaluation.subject_id, scope);
+    const latest = (await getEvaluationWithQuestions(evalId))!;
+    const subject = await getSubject(latest.evaluation.subject_id, scope);
     if (!subject) {
       return NextResponse.json({ error: "Subject not found." }, { status: 404 });
     }
@@ -74,7 +74,7 @@ export async function POST(
       Boolean(body.overtime) ||
       actualDurationSec > latest.evaluation.planned_duration_sec;
 
-    const subjectChunks = listChunksBySubject(subject.id);
+    const subjectChunks = await listChunksBySubject(subject.id);
     const chunksById: Record<string, Chunk> = Object.fromEntries(
       subjectChunks.map((c) => [c.id, c])
     );
@@ -91,7 +91,7 @@ export async function POST(
       questions: latest.questions,
     });
 
-    const completed = completeEvaluationAndUpdateChunks({
+    const completed = await completeEvaluationAndUpdateChunks({
       evaluation_id: evalId,
       actual_duration_sec: actualDurationSec,
       status: isOvertime ? "overtime_submitted" : "completed",

@@ -3,7 +3,6 @@ import path from "node:path";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import {
   getChunk,
-  getDb,
   getProviderKeySettingName,
   getSetting,
   getSubject,
@@ -13,6 +12,7 @@ import {
   UPLOAD_DIR,
   VISUALS_DIR,
 } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import { filterActiveChunksForSubject } from "@/lib/materials/store";
 import { AIProviderError, MissingApiKeyError } from "@/lib/ai/provider";
 import {
@@ -454,15 +454,15 @@ function sortManagedAiContent(items: ManagedAiContentItem[]): ManagedAiContentIt
   });
 }
 
-export function listManagedAiContent(
+export async function listManagedAiContent(
   subjectId: string,
   opts?: {
     chunkId?: string | null;
     kind?: AiContentEntityKind | "all";
     pinnedOnly?: boolean;
   }
-): ManagedAiContentItem[] {
-  const db = getDb();
+): Promise<ManagedAiContentItem[]> {
+  const db = await getDbClient();
   const chunkId = opts?.chunkId?.trim() || null;
   const kindFilter = opts?.kind && opts.kind !== "all" ? opts.kind : null;
   const pinnedOnly = Boolean(opts?.pinnedOnly);
@@ -479,14 +479,13 @@ export function listManagedAiContent(
     if (pinnedOnly) {
       whereParts.push("sa.is_pinned = 1");
     }
-    const rows = db
-      .prepare(
-        `SELECT sa.*, c.topic_title AS chunk_title
-         FROM studio_artifacts sa
-         LEFT JOIN chunks c ON c.id = sa.chunk_id
-         WHERE ${whereParts.join(" AND ")}`
-      )
-      .all(...params) as StudioArtifactRow[];
+    const rows = await db.query<StudioArtifactRow>(
+      `SELECT sa.*, c.topic_title AS chunk_title
+       FROM studio_artifacts sa
+       LEFT JOIN chunks c ON c.id = sa.chunk_id
+       WHERE ${whereParts.join(" AND ")}`,
+      params
+    );
     items.push(...rows.map(mapStudioArtifactToManaged));
   }
 
@@ -500,14 +499,13 @@ export function listManagedAiContent(
     if (pinnedOnly) {
       whereParts.push("ve.is_pinned = 1");
     }
-    const rows = db
-      .prepare(
-        `SELECT ve.*, c.subject_id AS subject_id, c.topic_title AS chunk_title
-         FROM visual_explanations ve
-         JOIN chunks c ON c.id = ve.chunk_id
-         WHERE ${whereParts.join(" AND ")}`
-      )
-      .all(...params) as VisualJoinedRow[];
+    const rows = await db.query<VisualJoinedRow>(
+      `SELECT ve.*, c.subject_id AS subject_id, c.topic_title AS chunk_title
+       FROM visual_explanations ve
+       JOIN chunks c ON c.id = ve.chunk_id
+       WHERE ${whereParts.join(" AND ")}`,
+      params
+    );
     items.push(...rows.map(mapVisualToManaged));
   }
 
@@ -521,14 +519,13 @@ export function listManagedAiContent(
     if (pinnedOnly) {
       whereParts.push("e.is_pinned = 1");
     }
-    const rows = db
-      .prepare(
-        `SELECT e.*, c.subject_id AS subject_id, c.topic_title AS chunk_title
-         FROM explanations e
-         JOIN chunks c ON c.id = e.chunk_id
-         WHERE ${whereParts.join(" AND ")}`
-      )
-      .all(...params) as ExplanationJoinedRow[];
+    const rows = await db.query<ExplanationJoinedRow>(
+      `SELECT e.*, c.subject_id AS subject_id, c.topic_title AS chunk_title
+       FROM explanations e
+       JOIN chunks c ON c.id = e.chunk_id
+       WHERE ${whereParts.join(" AND ")}`,
+      params
+    );
     items.push(...rows.map(mapExplanationToManaged));
   }
 
@@ -542,41 +539,40 @@ export function listManagedAiContent(
     if (pinnedOnly) {
       whereParts.push("n.is_pinned = 1");
     }
-    const rows = db
-      .prepare(
-        `SELECT n.*, c.topic_title AS chunk_title
-         FROM notes n
-         LEFT JOIN chunks c ON c.id = n.chunk_id
-         WHERE ${whereParts.join(" AND ")}`
-      )
-      .all(...params) as NoteJoinedRow[];
+    const rows = await db.query<NoteJoinedRow>(
+      `SELECT n.*, c.topic_title AS chunk_title
+       FROM notes n
+       LEFT JOIN chunks c ON c.id = n.chunk_id
+       WHERE ${whereParts.join(" AND ")}`,
+      params
+    );
     items.push(...rows.map(mapNoteToManaged));
   }
 
   return sortManagedAiContent(items);
 }
 
-export function createStudioArtifact(input: {
+export async function createStudioArtifact(input: {
   subjectId: string;
   chunkId?: string | null;
   artifactType: StudioArtifactType;
   title: string;
   payloadJson: string;
   isPinned?: boolean;
-}): StudioArtifact {
+}): Promise<StudioArtifact> {
   if (!isValidStudioArtifactType(input.artifactType)) {
     throw new StudioContentValidationError(
       `Unsupported Studio artifact type: ${String(input.artifactType)}`
     );
   }
-  const subject = getSubject(input.subjectId);
+  const subject = await getSubject(input.subjectId);
   if (!subject) {
     throw new StudioContentNotFoundError("Subject not found.");
   }
 
   const chunkId = input.chunkId?.trim() || null;
   if (chunkId) {
-    const chunk = getChunk(chunkId);
+    const chunk = await getChunk(chunkId);
     if (!chunk || chunk.subject_id !== input.subjectId) {
       throw new StudioContentValidationError(
         "chunkId does not belong to the specified subject."
@@ -598,35 +594,39 @@ export function createStudioArtifact(input: {
     );
   }
 
-  const db = getDb();
+  const db = await getDbClient();
   const id = newId();
   const ts = nowIso();
   const isPinned = input.isPinned ? 1 : 0;
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO studio_artifacts (
       id, subject_id, chunk_id, artifact_type, title, payload_json, order_index, is_pinned, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
-  ).run(
-    id,
-    input.subjectId,
-    chunkId,
-    input.artifactType,
-    trimmedTitle,
-    normalizedPayloadJson,
-    isPinned,
-    ts,
-    ts
+    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    [
+      id,
+      input.subjectId,
+      chunkId,
+      input.artifactType,
+      trimmedTitle,
+      normalizedPayloadJson,
+      isPinned,
+      ts,
+      ts,
+    ]
   );
 
-  const row = db
-    .prepare("SELECT * FROM studio_artifacts WHERE id = ?")
-    .get(id) as StudioArtifactRow;
+  const row = (await db.queryOne<StudioArtifactRow>(
+    "SELECT * FROM studio_artifacts WHERE id = ?",
+    [id]
+  ))!;
   return mapStudioArtifactRow(row);
 }
 
-function resolveEntityKind(id: string): AiContentEntityKind | null {
-  const db = getDb();
+async function resolveEntityKind(
+  id: string
+): Promise<AiContentEntityKind | null> {
+  const db = await getDbClient();
   const tableMap: Array<{ kind: AiContentEntityKind; table: string }> = [
     { kind: "studio_artifact", table: "studio_artifacts" },
     { kind: "visual_explanation", table: "visual_explanations" },
@@ -634,99 +634,102 @@ function resolveEntityKind(id: string): AiContentEntityKind | null {
     { kind: "note", table: "notes" },
   ];
   for (const entry of tableMap) {
-    const found = db
-      .prepare(`SELECT 1 FROM ${entry.table} WHERE id = ? LIMIT 1`)
-      .get(id);
+    const found = await db.queryOne(
+      `SELECT 1 FROM ${entry.table} WHERE id = ? LIMIT 1`,
+      [id]
+    );
     if (found) return entry.kind;
   }
   return null;
 }
 
-export function getManagedAiContentItem(
+export async function getManagedAiContentItem(
   id: string,
   kind?: AiContentEntityKind
-): ManagedAiContentItem | null {
-  const resolvedKind = kind ?? resolveEntityKind(id);
+): Promise<ManagedAiContentItem | null> {
+  const resolvedKind = kind ?? (await resolveEntityKind(id));
   if (!resolvedKind) return null;
-  const db = getDb();
+  const db = await getDbClient();
 
   switch (resolvedKind) {
     case "studio_artifact": {
-      const row = db
-        .prepare(
+      const row =
+        (await db.queryOne<StudioArtifactRow>(
           `SELECT sa.*, c.topic_title AS chunk_title
            FROM studio_artifacts sa
            LEFT JOIN chunks c ON c.id = sa.chunk_id
-           WHERE sa.id = ?`
-        )
-        .get(id) as StudioArtifactRow | undefined;
+           WHERE sa.id = ?`,
+          [id]
+        )) ?? undefined;
       return row ? mapStudioArtifactToManaged(row) : null;
     }
     case "visual_explanation": {
-      const row = db
-        .prepare(
+      const row =
+        (await db.queryOne<VisualJoinedRow>(
           `SELECT ve.*, c.subject_id AS subject_id, c.topic_title AS chunk_title
            FROM visual_explanations ve
            JOIN chunks c ON c.id = ve.chunk_id
-           WHERE ve.id = ?`
-        )
-        .get(id) as VisualJoinedRow | undefined;
+           WHERE ve.id = ?`,
+          [id]
+        )) ?? undefined;
       return row ? mapVisualToManaged(row) : null;
     }
     case "explanation": {
-      const row = db
-        .prepare(
+      const row =
+        (await db.queryOne<ExplanationJoinedRow>(
           `SELECT e.*, c.subject_id AS subject_id, c.topic_title AS chunk_title
            FROM explanations e
            JOIN chunks c ON c.id = e.chunk_id
-           WHERE e.id = ?`
-        )
-        .get(id) as ExplanationJoinedRow | undefined;
+           WHERE e.id = ?`,
+          [id]
+        )) ?? undefined;
       return row ? mapExplanationToManaged(row) : null;
     }
     case "note": {
-      const row = db
-        .prepare(
+      const row =
+        (await db.queryOne<NoteJoinedRow>(
           `SELECT n.*, c.topic_title AS chunk_title
            FROM notes n
            LEFT JOIN chunks c ON c.id = n.chunk_id
-           WHERE n.id = ?`
-        )
-        .get(id) as NoteJoinedRow | undefined;
+           WHERE n.id = ?`,
+          [id]
+        )) ?? undefined;
       return row ? mapNoteToManaged(row) : null;
     }
   }
 }
 
-export function updateAiContentItem(input: {
+export async function updateAiContentItem(input: {
   id: string;
   kind?: AiContentEntityKind;
   title?: string;
   is_pinned?: boolean;
   payload_json?: string;
   content_markdown?: string;
-}): ManagedAiContentItem | null {
+}): Promise<ManagedAiContentItem | null> {
   if (input.kind !== undefined && !isValidAiContentEntityKind(input.kind)) {
     throw new StudioContentValidationError(
       `Invalid AI content kind: ${String(input.kind)}`
     );
   }
 
-  const kind = input.kind ?? resolveEntityKind(input.id);
+  const kind = input.kind ?? (await resolveEntityKind(input.id));
   if (!kind) return null;
 
   if (input.title !== undefined && !input.title.trim()) {
     throw new StudioContentValidationError("Title cannot be empty.");
   }
 
-  const db = getDb();
+  const db = await getDbClient();
   const ts = nowIso();
 
   switch (kind) {
     case "studio_artifact": {
-      const existing = db
-        .prepare("SELECT * FROM studio_artifacts WHERE id = ?")
-        .get(input.id) as StudioArtifactRow | undefined;
+      const existing =
+        (await db.queryOne<StudioArtifactRow>(
+          "SELECT * FROM studio_artifacts WHERE id = ?",
+          [input.id]
+        )) ?? undefined;
       if (!existing) return null;
 
       const nextTitle =
@@ -764,18 +767,21 @@ export function updateAiContentItem(input: {
         });
       }
 
-      db.prepare(
+      await db.execute(
         `UPDATE studio_artifacts
          SET title = ?, is_pinned = ?, payload_json = ?, updated_at = ?
-         WHERE id = ?`
-      ).run(nextTitle, nextPinned, nextPayloadJson, ts, input.id);
+         WHERE id = ?`,
+        [nextTitle, nextPinned, nextPayloadJson, ts, input.id]
+      );
       return getManagedAiContentItem(input.id, "studio_artifact");
     }
 
     case "visual_explanation": {
-      const existing = db
-        .prepare("SELECT * FROM visual_explanations WHERE id = ?")
-        .get(input.id) as VisualJoinedRow | undefined;
+      const existing =
+        (await db.queryOne<VisualJoinedRow>(
+          "SELECT * FROM visual_explanations WHERE id = ?",
+          [input.id]
+        )) ?? undefined;
       if (!existing) return null;
 
       const nextTitle =
@@ -811,23 +817,24 @@ export function updateAiContentItem(input: {
         }
       }
 
-      db.prepare(
+      await db.execute(
         `UPDATE visual_explanations
          SET title = ?, is_pinned = ?, stages_json = ?, selected_text = ?
-         WHERE id = ?`
-      ).run(nextTitle, nextPinned, nextStagesJson, nextSelectedText, input.id);
+         WHERE id = ?`,
+        [nextTitle, nextPinned, nextStagesJson, nextSelectedText, input.id]
+      );
       return getManagedAiContentItem(input.id, "visual_explanation");
     }
 
     case "explanation": {
-      const existing = db
-        .prepare(
+      const existing =
+        (await db.queryOne<ExplanationJoinedRow>(
           `SELECT e.*, c.subject_id AS subject_id
            FROM explanations e
            JOIN chunks c ON c.id = e.chunk_id
-           WHERE e.id = ?`
-        )
-        .get(input.id) as ExplanationJoinedRow | undefined;
+           WHERE e.id = ?`,
+          [input.id]
+        )) ?? undefined;
       if (!existing) return null;
 
       const nextTitle =
@@ -863,18 +870,20 @@ export function updateAiContentItem(input: {
         }
       }
 
-      db.prepare(
+      await db.execute(
         `UPDATE explanations
          SET title = ?, is_pinned = ?, explanation_markdown = ?, selected_text = ?
-         WHERE id = ?`
-      ).run(nextTitle, nextPinned, nextMarkdown, nextSelected, input.id);
+         WHERE id = ?`,
+        [nextTitle, nextPinned, nextMarkdown, nextSelected, input.id]
+      );
       return getManagedAiContentItem(input.id, "explanation");
     }
 
     case "note": {
-      const existing = db
-        .prepare("SELECT * FROM notes WHERE id = ?")
-        .get(input.id) as NoteJoinedRow | undefined;
+      const existing =
+        (await db.queryOne<NoteJoinedRow>("SELECT * FROM notes WHERE id = ?", [
+          input.id,
+        ])) ?? undefined;
       if (!existing) return null;
 
       const nextTitle =
@@ -908,41 +917,44 @@ export function updateAiContentItem(input: {
         }
       }
 
-      db.transaction(() => {
-        db.prepare(
+      await db.transaction(async (tx) => {
+        await tx.execute(
           `UPDATE notes
            SET title = ?, is_pinned = ?, content_markdown = ?, updated_at = ?
-           WHERE id = ?`
-        ).run(nextTitle, nextPinned, nextMarkdown, ts, input.id);
+           WHERE id = ?`,
+          [nextTitle, nextPinned, nextMarkdown, ts, input.id]
+        );
 
         if (input.content_markdown !== undefined || input.title !== undefined) {
           const searchTitle =
             nextTitle?.trim() || `Note (${existing.note_type})`;
-          db.prepare(
-            "DELETE FROM search_index WHERE entity_type = 'note' AND entity_id = ?"
-          ).run(input.id);
-          db.prepare(
+          await tx.execute(
+            "DELETE FROM search_index WHERE entity_type = 'note' AND entity_id = ?",
+            [input.id]
+          );
+          await tx.execute(
             `INSERT INTO search_index(entity_type, entity_id, subject_id, chunk_id, title, body)
-             VALUES ('note', ?, ?, ?, ?, ?)`
-          ).run(
-            input.id,
-            existing.subject_id,
-            existing.chunk_id ?? "",
-            searchTitle,
-            nextMarkdown
+             VALUES ('note', ?, ?, ?, ?, ?)`,
+            [
+              input.id,
+              existing.subject_id,
+              existing.chunk_id ?? "",
+              searchTitle,
+              nextMarkdown,
+            ]
           );
         }
-      })();
+      });
 
       return getManagedAiContentItem(input.id, "note");
     }
   }
 }
 
-export function reorderAiContentItems(
+export async function reorderAiContentItems(
   subjectId: string,
   orderedItems: Array<{ id: string; kind: AiContentEntityKind; order_index: number }>
-): boolean {
+): Promise<boolean> {
   if (!subjectId.trim()) return false;
   if (orderedItems.length === 0) return true;
 
@@ -961,50 +973,48 @@ export function reorderAiContentItems(
     }
   }
 
-  const db = getDb();
-  const tx = db.transaction(() => {
-    const stmtStudio = db.prepare(
-      "UPDATE studio_artifacts SET order_index = ? WHERE id = ? AND subject_id = ?"
-    );
-    const stmtVisual = db.prepare(
-      `UPDATE visual_explanations
-       SET order_index = ?
-       WHERE id = ? AND chunk_id IN (SELECT id FROM chunks WHERE subject_id = ?)`
-    );
-    const stmtExplanation = db.prepare(
-      `UPDATE explanations
-       SET order_index = ?
-       WHERE id = ? AND chunk_id IN (SELECT id FROM chunks WHERE subject_id = ?)`
-    );
-    const stmtNote = db.prepare(
-      "UPDATE notes SET order_index = ? WHERE id = ? AND subject_id = ?"
-    );
-
-    for (const item of orderedItems) {
-      const idx = Math.trunc(item.order_index);
-      let res: { changes: number };
-      switch (item.kind) {
-        case "studio_artifact":
-          res = stmtStudio.run(idx, item.id, subjectId);
-          break;
-        case "visual_explanation":
-          res = stmtVisual.run(idx, item.id, subjectId);
-          break;
-        case "explanation":
-          res = stmtExplanation.run(idx, item.id, subjectId);
-          break;
-        case "note":
-          res = stmtNote.run(idx, item.id, subjectId);
-          break;
-      }
-      if (res.changes === 0) {
-        throw new OwnershipAbortError();
-      }
-    }
-  });
+  const db = await getDbClient();
 
   try {
-    tx();
+    await db.transaction(async (tx) => {
+      for (const item of orderedItems) {
+        const idx = Math.trunc(item.order_index);
+        let res: { changes: number };
+        switch (item.kind) {
+          case "studio_artifact":
+            res = await tx.execute(
+              "UPDATE studio_artifacts SET order_index = ? WHERE id = ? AND subject_id = ?",
+              [idx, item.id, subjectId]
+            );
+            break;
+          case "visual_explanation":
+            res = await tx.execute(
+              `UPDATE visual_explanations
+               SET order_index = ?
+               WHERE id = ? AND chunk_id IN (SELECT id FROM chunks WHERE subject_id = ?)`,
+              [idx, item.id, subjectId]
+            );
+            break;
+          case "explanation":
+            res = await tx.execute(
+              `UPDATE explanations
+               SET order_index = ?
+               WHERE id = ? AND chunk_id IN (SELECT id FROM chunks WHERE subject_id = ?)`,
+              [idx, item.id, subjectId]
+            );
+            break;
+          case "note":
+            res = await tx.execute(
+              "UPDATE notes SET order_index = ? WHERE id = ? AND subject_id = ?",
+              [idx, item.id, subjectId]
+            );
+            break;
+        }
+        if (res.changes === 0) {
+          throw new OwnershipAbortError();
+        }
+      }
+    });
     return true;
   } catch (err) {
     if (err instanceof OwnershipAbortError) {
@@ -1027,28 +1037,30 @@ function safeUnlinkInsideRoot(rootDir: string, relativePath: string | null | und
   }
 }
 
-export function deleteAiContentItem(input: {
+export async function deleteAiContentItem(input: {
   id: string;
   kind?: AiContentEntityKind;
-}): boolean {
+}): Promise<boolean> {
   if (input.kind !== undefined && !isValidAiContentEntityKind(input.kind)) {
     throw new StudioContentValidationError(
       `Invalid AI content kind: ${String(input.kind)}`
     );
   }
 
-  const kind = input.kind ?? resolveEntityKind(input.id);
+  const kind = input.kind ?? (await resolveEntityKind(input.id));
   if (!kind) return false;
 
-  const db = getDb();
+  const db = await getDbClient();
 
   let visualImagePaths: string[] = [];
   let noteImagePath: string | null = null;
 
   if (kind === "visual_explanation") {
-    const row = db
-      .prepare("SELECT stages_json FROM visual_explanations WHERE id = ?")
-      .get(input.id) as { stages_json: string } | undefined;
+    const row =
+      (await db.queryOne<{ stages_json: string }>(
+        "SELECT stages_json FROM visual_explanations WHERE id = ?",
+        [input.id]
+      )) ?? undefined;
     if (!row) return false;
     try {
       const parsed = JSON.parse(row.stages_json) as Array<{ image_path?: string | null }>;
@@ -1061,55 +1073,67 @@ export function deleteAiContentItem(input: {
       visualImagePaths = [];
     }
   } else if (kind === "note") {
-    const row = db
-      .prepare("SELECT image_path FROM notes WHERE id = ?")
-      .get(input.id) as { image_path: string | null } | undefined;
+    const row =
+      (await db.queryOne<{ image_path: string | null }>(
+        "SELECT image_path FROM notes WHERE id = ?",
+        [input.id]
+      )) ?? undefined;
     if (!row) return false;
     noteImagePath = row.image_path;
   }
 
-  const deleted = db.transaction(() => {
+  const deleted = await db.transaction(async (tx) => {
     let changes = 0;
     switch (kind) {
       case "studio_artifact":
-        changes = db
-          .prepare("DELETE FROM studio_artifacts WHERE id = ?")
-          .run(input.id).changes;
+        changes = (
+          await tx.execute("DELETE FROM studio_artifacts WHERE id = ?", [
+            input.id,
+          ])
+        ).changes;
         if (changes > 0) {
-          db.prepare(
-            "DELETE FROM notebook_source_links WHERE entity_type = 'studio_artifact' AND entity_id = ?"
-          ).run(input.id);
+          await tx.execute(
+            "DELETE FROM notebook_source_links WHERE entity_type = 'studio_artifact' AND entity_id = ?",
+            [input.id]
+          );
         }
         break;
       case "visual_explanation":
-        changes = db
-          .prepare("DELETE FROM visual_explanations WHERE id = ?")
-          .run(input.id).changes;
+        changes = (
+          await tx.execute("DELETE FROM visual_explanations WHERE id = ?", [
+            input.id,
+          ])
+        ).changes;
         break;
       case "explanation":
-        changes = db
-          .prepare("DELETE FROM explanations WHERE id = ?")
-          .run(input.id).changes;
+        changes = (
+          await tx.execute("DELETE FROM explanations WHERE id = ?", [input.id])
+        ).changes;
         if (changes > 0) {
-          db.prepare(
-            "DELETE FROM search_index WHERE entity_type = 'explanation' AND entity_id = ?"
-          ).run(input.id);
+          await tx.execute(
+            "DELETE FROM search_index WHERE entity_type = 'explanation' AND entity_id = ?",
+            [input.id]
+          );
         }
         break;
       case "note":
-        changes = db.prepare("DELETE FROM notes WHERE id = ?").run(input.id).changes;
+        changes = (
+          await tx.execute("DELETE FROM notes WHERE id = ?", [input.id])
+        ).changes;
         if (changes > 0) {
-          db.prepare(
-            "DELETE FROM search_index WHERE entity_type = 'note' AND entity_id = ?"
-          ).run(input.id);
-          db.prepare(
-            "DELETE FROM notebook_source_links WHERE entity_type = 'note' AND entity_id = ?"
-          ).run(input.id);
+          await tx.execute(
+            "DELETE FROM search_index WHERE entity_type = 'note' AND entity_id = ?",
+            [input.id]
+          );
+          await tx.execute(
+            "DELETE FROM notebook_source_links WHERE entity_type = 'note' AND entity_id = ?",
+            [input.id]
+          );
         }
         break;
     }
     return changes > 0;
-  })();
+  });
 
   if (deleted) {
     for (const imgPath of visualImagePaths) {
@@ -1132,20 +1156,20 @@ interface ActiveAIConfig {
   baseUrl: string;
 }
 
-function getActiveAIConfig(): ActiveAIConfig {
-  const rawProv = getSetting("ai_provider") || "gemini";
+async function getActiveAIConfig(): Promise<ActiveAIConfig> {
+  const rawProv = (await getSetting("ai_provider")) || "gemini";
   const provider: AIProviderId = isValidAIProvider(rawProv)
     ? rawProv
     : "gemini";
   const keySettingName = getProviderKeySettingName(provider);
-  const apiKey = (getSetting(keySettingName) || "").trim();
-  const rawModel = (getSetting("ai_model") || "gemini-4-hydrogen").trim();
+  const apiKey = ((await getSetting(keySettingName)) || "").trim();
+  const rawModel = ((await getSetting("ai_model")) || "gemini-helium").trim();
   const model =
     provider === "gemini"
       ? normalizeDeprecatedGeminiModel(rawModel)
       : rawModel;
   const baseUrl = (
-    getSetting("local_base_url") || "http://localhost:11434/v1"
+    (await getSetting("local_base_url")) || "http://localhost:11434/v1"
   ).trim();
 
   if (provider === "openai_compatible") {
@@ -1293,7 +1317,7 @@ async function runStudioCompletion(params: {
   temperature?: number;
   maxTokens?: number;
 }): Promise<string> {
-  const cfg = getActiveAIConfig();
+  const cfg = await getActiveAIConfig();
   const maxTokens = params.maxTokens ?? 4096;
   const temperature = params.temperature ?? 0.35;
 
@@ -2039,7 +2063,7 @@ export async function generateStudioArtifact(input: {
     );
   }
 
-  const subject = getSubject(input.subjectId);
+  const subject = await getSubject(input.subjectId);
   if (!subject) {
     throw new StudioContentNotFoundError("Subject not found.");
   }
@@ -2047,7 +2071,7 @@ export async function generateStudioArtifact(input: {
   const chunkId = input.chunkId?.trim() || null;
   let chunk: Chunk | null = null;
   if (chunkId) {
-    chunk = getChunk(chunkId);
+    chunk = await getChunk(chunkId);
     if (!chunk || chunk.subject_id !== input.subjectId) {
       throw new StudioContentNotFoundError(
         "Target chunk not found for this subject."
@@ -2057,7 +2081,10 @@ export async function generateStudioArtifact(input: {
 
   const activeChunks = chunk
     ? []
-    : filterActiveChunksForSubject(input.subjectId, listChunksBySubject(input.subjectId));
+    : await filterActiveChunksForSubject(
+        input.subjectId,
+        await listChunksBySubject(input.subjectId)
+      );
 
   const domain = DOMAIN_MAP[subject.domain_category] || DOMAIN_MAP.other;
   const { scopeLabel, sourceMaterialText } = buildGroundingContext(

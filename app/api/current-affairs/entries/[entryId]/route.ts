@@ -1,7 +1,8 @@
 import { connection, NextRequest, NextResponse } from "next/server";
 import { errorResponse } from "@/lib/api-helpers";
 import { assertCaEntryOwnership, withUserScope } from "@/lib/auth/guards";
-import { getChunk, getDb } from "@/lib/db";
+import { getChunk } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import {
   deleteCaEntry,
   getCaEntry,
@@ -23,20 +24,23 @@ export async function GET(
   try {
     await connection();
     const { entryId } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertCaEntryOwnership(entryId, scope);
-      const entry = getCaEntry(entryId);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertCaEntryOwnership(entryId, scope);
+      const entry = await getCaEntry(entryId);
       if (!entry) {
         return NextResponse.json(
           { error: "Current affairs entry not found." },
           { status: 404 }
         );
       }
-      const chunk = entry.chunk_id ? getChunk(entry.chunk_id) : null;
+      const chunk = entry.chunk_id ? await getChunk(entry.chunk_id) : null;
       const thread = entry.issue_thread_id
-        ? (getDb()
-            .prepare("SELECT * FROM ca_issue_threads WHERE id = ?")
-            .get(entry.issue_thread_id) as CaIssueThread | undefined) ?? null
+        ? (await (
+            await getDbClient()
+          ).queryOne<CaIssueThread>(
+            "SELECT * FROM ca_issue_threads WHERE id = ?",
+            [entry.issue_thread_id]
+          )) ?? null
         : null;
 
       return NextResponse.json({ entry, chunk, thread });
@@ -53,7 +57,7 @@ export async function PATCH(
   try {
     const { entryId } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      const owned = assertCaEntryOwnership(entryId, scope);
+      const owned = await assertCaEntryOwnership(entryId, scope);
       const body = (await req.json()) as {
         status?: unknown;
         relevance?: unknown;
@@ -97,11 +101,11 @@ export async function PATCH(
             { status: 400 }
           );
         }
-        const thread = getDb()
-          .prepare("SELECT id, subject_id FROM ca_issue_threads WHERE id = ?")
-          .get(body.issue_thread_id) as
-          | { id: string; subject_id: string }
-          | undefined;
+        const db = await getDbClient();
+        const thread = await db.queryOne<{ id: string; subject_id: string }>(
+          "SELECT id, subject_id FROM ca_issue_threads WHERE id = ?",
+          [body.issue_thread_id]
+        );
         if (!thread || thread.subject_id !== owned.subject_id) {
           return NextResponse.json(
             { error: "Target issue thread does not belong to this subject." },
@@ -114,7 +118,7 @@ export async function PATCH(
         ? body.key_facts.map((f) => String(f).trim()).filter(Boolean)
         : undefined;
 
-      const updated = updateCaEntry(entryId, {
+      const updated = await updateCaEntry(entryId, {
         status: body.status as CaEntryStatus | undefined,
         relevance: body.relevance as CaRelevance | undefined,
         event_date:
@@ -157,9 +161,9 @@ export async function DELETE(
 ) {
   try {
     const { entryId } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertCaEntryOwnership(entryId, scope);
-      const ok = deleteCaEntry(entryId);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertCaEntryOwnership(entryId, scope);
+      const ok = await deleteCaEntry(entryId);
       if (!ok) {
         return NextResponse.json(
           { error: "Current affairs entry not found." },

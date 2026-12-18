@@ -1,8 +1,10 @@
-import Database from "better-sqlite3";
+import type Database from "better-sqlite3";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createRequire } from "node:module";
+import { getDbClient, type DbClient } from "./db/client";
 import {
   normalizeDeprecatedGeminiModel,
   type AIProviderId,
@@ -47,6 +49,7 @@ import type {
 import type { VideoWatchRange, VideoWatchState } from "@/types/study-studio-v5";
 import { computeSubjectProgress } from "./progress";
 import { BLOOM_LEVELS } from "./domains";
+import { runPreMigrationBackup } from "./db-backup";
 
 const DATA_DIR = path.join(process.cwd(), "data");
 export const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
@@ -81,10 +84,70 @@ function ensureDirectories() {
   }
 }
 
+function needsPhase7Migration(db: Database.Database): boolean {
+  const existingTables = new Set(
+    (
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all() as { name: string }[]
+    ).map((r) => r.name)
+  );
+  if (existingTables.size === 0) return false;
+
+  const requiredTables = [
+    "user_google_tokens",
+    "user_drive_folders",
+    "stored_pdf_files",
+    "storage_egress_daily",
+    "ai_usage_daily",
+    "email_verification_tokens",
+    "feedback_sessions",
+    "feedback_items",
+    "feedback_prompts",
+  ];
+  if (requiredTables.some((t) => !existingTables.has(t))) {
+    return true;
+  }
+
+  const hasColumn = (tableName: string, colName: string): boolean => {
+    if (!existingTables.has(tableName)) return true;
+    const cols = db
+      .prepare(`PRAGMA table_info(${tableName})`)
+      .all() as { name: string }[];
+    return cols.some((c) => c.name === colName);
+  };
+
+  const hasBackfillGap = (tableName: string): boolean => {
+    if (!existingTables.has(tableName) || !hasColumn(tableName, "user_id")) {
+      return false;
+    }
+    const row = db
+      .prepare(`SELECT 1 AS hit FROM ${tableName} WHERE user_id IS NULL OR TRIM(user_id) = '' LIMIT 1`)
+      .get() as { hit: number } | undefined;
+    return Boolean(row);
+  };
+
+  return (
+    !hasColumn("ca_ingestion_jobs", "storage_ref_json") ||
+    !hasColumn("study_materials", "storage_file_id") ||
+    !hasColumn("ca_sources", "storage_file_id") ||
+    !hasColumn("exam_profiles", "user_id") ||
+    !hasColumn("time_events", "user_id") ||
+    !hasColumn("blueprint_intake_uploads", "user_id") ||
+    hasBackfillGap("subjects") ||
+    !hasColumn("users", "email_verified_at") ||
+    !db.prepare("SELECT 1 FROM users WHERE id = '__local__' LIMIT 1").get()
+  );
+}
+
 function initSchema(db: Database.Database) {
   db.pragma("journal_mode = WAL");
   db.pragma("busy_timeout = 5000");
   db.pragma("foreign_keys = ON");
+
+  if (needsPhase7Migration(db)) {
+    runPreMigrationBackup(db, DB_PATH, "phase7-beta");
+  }
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS settings (
@@ -1636,6 +1699,56 @@ function initSchema(db: Database.Database) {
 
     CREATE INDEX IF NOT EXISTS idx_exam_scout_cache_expires ON exam_scout_cache(expires_at);
     CREATE INDEX IF NOT EXISTS idx_blueprint_intake_track ON blueprint_intake_uploads(track_id, created_at DESC);
+
+    -- Phase 6.10: E-Paper Ingestion Jobs & Clippings (Stage A)
+    CREATE TABLE IF NOT EXISTS ca_ingestion_jobs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      subject_id TEXT,
+      file_name TEXT,
+      source_file_path TEXT,
+      status TEXT NOT NULL DEFAULT 'queued'
+        CHECK(status IN ('queued','running','paused','completed','failed','cancelled')),
+      current_stage TEXT NOT NULL DEFAULT 'gate',
+      lease_expires_at TEXT,
+      heartbeat_at TEXT,
+      page_map_json TEXT NOT NULL DEFAULT '[]',
+      options_json TEXT NOT NULL DEFAULT '{}',
+      stage_timings_json TEXT NOT NULL DEFAULT '{}',
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ca_clippings (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      job_id TEXT NOT NULL REFERENCES ca_ingestion_jobs(id) ON DELETE CASCADE,
+      pdf_page INTEGER NOT NULL,
+      printed_page TEXT,
+      order_on_page INTEGER NOT NULL,
+      block_type TEXT NOT NULL
+        CHECK(block_type IN ('article','editorial','column','interview','feature','explainer','brief','letter','cartoon','photo','index','in_brief','ad','notice','tender','classified','weather','quiz','puzzle','table','unknown')),
+      bbox_json TEXT NOT NULL DEFAULT '{}',
+      headline TEXT,
+      raw_text TEXT,
+      text_source TEXT,
+      repair_log_json TEXT NOT NULL DEFAULT '[]',
+      needs_review INTEGER NOT NULL DEFAULT 0,
+      importance_tier TEXT,
+      importance_score REAL,
+      importance_source TEXT
+        CHECK(importance_source IS NULL OR importance_source IN ('ai','user')),
+      importance_reason TEXT,
+      user_importance_override TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(job_id, pdf_page, order_on_page)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ca_ingestion_jobs_user ON ca_ingestion_jobs(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ca_ingestion_jobs_subject ON ca_ingestion_jobs(subject_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ca_clippings_job_page_order ON ca_clippings(job_id, pdf_page, order_on_page);
   `);
 
   // Local single-user mode: preserve any API keys/settings previously stored in user_settings
@@ -1654,6 +1767,179 @@ function initSchema(db: Database.Database) {
     CREATE INDEX IF NOT EXISTS idx_knowledge_gaps_subject ON knowledge_gaps(subject_id, user_id, status, gap_score DESC);
     CREATE INDEX IF NOT EXISTS idx_tutor_sessions_subject ON tutor_sessions(subject_id, user_id, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_bulk_links_user ON bulk_link_queue(user_id, status, created_at DESC);
+  `);
+
+  // Phase 7 Beta: Google Auth tokens, Drive folders, stored PDFs, egress & AI quotas
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS user_google_tokens (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      google_sub TEXT NOT NULL,
+      email TEXT NOT NULL,
+      encrypted_refresh_token TEXT NOT NULL,
+      scopes TEXT NOT NULL,
+      access_token_expires_at TEXT,
+      needs_reconsent INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_drive_folders (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      root_folder_id TEXT NOT NULL,
+      uploads_folder_id TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS stored_pdf_files (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      subject_id TEXT,
+      driver TEXT NOT NULL CHECK(driver IN ('local', 'google_drive')),
+      drive_file_id TEXT,
+      drive_parent_id TEXT,
+      local_rel_path TEXT,
+      file_name TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'available' CHECK(status IN ('available', 'unavailable')),
+      unavailable_reason TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_stored_pdf_files_user ON stored_pdf_files(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_stored_pdf_files_subject ON stored_pdf_files(subject_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS storage_egress_daily (
+      user_id TEXT NOT NULL,
+      usage_date TEXT NOT NULL,
+      bytes_served INTEGER NOT NULL DEFAULT 0,
+      request_count INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY(user_id, usage_date)
+    );
+
+    CREATE TABLE IF NOT EXISTS ai_usage_daily (
+      usage_date TEXT NOT NULL,
+      scope_key TEXT NOT NULL,
+      call_count INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY(usage_date, scope_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS email_verification_tokens (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      email TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_email_verif_user ON email_verification_tokens(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_email_verif_email ON email_verification_tokens(email, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS feedback_sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      started_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      current_route TEXT NOT NULL DEFAULT '/',
+      user_agent TEXT,
+      viewport_json TEXT,
+      events_json TEXT NOT NULL DEFAULT '[]'
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_feedback_sessions_user ON feedback_sessions(user_id, last_seen_at DESC);
+
+    CREATE TABLE IF NOT EXISTS feedback_items (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      session_id TEXT REFERENCES feedback_sessions(id) ON DELETE SET NULL,
+      route TEXT NOT NULL,
+      element_mark TEXT NOT NULL CHECK(element_mark IN ('clear', 'confusing', 'missing_needed', 'unwanted')),
+      target_kind TEXT NOT NULL DEFAULT 'element' CHECK(target_kind IN ('element', 'empty_space', 'session')),
+      element_label TEXT,
+      element_selector TEXT,
+      element_tag TEXT,
+      feature_key TEXT,
+      bbox_json TEXT,
+      point_json TEXT,
+      note TEXT NOT NULL DEFAULT '',
+      severity TEXT NOT NULL DEFAULT 'medium' CHECK(severity IN ('low', 'medium', 'high')),
+      viewport_json TEXT,
+      recent_events_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'triaged', 'prompted', 'resolved', 'dismissed')),
+      owner_note TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_feedback_items_user ON feedback_items(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_feedback_items_status ON feedback_items(status, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_feedback_items_mark ON feedback_items(element_mark, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_feedback_items_route ON feedback_items(route, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_feedback_items_session ON feedback_items(session_id);
+
+    CREATE TABLE IF NOT EXISTS feedback_prompts (
+      id TEXT PRIMARY KEY,
+      owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      model_used TEXT NOT NULL DEFAULT 'gemini-helium',
+      feedback_item_ids_json TEXT NOT NULL DEFAULT '[]',
+      prompt_markdown TEXT NOT NULL,
+      summary TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_feedback_prompts_owner ON feedback_prompts(owner_user_id, created_at DESC);
+  `);
+
+  ensureColumns("users", [
+    { name: "email_verified_at", ddl: "email_verified_at TEXT" },
+  ]);
+  db.exec(`
+    UPDATE users
+    SET email_verified_at = updated_at
+    WHERE google_sub IS NOT NULL
+      AND (email_verified_at IS NULL OR TRIM(email_verified_at) = '');
+  `);
+
+  ensureColumns("ca_ingestion_jobs", [
+    { name: "storage_ref_json", ddl: "storage_ref_json TEXT" },
+  ]);
+  ensureColumns("study_materials", [
+    { name: "storage_file_id", ddl: "storage_file_id TEXT" },
+  ]);
+  ensureColumns("ca_sources", [
+    { name: "storage_file_id", ddl: "storage_file_id TEXT" },
+  ]);
+  ensureColumns("exam_profiles", [
+    { name: "user_id", ddl: "user_id TEXT NOT NULL DEFAULT '__local__'" },
+  ]);
+  ensureColumns("time_events", [
+    { name: "user_id", ddl: "user_id TEXT NOT NULL DEFAULT '__local__'" },
+  ]);
+  ensureColumns("blueprint_intake_uploads", [
+    { name: "user_id", ddl: "user_id TEXT NOT NULL DEFAULT '__local__'" },
+  ]);
+
+  db.exec(`
+    INSERT OR IGNORE INTO users (id, email, display_name, avatar_url, password_hash, google_sub, role, created_at, updated_at)
+    VALUES ('__local__', 'local@localhost', 'Local Learner', NULL, NULL, NULL, 'local', datetime('now'), datetime('now'));
+
+    CREATE INDEX IF NOT EXISTS idx_exam_profiles_user ON exam_profiles(user_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_time_events_user ON time_events(user_id, started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_blueprint_intake_user ON blueprint_intake_uploads(user_id, created_at DESC);
+
+    UPDATE subjects SET user_id = '__local__' WHERE user_id IS NULL OR TRIM(user_id) = '';
+    UPDATE exam_profiles SET user_id = '__local__' WHERE user_id IS NULL OR TRIM(user_id) = '';
+    UPDATE time_events SET user_id = '__local__' WHERE user_id IS NULL OR TRIM(user_id) = '';
+    UPDATE blueprint_intake_uploads SET user_id = '__local__' WHERE user_id IS NULL OR TRIM(user_id) = '';
+    UPDATE ca_ingestion_jobs SET user_id = '__local__' WHERE user_id IS NULL OR TRIM(user_id) = '';
+    UPDATE ca_clippings SET user_id = '__local__' WHERE user_id IS NULL OR TRIM(user_id) = '';
   `);
 }
 
@@ -1695,7 +1981,13 @@ function parseYoutubeVideoIdForDb(raw: string): string | null {
 export function getDb(): Database.Database {
   if (!globalThis.__studyStudioDb) {
     ensureDirectories();
-    const db = new Database(DB_PATH);
+    // Load better-sqlite3 lazily so Postgres/serverless runtimes never load the native addon.
+    const nodeRequire =
+      typeof require === "function" ? require : createRequire(import.meta.url);
+    const BetterSqlite3 = nodeRequire(
+      "better-sqlite3"
+    ) as typeof import("better-sqlite3");
+    const db = new BetterSqlite3(DB_PATH);
     initSchema(db);
     globalThis.__studyStudioDb = db;
   }
@@ -1727,6 +2019,10 @@ export function runWithUserScope<T>(userId: string | null, fn: () => T): T {
   return activeUserScopeStorage.run(userId, fn);
 }
 
+export function getActiveUserScope(): string | null | undefined {
+  return activeUserScopeStorage.getStore();
+}
+
 function resolveEffectiveUserId(explicitUserId?: string | null): string | null | undefined {
   if (explicitUserId !== undefined) return explicitUserId;
   return activeUserScopeStorage.getStore();
@@ -1740,39 +2036,47 @@ function isScopedUserId(userId?: string | null): userId is string {
   );
 }
 
-export function countUsers(): number {
-  const row = getDb()
-    .prepare("SELECT COUNT(*) AS cnt FROM users")
-    .get() as { cnt: number };
+export async function countUsers(): Promise<number> {
+  const db = await getDbClient();
+  const row = await db.queryOne<{ cnt: number }>(
+    "SELECT COUNT(*) AS cnt FROM users WHERE id != ?",
+    [LOCAL_GUEST_USER_ID]
+  );
   return Number(row?.cnt ?? 0);
 }
 
-export function claimLegacyWorkspaceForFirstUser(userId: string): void {
-  const db = getDb();
-  const tx = db.transaction(() => {
-    const userRow = db
-      .prepare("SELECT COUNT(*) AS cnt FROM users")
-      .get() as { cnt: number };
+export async function claimLegacyWorkspaceForFirstUser(
+  userId: string
+): Promise<void> {
+  const db = await getDbClient();
+  await db.transaction(async (tx) => {
+    const userRow = await tx.queryOne<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM users WHERE id != ?",
+      [LOCAL_GUEST_USER_ID]
+    );
     if (Number(userRow?.cnt ?? 0) > 1) {
       return;
     }
 
-    db.prepare(
-      "UPDATE subjects SET user_id = ? WHERE user_id IS NULL OR user_id = ?"
-    ).run(userId, LOCAL_GUEST_USER_ID);
-
-    const legacySettings = db
-      .prepare("SELECT key, value, updated_at FROM settings")
-      .all() as { key: string; value: string; updated_at: string }[];
-    const insertUserSetting = db.prepare(
-      `INSERT OR IGNORE INTO user_settings (user_id, key, value, updated_at)
-       VALUES (?, ?, ?, ?)`
+    await tx.execute(
+      "UPDATE subjects SET user_id = ? WHERE user_id IS NULL OR user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
     );
+
+    const legacySettings = await tx.query<{
+      key: string;
+      value: string;
+      updated_at: string;
+    }>("SELECT key, value, updated_at FROM settings");
     for (const s of legacySettings) {
-      insertUserSetting.run(userId, s.key, s.value, s.updated_at);
+      await tx.execute(
+        `INSERT OR IGNORE INTO user_settings (user_id, key, value, updated_at)
+         VALUES (?, ?, ?, ?)`,
+        [userId, s.key, s.value, s.updated_at]
+      );
     }
 
-    db.prepare(
+    await tx.execute(
       `DELETE FROM chunk_dwell_segments
        WHERE user_id = ?
          AND EXISTS (
@@ -1780,90 +2084,150 @@ export function claimLegacyWorkspaceForFirstUser(userId: string): void {
            WHERE cur.user_id = ?
              AND cur.chunk_id = chunk_dwell_segments.chunk_id
              AND cur.block_index = chunk_dwell_segments.block_index
-         )`
-    ).run(LOCAL_GUEST_USER_ID, userId);
-    db.prepare(
-      "UPDATE chunk_dwell_segments SET user_id = ? WHERE user_id = ?"
-    ).run(userId, LOCAL_GUEST_USER_ID);
+         )`,
+      [LOCAL_GUEST_USER_ID, userId]
+    );
+    await tx.execute(
+      "UPDATE chunk_dwell_segments SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
 
-    db.prepare(
-      "UPDATE knowledge_gaps SET user_id = ? WHERE user_id = ?"
-    ).run(userId, LOCAL_GUEST_USER_ID);
-    db.prepare(
-      "UPDATE tutor_sessions SET user_id = ? WHERE user_id = ?"
-    ).run(userId, LOCAL_GUEST_USER_ID);
-    db.prepare(
-      "UPDATE bulk_link_queue SET user_id = ? WHERE user_id = ?"
-    ).run(userId, LOCAL_GUEST_USER_ID);
-    db.prepare(
-      "UPDATE goal_tracks SET user_id = ? WHERE user_id = ?"
-    ).run(userId, LOCAL_GUEST_USER_ID);
-    db.prepare(
-      "UPDATE exam_mock_attempts SET user_id = ? WHERE user_id = ?"
-    ).run(userId, LOCAL_GUEST_USER_ID);
-    db.prepare(
-      "UPDATE ca_sources SET user_id = ? WHERE user_id = ?"
-    ).run(userId, LOCAL_GUEST_USER_ID);
-    db.prepare(
-      "UPDATE ca_issue_threads SET user_id = ? WHERE user_id = ?"
-    ).run(userId, LOCAL_GUEST_USER_ID);
-    db.prepare(
-      "UPDATE ca_entries SET user_id = ? WHERE user_id = ?"
-    ).run(userId, LOCAL_GUEST_USER_ID);
-    db.prepare(
-      "UPDATE track_vault_files SET user_id = ? WHERE user_id = ?"
-    ).run(userId, LOCAL_GUEST_USER_ID);
+    await tx.execute(
+      "UPDATE knowledge_gaps SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
+    await tx.execute(
+      "UPDATE tutor_sessions SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
+    await tx.execute(
+      "UPDATE bulk_link_queue SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
+    await tx.execute(
+      "UPDATE goal_tracks SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
+    await tx.execute(
+      "UPDATE exam_mock_attempts SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
+    await tx.execute(
+      "UPDATE ca_sources SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
+    await tx.execute(
+      "UPDATE ca_issue_threads SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
+    await tx.execute(
+      "UPDATE ca_entries SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
+    await tx.execute(
+      "UPDATE track_vault_files SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
+    await tx.execute(
+      "UPDATE exam_profiles SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
+    await tx.execute(
+      "UPDATE time_events SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
+    await tx.execute(
+      "UPDATE blueprint_intake_uploads SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
+    await tx.execute(
+      "UPDATE ca_ingestion_jobs SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
+    await tx.execute(
+      "UPDATE ca_clippings SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
+    await tx.execute(
+      "UPDATE stored_pdf_files SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
+    await tx.execute(
+      `DELETE FROM storage_egress_daily
+       WHERE user_id = ?
+         AND EXISTS (
+           SELECT 1 FROM storage_egress_daily cur
+           WHERE cur.user_id = ?
+             AND cur.usage_date = storage_egress_daily.usage_date
+         )`,
+      [LOCAL_GUEST_USER_ID, userId]
+    );
+    await tx.execute(
+      "UPDATE storage_egress_daily SET user_id = ? WHERE user_id = ?",
+      [userId, LOCAL_GUEST_USER_ID]
+    );
   });
-  tx();
 }
 
-export function getSetting(key: string, userId?: string | null): string | null {
+export async function getSetting(
+  key: string,
+  userId?: string | null
+): Promise<string | null> {
   const effectiveUser = resolveEffectiveUserId(userId);
-  const db = getDb();
+  const db = await getDbClient();
   if (isScopedUserId(effectiveUser)) {
-    const uRow = db
-      .prepare("SELECT value FROM user_settings WHERE user_id = ? AND key = ?")
-      .get(effectiveUser, key) as { value: string } | undefined;
+    const uRow = await db.queryOne<{ value: string }>(
+      "SELECT value FROM user_settings WHERE user_id = ? AND key = ?",
+      [effectiveUser, key]
+    );
     return uRow ? uRow.value : null;
   }
-  const row = db
-    .prepare("SELECT value FROM settings WHERE key = ?")
-    .get(key) as { value: string } | undefined;
+  const row = await db.queryOne<{ value: string }>(
+    "SELECT value FROM settings WHERE key = ?",
+    [key]
+  );
   return row ? row.value : null;
 }
 
-export function setSetting(
+export async function setSetting(
   key: string,
   value: string,
   userId?: string | null
-): void {
+): Promise<void> {
   const effectiveUser = resolveEffectiveUserId(userId);
-  const db = getDb();
+  const db = await getDbClient();
   const ts = nowIso();
   if (isScopedUserId(effectiveUser)) {
-    db.prepare(
+    await db.execute(
       `INSERT INTO user_settings (user_id, key, value, updated_at)
        VALUES (?, ?, ?, ?)
-       ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-    ).run(effectiveUser, key, value, ts);
+       ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      [effectiveUser, key, value, ts]
+    );
     return;
   }
-  db.prepare(
+  await db.execute(
     `INSERT INTO settings (key, value, updated_at)
      VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-  ).run(key, value, ts);
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    [key, value, ts]
+  );
 }
 
-export function deleteSetting(key: string, userId?: string | null): void {
+export async function deleteSetting(
+  key: string,
+  userId?: string | null
+): Promise<void> {
   const effectiveUser = resolveEffectiveUserId(userId);
+  const db = await getDbClient();
   if (isScopedUserId(effectiveUser)) {
-    getDb()
-      .prepare("DELETE FROM user_settings WHERE user_id = ? AND key = ?")
-      .run(effectiveUser, key);
+    await db.execute("DELETE FROM user_settings WHERE user_id = ? AND key = ?", [
+      effectiveUser,
+      key,
+    ]);
     return;
   }
-  getDb().prepare("DELETE FROM settings WHERE key = ?").run(key);
+  await db.execute("DELETE FROM settings WHERE key = ?", [key]);
 }
 
 function maskKey(raw: string): string {
@@ -1885,8 +2249,10 @@ export function getProviderKeySettingName(provider: AIProviderId): string {
   }
 }
 
-export function getPublicSettings(userId?: string | null): AppSettings {
-  const rawProvider = getSetting("ai_provider", userId) || "gemini";
+export async function getPublicSettings(
+  userId?: string | null
+): Promise<AppSettings> {
+  const rawProvider = (await getSetting("ai_provider", userId)) || "gemini";
   const aiProvider: AIProviderId =
     rawProvider === "openai" ||
     rawProvider === "anthropic" ||
@@ -1894,12 +2260,16 @@ export function getPublicSettings(userId?: string | null): AppSettings {
       ? rawProvider
       : "gemini";
 
-  const geminiKey = (getSetting("gemini_api_key", userId) || "").trim();
-  const openaiKey = (getSetting("openai_api_key", userId) || "").trim();
-  const anthropicKey = (getSetting("anthropic_api_key", userId) || "").trim();
-  const localKey = (getSetting("local_api_key", userId) || "").trim();
-  const localBaseUrl =
-    (getSetting("local_base_url", userId) || "http://localhost:11434/v1").trim();
+  const geminiKey = ((await getSetting("gemini_api_key", userId)) || "").trim();
+  const openaiKey = ((await getSetting("openai_api_key", userId)) || "").trim();
+  const anthropicKey = (
+    (await getSetting("anthropic_api_key", userId)) || ""
+  ).trim();
+  const localKey = ((await getSetting("local_api_key", userId)) || "").trim();
+  const localBaseUrl = (
+    (await getSetting("local_base_url", userId)) ||
+    "http://localhost:11434/v1"
+  ).trim();
 
   const providerKeys: AppSettings["providerKeys"] = {
     gemini: { hasKey: geminiKey.length > 0, maskedKey: maskKey(geminiKey) },
@@ -1928,19 +2298,19 @@ export function getPublicSettings(userId?: string | null): AppSettings {
       ? localBaseUrl.length > 0
       : activeKey.length > 0;
 
-  const rawModel = getSetting("ai_model", userId) || "gemini-4-hydrogen";
+  const rawModel = (await getSetting("ai_model", userId)) || "gemini-helium";
   const aiModel =
     aiProvider === "gemini"
       ? normalizeDeprecatedGeminiModel(rawModel)
       : rawModel;
-  const defaultLanguage = (getSetting("default_language", userId) ||
+  const defaultLanguage = ((await getSetting("default_language", userId)) ||
     "english") as LanguageMode;
   const googleOauthClientId =
-    getSetting("google_oauth_client_id", userId) || "";
+    (await getSetting("google_oauth_client_id", userId)) || "";
   const driveConnectedEmail =
-    getSetting("drive_connected_email", userId) || "";
+    (await getSetting("drive_connected_email", userId)) || "";
   const googleCloudProjectId =
-    getSetting("google_cloud_project_id", userId) || "";
+    (await getSetting("google_cloud_project_id", userId)) || "";
 
   return {
     aiProvider,
@@ -2007,29 +2377,22 @@ function mapRawVideoWatchRow(row: {
   };
 }
 
-function enrichSubjectsWithProgress(
-  db: Database.Database,
+async function enrichSubjectsWithProgress(
+  db: DbClient,
   subjects: Subject[]
-): Subject[] {
+): Promise<Subject[]> {
   if (subjects.length === 0) return subjects;
   const ids = subjects.map((s) => s.id);
   const placeholders = ids.map(() => "?").join(",");
 
-  const chunkRows = db
-    .prepare(
-      `SELECT id, subject_id, source_id, material_id, chapter_title, topic_title,
-              order_index, '' AS content_markdown, status, scroll_progress, last_read_at
-       FROM chunks WHERE subject_id IN (${placeholders})`
-    )
-    .all(...ids) as Chunk[];
+  const chunkRows = await db.query<Chunk>(
+    `SELECT id, subject_id, source_id, material_id, chapter_title, topic_title,
+            order_index, '' AS content_markdown, status, scroll_progress, last_read_at
+     FROM chunks WHERE subject_id IN (${placeholders})`,
+    ids
+  );
 
-  const materialRows = db
-    .prepare(
-      `SELECT id, subject_id, title, source_type, file_name, chunk_count,
-              is_active, language_mode, encoding_status, created_at, updated_at
-       FROM study_materials WHERE subject_id IN (${placeholders})`
-    )
-    .all(...ids) as Array<{
+  const materialRows = await db.query<{
     id: string;
     subject_id: string;
     title: string;
@@ -2041,14 +2404,18 @@ function enrichSubjectsWithProgress(
     encoding_status: string;
     created_at: string;
     updated_at: string;
-  }>;
+  }>(
+    `SELECT id, subject_id, title, source_type, file_name, chunk_count,
+            is_active, language_mode, encoding_status, created_at, updated_at
+     FROM study_materials WHERE subject_id IN (${placeholders})`,
+    ids
+  );
 
-  const videoRows = db
-    .prepare(
-      `SELECT * FROM video_watch_states WHERE subject_id IN (${placeholders})
-       ORDER BY COALESCE(last_watched_at, updated_at) DESC, updated_at DESC`
-    )
-    .all(...ids) as Array<Parameters<typeof mapRawVideoWatchRow>[0]>;
+  const videoRows = await db.query<Parameters<typeof mapRawVideoWatchRow>[0]>(
+    `SELECT * FROM video_watch_states WHERE subject_id IN (${placeholders})
+     ORDER BY COALESCE(last_watched_at, updated_at) DESC, updated_at DESC`,
+    ids
+  );
 
   const chunksBySubject = new Map<string, Chunk[]>();
   for (const c of chunkRows) {
@@ -2119,8 +2486,10 @@ function enrichSubjectsWithProgress(
   });
 }
 
-export function listSubjects(userId?: string | null): Subject[] {
-  const db = getDb();
+export async function listSubjects(
+  userId?: string | null
+): Promise<Subject[]> {
+  const db = await getDbClient();
   // In local single-user mode (null / LOCAL_GUEST_USER_ID / undefined), expose all local subjects.
   const whereClause = isScopedUserId(userId) ? "WHERE s.user_id = ?" : "";
   const sql = `SELECT s.*,
@@ -2135,16 +2504,17 @@ export function listSubjects(userId?: string | null): Subject[] {
        FROM subjects s
        ${whereClause}
        ORDER BY COALESCE(s.last_studied_at, s.updated_at) DESC`;
-  const rows = (
-    isScopedUserId(userId)
-      ? db.prepare(sql).all(userId)
-      : db.prepare(sql).all()
-  ) as Subject[];
+  const rows = isScopedUserId(userId)
+    ? await db.query<Subject>(sql, [userId])
+    : await db.query<Subject>(sql);
   return enrichSubjectsWithProgress(db, rows);
 }
 
-export function getSubject(id: string, userId?: string | null): Subject | null {
-  const db = getDb();
+export async function getSubject(
+  id: string,
+  userId?: string | null
+): Promise<Subject | null> {
+  const db = await getDbClient();
   const userClause = isScopedUserId(userId) ? "AND s.user_id = ?" : "";
   const sql = `SELECT s.*,
         (SELECT COUNT(*) FROM chunks c WHERE c.subject_id = s.id) AS total_chunks,
@@ -2157,16 +2527,15 @@ export function getSubject(id: string, userId?: string | null): Subject | null {
         (SELECT o.title FROM subject_objectives o WHERE o.id = s.active_objective_id LIMIT 1) AS active_objective_title
        FROM subjects s
        WHERE s.id = ? ${userClause}`;
-  const row = (
-    isScopedUserId(userId)
-      ? db.prepare(sql).get(id, userId)
-      : db.prepare(sql).get(id)
-  ) as Subject | undefined;
+  const row = isScopedUserId(userId)
+    ? await db.queryOne<Subject>(sql, [id, userId])
+    : await db.queryOne<Subject>(sql, [id]);
   if (!row) return null;
-  return enrichSubjectsWithProgress(db, [row])[0];
+  const enriched = await enrichSubjectsWithProgress(db, [row]);
+  return enriched[0];
 }
 
-export function createSubject(input: {
+export async function createSubject(input: {
   title: string;
   objective: string;
   domain_category: DomainCategory;
@@ -2174,8 +2543,8 @@ export function createSubject(input: {
   syllabus_text?: string | null;
   syllabus_meta_json?: string | null;
   user_id?: string | null;
-}): Subject {
-  const db = getDb();
+}): Promise<Subject> {
+  const db = await getDbClient();
   const id = newId();
   const ts = nowIso();
   const ownerId = isScopedUserId(input.user_id) ? input.user_id : null;
@@ -2190,25 +2559,26 @@ export function createSubject(input: {
     input.syllabus_meta_json.trim().length > 0
       ? input.syllabus_meta_json.trim()
       : null;
-  db.prepare(
+  await db.execute(
     `INSERT INTO subjects (id, user_id, title, objective, domain_category, subject_mode, syllabus_text, syllabus_meta_json, active_chunk_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
-  ).run(
-    id,
-    ownerId,
-    input.title.trim(),
-    input.objective.trim(),
-    input.domain_category,
-    subjectMode,
-    syllabusText,
-    syllabusMetaJson,
-    ts,
-    ts
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+    [
+      id,
+      ownerId,
+      input.title.trim(),
+      input.objective.trim(),
+      input.domain_category,
+      subjectMode,
+      syllabusText,
+      syllabusMetaJson,
+      ts,
+      ts,
+    ]
   );
-  return getSubject(id)!;
+  return (await getSubject(id))!;
 }
 
-export function updateSubject(
+export async function updateSubject(
   id: string,
   patch: Partial<
     Pick<
@@ -2224,8 +2594,8 @@ export function updateSubject(
       | "last_studied_at"
     >
   >
-): Subject | null {
-  const existing = getSubject(id);
+): Promise<Subject | null> {
+  const existing = await getSubject(id);
   if (!existing) return null;
 
   const title = patch.title !== undefined ? patch.title.trim() : existing.title;
@@ -2265,13 +2635,12 @@ export function updateSubject(
       ? patch.last_studied_at
       : (existing.last_studied_at ?? null);
 
-  getDb()
-    .prepare(
-      `UPDATE subjects
-       SET title = ?, objective = ?, domain_category = ?, subject_mode = ?, syllabus_text = ?, syllabus_meta_json = ?, active_chunk_id = ?, active_objective_id = ?, last_studied_at = ?, updated_at = ?
-       WHERE id = ?`
-    )
-    .run(
+  const db = await getDbClient();
+  await db.execute(
+    `UPDATE subjects
+     SET title = ?, objective = ?, domain_category = ?, subject_mode = ?, syllabus_text = ?, syllabus_meta_json = ?, active_chunk_id = ?, active_objective_id = ?, last_studied_at = ?, updated_at = ?
+     WHERE id = ?`,
+    [
       title,
       objective,
       domain_category,
@@ -2282,46 +2651,62 @@ export function updateSubject(
       active_objective_id,
       last_studied_at,
       nowIso(),
-      id
-    );
+      id,
+    ]
+  );
 
   return getSubject(id);
 }
 
-export function deleteSubject(id: string): boolean {
-  const db = getDb();
-  const tx = db.transaction(() => {
+export async function deleteSubject(id: string): Promise<boolean> {
+  const db = await getDbClient();
+  const { deleted, chunkIds } = await db.transaction(async (tx) => {
     const chunkIds = (
-      db
-        .prepare("SELECT id FROM chunks WHERE subject_id = ?")
-        .all(id) as { id: string }[]
+      await tx.query<{ id: string }>(
+        "SELECT id FROM chunks WHERE subject_id = ?",
+        [id]
+      )
     ).map((r) => r.id);
-    db.prepare("DELETE FROM bulk_link_queue WHERE suggested_subject_id = ?").run(id);
-    db.prepare("DELETE FROM ca_entries WHERE subject_id = ?").run(id);
-    db.prepare("DELETE FROM ca_issue_threads WHERE subject_id = ?").run(id);
-    db.prepare("DELETE FROM ca_sources WHERE subject_id = ?").run(id);
-    db.prepare("DELETE FROM track_subjects WHERE subject_id = ?").run(id);
-    db.prepare("UPDATE exam_sections SET subject_id = NULL WHERE subject_id = ?").run(id);
-    db.prepare("DELETE FROM tutor_sessions WHERE subject_id = ?").run(id);
-    db.prepare("DELETE FROM knowledge_gaps WHERE subject_id = ?").run(id);
-    db.prepare("DELETE FROM chunk_dwell_segments WHERE subject_id = ?").run(id);
-    db.prepare("DELETE FROM notebook_source_links WHERE subject_id = ?").run(id);
-    db.prepare("DELETE FROM notebook_links WHERE subject_id = ?").run(id);
-    db.prepare("DELETE FROM studio_artifacts WHERE subject_id = ?").run(id);
-    db.prepare("DELETE FROM media_assets WHERE subject_id = ?").run(id);
-    db.prepare(
-      "DELETE FROM objective_items WHERE objective_id IN (SELECT id FROM subject_objectives WHERE subject_id = ?)"
-    ).run(id);
-    db.prepare("DELETE FROM subject_objectives WHERE subject_id = ?").run(id);
-    db.prepare("DELETE FROM video_bookmarks WHERE subject_id = ?").run(id);
-    db.prepare("DELETE FROM video_watch_states WHERE subject_id = ?").run(id);
-    db.prepare("DELETE FROM highlights WHERE subject_id = ?").run(id);
-    db.prepare("DELETE FROM study_materials WHERE subject_id = ?").run(id);
-    db.prepare("DELETE FROM search_index WHERE subject_id = ?").run(id);
-    const res = db.prepare("DELETE FROM subjects WHERE id = ?").run(id);
+    await tx.execute(
+      "DELETE FROM bulk_link_queue WHERE suggested_subject_id = ?",
+      [id]
+    );
+    await tx.execute("DELETE FROM ca_entries WHERE subject_id = ?", [id]);
+    await tx.execute("DELETE FROM ca_issue_threads WHERE subject_id = ?", [id]);
+    await tx.execute("DELETE FROM ca_sources WHERE subject_id = ?", [id]);
+    await tx.execute("DELETE FROM track_subjects WHERE subject_id = ?", [id]);
+    await tx.execute(
+      "UPDATE exam_sections SET subject_id = NULL WHERE subject_id = ?",
+      [id]
+    );
+    await tx.execute("DELETE FROM tutor_sessions WHERE subject_id = ?", [id]);
+    await tx.execute("DELETE FROM knowledge_gaps WHERE subject_id = ?", [id]);
+    await tx.execute("DELETE FROM chunk_dwell_segments WHERE subject_id = ?", [
+      id,
+    ]);
+    await tx.execute("DELETE FROM notebook_source_links WHERE subject_id = ?", [
+      id,
+    ]);
+    await tx.execute("DELETE FROM notebook_links WHERE subject_id = ?", [id]);
+    await tx.execute("DELETE FROM studio_artifacts WHERE subject_id = ?", [id]);
+    await tx.execute("DELETE FROM media_assets WHERE subject_id = ?", [id]);
+    await tx.execute(
+      "DELETE FROM objective_items WHERE objective_id IN (SELECT id FROM subject_objectives WHERE subject_id = ?)",
+      [id]
+    );
+    await tx.execute("DELETE FROM subject_objectives WHERE subject_id = ?", [
+      id,
+    ]);
+    await tx.execute("DELETE FROM video_bookmarks WHERE subject_id = ?", [id]);
+    await tx.execute("DELETE FROM video_watch_states WHERE subject_id = ?", [
+      id,
+    ]);
+    await tx.execute("DELETE FROM highlights WHERE subject_id = ?", [id]);
+    await tx.execute("DELETE FROM study_materials WHERE subject_id = ?", [id]);
+    await tx.execute("DELETE FROM search_index WHERE subject_id = ?", [id]);
+    const res = await tx.execute("DELETE FROM subjects WHERE id = ?", [id]);
     return { deleted: res.changes > 0, chunkIds };
   });
-  const { deleted, chunkIds } = tx();
   if (deleted) {
     const safeId = path.basename(id);
     const uploadRoot = path.resolve(UPLOAD_DIR);
@@ -2382,39 +2767,41 @@ export function deleteSubject(id: string): boolean {
 
 // ---------------- SOURCES & CHUNKS ----------------
 
-export function listSourcesBySubject(subjectId: string): Source[] {
-  return getDb()
-    .prepare(
-      "SELECT * FROM sources WHERE subject_id = ? ORDER BY created_at DESC"
-    )
-    .all(subjectId) as Source[];
+export async function listSourcesBySubject(
+  subjectId: string
+): Promise<Source[]> {
+  const db = await getDbClient();
+  return db.query<Source>(
+    "SELECT * FROM sources WHERE subject_id = ? ORDER BY created_at DESC",
+    [subjectId]
+  );
 }
 
-export function listChunksBySubject(subjectId: string): Chunk[] {
-  return getDb()
-    .prepare(
-      `SELECT c.*, s.title AS source_title, s.source_type AS source_type
-       FROM chunks c
-       JOIN sources s ON s.id = c.source_id
-       WHERE c.subject_id = ?
-       ORDER BY c.order_index ASC`
-    )
-    .all(subjectId) as Chunk[];
+export async function listChunksBySubject(subjectId: string): Promise<Chunk[]> {
+  const db = await getDbClient();
+  return db.query<Chunk>(
+    `SELECT c.*, s.title AS source_title, s.source_type AS source_type
+     FROM chunks c
+     JOIN sources s ON s.id = c.source_id
+     WHERE c.subject_id = ?
+     ORDER BY c.order_index ASC`,
+    [subjectId]
+  );
 }
 
-export function getChunk(id: string): Chunk | null {
-  const row = getDb()
-    .prepare(
-      `SELECT c.*, s.title AS source_title, s.source_type AS source_type
-       FROM chunks c
-       JOIN sources s ON s.id = c.source_id
-       WHERE c.id = ?`
-    )
-    .get(id) as Chunk | undefined;
+export async function getChunk(id: string): Promise<Chunk | null> {
+  const db = await getDbClient();
+  const row = await db.queryOne<Chunk>(
+    `SELECT c.*, s.title AS source_title, s.source_type AS source_type
+     FROM chunks c
+     JOIN sources s ON s.id = c.source_id
+     WHERE c.id = ?`,
+    [id]
+  );
   return row ?? null;
 }
 
-export function createSourceWithChunks(input: {
+export async function createSourceWithChunks(input: {
   id?: string;
   subject_id: string;
   title: string;
@@ -2432,8 +2819,8 @@ export function createSourceWithChunks(input: {
     media_start_sec?: number | null;
     media_end_sec?: number | null;
   }[];
-}): { source: Source; chunks: Chunk[] } {
-  const db = getDb();
+}): Promise<{ source: Source; chunks: Chunk[] }> {
+  const db = await getDbClient();
   const sourceId = input.id?.trim() || newId();
   const ts = nowIso();
   const fileName =
@@ -2446,113 +2833,127 @@ export function createSourceWithChunks(input: {
 
   const createdChunkIds: string[] = [];
 
-  const tx = db.transaction(() => {
-    db.prepare(
+  await db.transaction(async (tx) => {
+    await tx.execute(
       `INSERT INTO sources (id, subject_id, title, source_type, original_ref, raw_text, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      sourceId,
-      input.subject_id,
-      input.title,
-      input.source_type,
-      input.original_ref,
-      input.raw_text,
-      ts
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        sourceId,
+        input.subject_id,
+        input.title,
+        input.source_type,
+        input.original_ref,
+        input.raw_text,
+        ts,
+      ]
     );
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO study_materials (
          id, subject_id, title, source_type, file_name, chunk_count,
          is_active, language_mode, encoding_status, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      sourceId,
-      input.subject_id,
-      input.title,
-      input.source_type,
-      fileName,
-      input.chunks.length,
-      isActiveInt,
-      languageMode,
-      encodingStatus,
-      ts,
-      ts
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        sourceId,
+        input.subject_id,
+        input.title,
+        input.source_type,
+        fileName,
+        input.chunks.length,
+        isActiveInt,
+        languageMode,
+        encodingStatus,
+        ts,
+        ts,
+      ]
     );
 
-    const maxOrderRow = db
-      .prepare(
-        "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM chunks WHERE subject_id = ?"
-      )
-      .get(input.subject_id) as { max_idx: number };
-
-    let nextOrder = maxOrderRow.max_idx + 1;
-    const insertChunk = db.prepare(
-      `INSERT INTO chunks (id, subject_id, source_id, material_id, chapter_title, topic_title, order_index, content_markdown, status, scroll_progress, last_read_at, media_start_sec, media_end_sec)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unopened', 0, NULL, ?, ?)`
+    const maxOrderRow = await tx.queryOne<{ max_idx: number }>(
+      "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM chunks WHERE subject_id = ?",
+      [input.subject_id]
     );
+
+    let nextOrder = Number(maxOrderRow?.max_idx ?? -1) + 1;
 
     for (const ch of input.chunks) {
       const chunkId = newId();
-      insertChunk.run(
-        chunkId,
-        input.subject_id,
-        sourceId,
-        sourceId,
-        ch.chapter_title,
-        ch.topic_title,
-        nextOrder++,
-        ch.content_markdown,
-        ch.media_start_sec ?? null,
-        ch.media_end_sec ?? null
+      await tx.execute(
+        `INSERT INTO chunks (id, subject_id, source_id, material_id, chapter_title, topic_title, order_index, content_markdown, status, scroll_progress, last_read_at, media_start_sec, media_end_sec)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unopened', 0, NULL, ?, ?)`,
+        [
+          chunkId,
+          input.subject_id,
+          sourceId,
+          sourceId,
+          ch.chapter_title,
+          ch.topic_title,
+          nextOrder++,
+          ch.content_markdown,
+          ch.media_start_sec ?? null,
+          ch.media_end_sec ?? null,
+        ]
       );
       createdChunkIds.push(chunkId);
     }
 
     if (input.source_type === "youtube") {
       const videoId = parseYoutubeVideoIdForDb(input.original_ref) || "";
-      db.prepare(
+      await tx.execute(
         `INSERT OR IGNORE INTO video_watch_states (
           material_id, subject_id, video_id, video_url, duration_sec,
           last_position_sec, max_position_sec, watched_ranges_json,
           watched_seconds, watch_percent, completed, playback_rate,
           last_watched_at, updated_at
-        ) VALUES (?, ?, ?, ?, 0, 0, 0, '[]', 0, 0, 0, 1.0, NULL, ?)`
-      ).run(
-        sourceId,
-        input.subject_id,
-        videoId,
-        input.original_ref || (videoId ? `https://www.youtube.com/watch?v=${videoId}` : ""),
-        ts
+        ) VALUES (?, ?, ?, ?, 0, 0, 0, '[]', 0, 0, 0, 1.0, NULL, ?)`,
+        [
+          sourceId,
+          input.subject_id,
+          videoId,
+          input.original_ref ||
+            (videoId ? `https://www.youtube.com/watch?v=${videoId}` : ""),
+          ts,
+        ]
       );
     }
 
-    const subj = db
-      .prepare("SELECT active_chunk_id FROM subjects WHERE id = ?")
-      .get(input.subject_id) as { active_chunk_id: string | null } | undefined;
+    const subj = await tx.queryOne<{ active_chunk_id: string | null }>(
+      "SELECT active_chunk_id FROM subjects WHERE id = ?",
+      [input.subject_id]
+    );
 
     if (subj && !subj.active_chunk_id && createdChunkIds.length > 0) {
-      db.prepare(
-        "UPDATE subjects SET active_chunk_id = ?, updated_at = ? WHERE id = ?"
-      ).run(createdChunkIds[0], ts, input.subject_id);
-    } else {
-      db.prepare("UPDATE subjects SET updated_at = ? WHERE id = ?").run(
-        ts,
-        input.subject_id
+      await tx.execute(
+        "UPDATE subjects SET active_chunk_id = ?, updated_at = ? WHERE id = ?",
+        [createdChunkIds[0], ts, input.subject_id]
       );
+    } else {
+      await tx.execute("UPDATE subjects SET updated_at = ? WHERE id = ?", [
+        ts,
+        input.subject_id,
+      ]);
     }
   });
 
-  tx();
-
-  const source = db
-    .prepare("SELECT * FROM sources WHERE id = ?")
-    .get(sourceId) as Source;
-  const chunks = createdChunkIds.map((cid) => getChunk(cid)!);
+  const source = (await db.queryOne<Source>(
+    "SELECT * FROM sources WHERE id = ?",
+    [sourceId]
+  ))!;
+  const chunks =
+    createdChunkIds.length === 0
+      ? []
+      : await db.query<Chunk>(
+          `SELECT c.*, s.title AS source_title, s.source_type AS source_type
+           FROM chunks c
+           JOIN sources s ON s.id = c.source_id
+           WHERE c.source_id = ?
+           ORDER BY c.order_index ASC`,
+          [sourceId]
+        );
 
   return { source, chunks };
 }
 
-export function updateChunk(
+export async function updateChunk(
   id: string,
   patch: Partial<
     Pick<
@@ -2566,8 +2967,8 @@ export function updateChunk(
       | "media_end_sec"
     >
   > & { setAsActive?: boolean }
-): Chunk | null {
-  const existing = getChunk(id);
+): Promise<Chunk | null> {
+  const existing = await getChunk(id);
   if (!existing) return null;
 
   const chapter_title =
@@ -2605,236 +3006,260 @@ export function updateChunk(
       : (existing.media_end_sec ?? null);
   const ts = nowIso();
 
-  const db = getDb();
-  const tx = db.transaction(() => {
-    db.prepare(
+  const db = await getDbClient();
+  await db.transaction(async (tx) => {
+    await tx.execute(
       `UPDATE chunks
        SET chapter_title = ?, topic_title = ?, content_markdown = ?, status = ?, scroll_progress = ?, media_start_sec = ?, media_end_sec = ?, last_read_at = ?
-       WHERE id = ?`
-    ).run(
-      chapter_title,
-      topic_title,
-      content_markdown,
-      status,
-      scroll_progress,
-      media_start_sec,
-      media_end_sec,
-      ts,
-      id
+       WHERE id = ?`,
+      [
+        chapter_title,
+        topic_title,
+        content_markdown,
+        status,
+        scroll_progress,
+        media_start_sec,
+        media_end_sec,
+        ts,
+        id,
+      ]
     );
 
     if (patch.setAsActive) {
-      db.prepare(
-        "UPDATE subjects SET active_chunk_id = ?, last_studied_at = ?, updated_at = ? WHERE id = ?"
-      ).run(id, ts, ts, existing.subject_id);
+      await tx.execute(
+        "UPDATE subjects SET active_chunk_id = ?, last_studied_at = ?, updated_at = ? WHERE id = ?",
+        [id, ts, ts, existing.subject_id]
+      );
     } else {
-      db.prepare(
-        "UPDATE subjects SET last_studied_at = ?, updated_at = ? WHERE id = ?"
-      ).run(ts, ts, existing.subject_id);
+      await tx.execute(
+        "UPDATE subjects SET last_studied_at = ?, updated_at = ? WHERE id = ?",
+        [ts, ts, existing.subject_id]
+      );
     }
   });
-  tx();
 
   return getChunk(id);
 }
 
 // ---------------- EXPLANATIONS ----------------
 
-export function listExplanationsByChunk(chunkId: string): Explanation[] {
-  return getDb()
-    .prepare(
-      "SELECT * FROM explanations WHERE chunk_id = ? ORDER BY is_pinned DESC, order_index ASC, created_at DESC"
-    )
-    .all(chunkId) as Explanation[];
+export async function listExplanationsByChunk(
+  chunkId: string
+): Promise<Explanation[]> {
+  const db = await getDbClient();
+  return db.query<Explanation>(
+    "SELECT * FROM explanations WHERE chunk_id = ? ORDER BY is_pinned DESC, order_index ASC, created_at DESC",
+    [chunkId]
+  );
 }
 
-export function createExplanation(input: {
+export async function createExplanation(input: {
   chunk_id: string;
   selected_text: string;
   language_mode: LanguageMode;
   explanation_markdown: string;
-}): Explanation {
-  const db = getDb();
+}): Promise<Explanation> {
+  const db = await getDbClient();
   const id = newId();
   const ts = nowIso();
-  db.prepare(
+  await db.execute(
     `INSERT INTO explanations (id, chunk_id, selected_text, language_mode, explanation_markdown, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    input.chunk_id,
-    input.selected_text,
-    input.language_mode,
-    input.explanation_markdown,
-    ts
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      input.chunk_id,
+      input.selected_text,
+      input.language_mode,
+      input.explanation_markdown,
+      ts,
+    ]
   );
-  return db
-    .prepare("SELECT * FROM explanations WHERE id = ?")
-    .get(id) as Explanation;
+  return (await db.queryOne<Explanation>(
+    "SELECT * FROM explanations WHERE id = ?",
+    [id]
+  ))!;
 }
 
 // ---------------- DOUBTS ----------------
 
-export function listDoubtsByChunk(chunkId: string): DoubtMessage[] {
-  return getDb()
-    .prepare("SELECT * FROM doubts WHERE chunk_id = ? ORDER BY created_at ASC")
-    .all(chunkId) as DoubtMessage[];
+export async function listDoubtsByChunk(
+  chunkId: string
+): Promise<DoubtMessage[]> {
+  const db = await getDbClient();
+  return db.query<DoubtMessage>(
+    "SELECT * FROM doubts WHERE chunk_id = ? ORDER BY created_at ASC",
+    [chunkId]
+  );
 }
 
-export function createDoubtMessage(input: {
+export async function createDoubtMessage(input: {
   chunk_id: string;
   role: "user" | "assistant";
   message_markdown: string;
-}): DoubtMessage {
-  const db = getDb();
+}): Promise<DoubtMessage> {
+  const db = await getDbClient();
   const id = newId();
   const ts = nowIso();
-  db.prepare(
+  await db.execute(
     `INSERT INTO doubts (id, chunk_id, role, message_markdown, created_at)
-     VALUES (?, ?, ?, ?, ?)`
-  ).run(id, input.chunk_id, input.role, input.message_markdown, ts);
-  return db
-    .prepare("SELECT * FROM doubts WHERE id = ?")
-    .get(id) as DoubtMessage;
+     VALUES (?, ?, ?, ?, ?)`,
+    [id, input.chunk_id, input.role, input.message_markdown, ts]
+  );
+  return (await db.queryOne<DoubtMessage>("SELECT * FROM doubts WHERE id = ?", [
+    id,
+  ]))!;
 }
 
-export function clearDoubtsByChunk(chunkId: string): void {
-  getDb().prepare("DELETE FROM doubts WHERE chunk_id = ?").run(chunkId);
+export async function clearDoubtsByChunk(chunkId: string): Promise<void> {
+  const db = await getDbClient();
+  await db.execute("DELETE FROM doubts WHERE chunk_id = ?", [chunkId]);
 }
 
 // ---------------- ANOMALIES ----------------
 
-export function listAnomaliesByChunk(chunkId: string): Anomaly[] {
-  return getDb()
-    .prepare(
-      `SELECT a.*, c.topic_title, c.chapter_title
-       FROM anomalies a
-       JOIN chunks c ON c.id = a.chunk_id
-       WHERE a.chunk_id = ?
-       ORDER BY a.created_at DESC`
-    )
-    .all(chunkId) as Anomaly[];
+export async function listAnomaliesByChunk(
+  chunkId: string
+): Promise<Anomaly[]> {
+  const db = await getDbClient();
+  return db.query<Anomaly>(
+    `SELECT a.*, c.topic_title, c.chapter_title
+     FROM anomalies a
+     JOIN chunks c ON c.id = a.chunk_id
+     WHERE a.chunk_id = ?
+     ORDER BY a.created_at DESC`,
+    [chunkId]
+  );
 }
 
-export function listAnomaliesBySubject(subjectId: string): Anomaly[] {
-  return getDb()
-    .prepare(
-      `SELECT a.*, c.topic_title, c.chapter_title
-       FROM anomalies a
-       JOIN chunks c ON c.id = a.chunk_id
-       WHERE a.subject_id = ?
-       ORDER BY a.created_at DESC`
-    )
-    .all(subjectId) as Anomaly[];
+export async function listAnomaliesBySubject(
+  subjectId: string
+): Promise<Anomaly[]> {
+  const db = await getDbClient();
+  return db.query<Anomaly>(
+    `SELECT a.*, c.topic_title, c.chapter_title
+     FROM anomalies a
+     JOIN chunks c ON c.id = a.chunk_id
+     WHERE a.subject_id = ?
+     ORDER BY a.created_at DESC`,
+    [subjectId]
+  );
 }
 
-export function createAnomaly(input: {
+export async function createAnomaly(input: {
   subject_id: string;
   chunk_id: string;
   quoted_text: string;
   user_note: string;
-}): Anomaly {
-  const db = getDb();
+}): Promise<Anomaly> {
+  const db = await getDbClient();
   const id = newId();
   const ts = nowIso();
-  db.prepare(
+  await db.execute(
     `INSERT INTO anomalies (id, subject_id, chunk_id, quoted_text, user_note, status, created_at)
-     VALUES (?, ?, ?, ?, ?, 'open', ?)`
-  ).run(id, input.subject_id, input.chunk_id, input.quoted_text, input.user_note, ts);
-  return db
-    .prepare(
-      `SELECT a.*, c.topic_title, c.chapter_title
-       FROM anomalies a JOIN chunks c ON c.id = a.chunk_id WHERE a.id = ?`
-    )
-    .get(id) as Anomaly;
+     VALUES (?, ?, ?, ?, ?, 'open', ?)`,
+    [
+      id,
+      input.subject_id,
+      input.chunk_id,
+      input.quoted_text,
+      input.user_note,
+      ts,
+    ]
+  );
+  return (await db.queryOne<Anomaly>(
+    `SELECT a.*, c.topic_title, c.chapter_title
+     FROM anomalies a JOIN chunks c ON c.id = a.chunk_id WHERE a.id = ?`,
+    [id]
+  ))!;
 }
 
-export function updateAnomalyStatus(
+export async function updateAnomalyStatus(
   id: string,
   status: "open" | "resolved"
-): Anomaly | null {
-  const db = getDb();
-  const res = db
-    .prepare("UPDATE anomalies SET status = ? WHERE id = ?")
-    .run(status, id);
+): Promise<Anomaly | null> {
+  const db = await getDbClient();
+  const res = await db.execute("UPDATE anomalies SET status = ? WHERE id = ?", [
+    status,
+    id,
+  ]);
   if (res.changes === 0) return null;
-  return db
-    .prepare(
-      `SELECT a.*, c.topic_title, c.chapter_title
-       FROM anomalies a JOIN chunks c ON c.id = a.chunk_id WHERE a.id = ?`
-    )
-    .get(id) as Anomaly;
+  return db.queryOne<Anomaly>(
+    `SELECT a.*, c.topic_title, c.chapter_title
+     FROM anomalies a JOIN chunks c ON c.id = a.chunk_id WHERE a.id = ?`,
+    [id]
+  );
 }
 
 // ---------------- NOTES ----------------
 
-export function listNotesByChunk(chunkId: string): Note[] {
-  return getDb()
-    .prepare(
-      `SELECT n.*, c.topic_title, c.chapter_title
-       FROM notes n
-       LEFT JOIN chunks c ON c.id = n.chunk_id
-       WHERE n.chunk_id = ?
-       ORDER BY n.is_pinned DESC, n.order_index ASC, n.updated_at DESC`
-    )
-    .all(chunkId) as Note[];
+export async function listNotesByChunk(chunkId: string): Promise<Note[]> {
+  const db = await getDbClient();
+  return db.query<Note>(
+    `SELECT n.*, c.topic_title, c.chapter_title
+     FROM notes n
+     LEFT JOIN chunks c ON c.id = n.chunk_id
+     WHERE n.chunk_id = ?
+     ORDER BY n.is_pinned DESC, n.order_index ASC, n.updated_at DESC`,
+    [chunkId]
+  );
 }
 
-export function listNotesBySubject(subjectId: string): Note[] {
-  return getDb()
-    .prepare(
-      `SELECT n.*, c.topic_title, c.chapter_title
-       FROM notes n
-       LEFT JOIN chunks c ON c.id = n.chunk_id
-       WHERE n.subject_id = ?
-       ORDER BY n.is_pinned DESC, n.order_index ASC, n.updated_at DESC`
-    )
-    .all(subjectId) as Note[];
+export async function listNotesBySubject(subjectId: string): Promise<Note[]> {
+  const db = await getDbClient();
+  return db.query<Note>(
+    `SELECT n.*, c.topic_title, c.chapter_title
+     FROM notes n
+     LEFT JOIN chunks c ON c.id = n.chunk_id
+     WHERE n.subject_id = ?
+     ORDER BY n.is_pinned DESC, n.order_index ASC, n.updated_at DESC`,
+    [subjectId]
+  );
 }
 
-export function getNote(id: string): Note | null {
-  const row = getDb()
-    .prepare(
-      `SELECT n.*, c.topic_title, c.chapter_title
-       FROM notes n
-       LEFT JOIN chunks c ON c.id = n.chunk_id
-       WHERE n.id = ?`
-    )
-    .get(id) as Note | undefined;
+export async function getNote(id: string): Promise<Note | null> {
+  const db = await getDbClient();
+  const row = await db.queryOne<Note>(
+    `SELECT n.*, c.topic_title, c.chapter_title
+     FROM notes n
+     LEFT JOIN chunks c ON c.id = n.chunk_id
+     WHERE n.id = ?`,
+    [id]
+  );
   return row ?? null;
 }
 
-export function createNote(input: {
+export async function createNote(input: {
   subject_id: string;
   chunk_id: string | null;
   note_type: NoteType;
   content_markdown: string;
   image_path?: string | null;
-}): Note {
-  const db = getDb();
+}): Promise<Note> {
+  const db = await getDbClient();
   const id = newId();
   const ts = nowIso();
-  db.prepare(
+  await db.execute(
     `INSERT INTO notes (id, subject_id, chunk_id, note_type, content_markdown, image_path, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    input.subject_id,
-    input.chunk_id,
-    input.note_type,
-    input.content_markdown,
-    input.image_path ?? null,
-    ts,
-    ts
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      input.subject_id,
+      input.chunk_id,
+      input.note_type,
+      input.content_markdown,
+      input.image_path ?? null,
+      ts,
+      ts,
+    ]
   );
-  return getNote(id)!;
+  return (await getNote(id))!;
 }
 
-export function updateNote(
+export async function updateNote(
   id: string,
   patch: Partial<Pick<Note, "content_markdown" | "image_path">>
-): Note | null {
-  const existing = getNote(id);
+): Promise<Note | null> {
+  const existing = await getNote(id);
   if (!existing) return null;
   const content_markdown =
     patch.content_markdown !== undefined
@@ -2842,18 +3267,19 @@ export function updateNote(
       : existing.content_markdown;
   const image_path =
     patch.image_path !== undefined ? patch.image_path : existing.image_path;
-  getDb()
-    .prepare(
-      "UPDATE notes SET content_markdown = ?, image_path = ?, updated_at = ? WHERE id = ?"
-    )
-    .run(content_markdown, image_path, nowIso(), id);
+  const db = await getDbClient();
+  await db.execute(
+    "UPDATE notes SET content_markdown = ?, image_path = ?, updated_at = ? WHERE id = ?",
+    [content_markdown, image_path, nowIso(), id]
+  );
   return getNote(id);
 }
 
-export function deleteNote(id: string): boolean {
-  const existing = getNote(id);
+export async function deleteNote(id: string): Promise<boolean> {
+  const existing = await getNote(id);
   if (!existing) return false;
-  const res = getDb().prepare("DELETE FROM notes WHERE id = ?").run(id);
+  const db = await getDbClient();
+  const res = await db.execute("DELETE FROM notes WHERE id = ?", [id]);
   if (res.changes > 0 && existing.image_path) {
     const root = path.resolve(UPLOAD_DIR);
     const abs = path.resolve(root, existing.image_path);
@@ -2864,82 +3290,34 @@ export function deleteNote(id: string): boolean {
   return res.changes > 0;
 }
 
-// ---------------- FTS5 GLOBAL SEARCH ----------------
+// ---------------- GLOBAL FULL-TEXT SEARCH ----------------
 
-const FTS_BOOLEAN_OPS = new Set(["AND", "OR", "NOT"]);
-
-/**
- * Converts free-form user input into a safe FTS5 query string:
- * - Strips FTS5 syntax/punctuation (`"`, `'`, `*`, `:`, `^`, brackets) so
- *   column filters like `title:foo` or unmatched quotes never throw syntax errors.
- * - Preserves explicit uppercase `AND` / `OR` / `NOT` only when positioned as
- *   a binary operator between two valid terms.
- */
-function buildFtsQuery(rawQuery: string): string {
-  const rawTokens = rawQuery.trim().split(/\s+/).filter(Boolean);
-  const parts: string[] = [];
-  let pendingOp: string | null = null;
-
-  for (const token of rawTokens) {
-    if (FTS_BOOLEAN_OPS.has(token)) {
-      if (parts.length > 0 && pendingOp === null) {
-        pendingOp = token;
-      }
-      continue;
-    }
-
-    const cleaned = token.replace(/["'*:^(){}[\]]/g, "").trim();
-    if (!cleaned) continue;
-
-    if (parts.length > 0 && pendingOp) {
-      parts.push(pendingOp);
-    }
-    pendingOp = null;
-    parts.push(`"${cleaned}"*`);
-  }
-
-  return parts.join(" ");
-}
-
-export function searchFts(
+export async function searchFts(
   query: string,
   subjectId?: string,
   limit = 30,
   userId?: string | null
-): SearchHit[] {
-  const ftsQuery = buildFtsQuery(query);
-  if (!ftsQuery) return [];
+): Promise<SearchHit[]> {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
 
-  const db = getDb();
-  const userClause = isScopedUserId(userId) ? "AND s.user_id = ?" : "";
-  const baseSql = `
-    SELECT
-      si.entity_type,
-      si.entity_id,
-      si.subject_id,
-      si.chunk_id,
-      COALESCE(s.title, 'Unknown Subject') AS subject_title,
-      si.title,
-      snippet(search_index, 5, '[[MARK]]', '[[/MARK]]', '…', 20) AS snippet,
-      bm25(search_index) AS rank
-    FROM search_index si
-    LEFT JOIN subjects s ON s.id = si.subject_id
-    LEFT JOIN chunks c ON si.entity_type = 'chunk' AND c.id = si.entity_id
-    LEFT JOIN study_materials m ON m.id = COALESCE(c.material_id, c.source_id)
-    WHERE search_index MATCH ?
-    AND (si.entity_type != 'chunk' OR COALESCE(m.is_active, 1) = 1)
-    ${subjectId ? "AND si.subject_id = ?" : ""}
-    ${userClause}
-    ORDER BY rank
-    LIMIT ?
-  `;
-
+  const db = await getDbClient();
   try {
-    const params: unknown[] = [ftsQuery];
-    if (subjectId) params.push(subjectId);
-    if (isScopedUserId(userId)) params.push(userId);
-    params.push(limit);
-    return db.prepare(baseSql).all(...params) as SearchHit[];
+    const rows = await db.searchFullText(trimmed, {
+      subjectId,
+      limit,
+      userId,
+    });
+    return rows.map((row) => ({
+      entity_type: row.entity_type as SearchHit["entity_type"],
+      entity_id: row.entity_id,
+      subject_id: row.subject_id,
+      chunk_id: row.chunk_id,
+      subject_title: row.subject_title || "Unknown Subject",
+      title: row.title,
+      snippet: row.snippet,
+      rank: Number(row.rank ?? 0),
+    }));
   } catch {
     return [];
   }
@@ -2981,42 +3359,44 @@ function mapVisualRow(row: VisualRow): VisualExplanation {
   };
 }
 
-export function listVisualExplanationsByChunk(
+export async function listVisualExplanationsByChunk(
   chunkId: string
-): VisualExplanation[] {
-  const rows = getDb()
-    .prepare(
-      "SELECT * FROM visual_explanations WHERE chunk_id = ? ORDER BY is_pinned DESC, order_index ASC, created_at DESC"
-    )
-    .all(chunkId) as VisualRow[];
+): Promise<VisualExplanation[]> {
+  const db = await getDbClient();
+  const rows = await db.query<VisualRow>(
+    "SELECT * FROM visual_explanations WHERE chunk_id = ? ORDER BY is_pinned DESC, order_index ASC, created_at DESC",
+    [chunkId]
+  );
   return rows.map(mapVisualRow);
 }
 
-export function createVisualExplanation(input: {
+export async function createVisualExplanation(input: {
   chunk_id: string;
   selected_text: string;
   mode: VisualMode;
   language_mode: LanguageMode;
   stages: VisualStage[];
-}): VisualExplanation {
-  const db = getDb();
+}): Promise<VisualExplanation> {
+  const db = await getDbClient();
   const id = newId();
   const ts = nowIso();
-  db.prepare(
+  await db.execute(
     `INSERT INTO visual_explanations (id, chunk_id, selected_text, mode, language_mode, stages_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    input.chunk_id,
-    input.selected_text,
-    input.mode,
-    input.language_mode,
-    JSON.stringify(input.stages),
-    ts
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      input.chunk_id,
+      input.selected_text,
+      input.mode,
+      input.language_mode,
+      JSON.stringify(input.stages),
+      ts,
+    ]
   );
-  const row = db
-    .prepare("SELECT * FROM visual_explanations WHERE id = ?")
-    .get(id) as VisualRow;
+  const row = (await db.queryOne<VisualRow>(
+    "SELECT * FROM visual_explanations WHERE id = ?",
+    [id]
+  ))!;
   return mapVisualRow(row);
 }
 
@@ -3120,34 +3500,36 @@ function mapQuestionRow(row: EvaluationQuestionRow): EvaluationQuestion {
   };
 }
 
-export function listEvaluationsBySubject(subjectId: string): Evaluation[] {
-  const rows = getDb()
-    .prepare(
-      "SELECT * FROM evaluations WHERE subject_id = ? ORDER BY started_at DESC"
-    )
-    .all(subjectId) as EvaluationRow[];
+export async function listEvaluationsBySubject(
+  subjectId: string
+): Promise<Evaluation[]> {
+  const db = await getDbClient();
+  const rows = await db.query<EvaluationRow>(
+    "SELECT * FROM evaluations WHERE subject_id = ? ORDER BY started_at DESC",
+    [subjectId]
+  );
   return rows.map(mapEvaluationRow);
 }
 
-export function getEvaluationWithQuestions(evaluationId: string): {
+export async function getEvaluationWithQuestions(evaluationId: string): Promise<{
   evaluation: Evaluation;
   questions: EvaluationQuestion[];
-} | null {
-  const db = getDb();
-  const row = db
-    .prepare("SELECT * FROM evaluations WHERE id = ?")
-    .get(evaluationId) as EvaluationRow | undefined;
+} | null> {
+  const db = await getDbClient();
+  const row = await db.queryOne<EvaluationRow>(
+    "SELECT * FROM evaluations WHERE id = ?",
+    [evaluationId]
+  );
   if (!row) return null;
 
-  const qRows = db
-    .prepare(
-      `SELECT q.*, c.topic_title AS chunk_topic_title, c.chapter_title AS chunk_chapter_title
-       FROM evaluation_questions q
-       LEFT JOIN chunks c ON c.id = q.chunk_id
-       WHERE q.evaluation_id = ?
-       ORDER BY q.order_index ASC`
-    )
-    .all(evaluationId) as EvaluationQuestionRow[];
+  const qRows = await db.query<EvaluationQuestionRow>(
+    `SELECT q.*, c.topic_title AS chunk_topic_title, c.chapter_title AS chunk_chapter_title
+     FROM evaluation_questions q
+     LEFT JOIN chunks c ON c.id = q.chunk_id
+     WHERE q.evaluation_id = ?
+     ORDER BY q.order_index ASC`,
+    [evaluationId]
+  );
 
   return {
     evaluation: mapEvaluationRow(row),
@@ -3155,7 +3537,7 @@ export function getEvaluationWithQuestions(evaluationId: string): {
   };
 }
 
-export function createEvaluationWithQuestions(input: {
+export async function createEvaluationWithQuestions(input: {
   subject_id: string;
   title: string;
   syllabus_chunk_ids: string[];
@@ -3169,65 +3551,66 @@ export function createEvaluationWithQuestions(input: {
     prompt_markdown: string;
     options: string[] | null;
   }[];
-}): { evaluation: Evaluation; questions: EvaluationQuestion[] } {
-  const db = getDb();
+}): Promise<{ evaluation: Evaluation; questions: EvaluationQuestion[] }> {
+  const db = await getDbClient();
   const evalId = newId();
   const ts = nowIso();
 
-  const tx = db.transaction(() => {
-    db.prepare(
+  await db.transaction(async (tx) => {
+    await tx.execute(
       `INSERT INTO evaluations (
         id, subject_id, title, syllabus_chunk_ids_json, bloom_levels_json,
         difficulty, planned_duration_sec, actual_duration_sec, status, started_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'in_progress', ?)`
-    ).run(
-      evalId,
-      input.subject_id,
-      input.title,
-      JSON.stringify(input.syllabus_chunk_ids),
-      JSON.stringify(input.bloom_levels),
-      input.difficulty,
-      input.planned_duration_sec,
-      ts
-    );
-
-    const insertQ = db.prepare(
-      `INSERT INTO evaluation_questions (
-        id, evaluation_id, chunk_id, order_index, bloom_level, question_type,
-        prompt_markdown, options_json, user_answer_text, time_spent_sec
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0)`
-    );
-
-    input.questions.forEach((q, idx) => {
-      insertQ.run(
-        newId(),
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'in_progress', ?)`,
+      [
         evalId,
-        q.chunk_id,
-        idx,
-        q.bloom_level,
-        q.question_type,
-        q.prompt_markdown,
-        q.options ? JSON.stringify(q.options) : null
+        input.subject_id,
+        input.title,
+        JSON.stringify(input.syllabus_chunk_ids),
+        JSON.stringify(input.bloom_levels),
+        input.difficulty,
+        input.planned_duration_sec,
+        ts,
+      ]
+    );
+
+    for (let idx = 0; idx < input.questions.length; idx++) {
+      const q = input.questions[idx];
+      await tx.execute(
+        `INSERT INTO evaluation_questions (
+          id, evaluation_id, chunk_id, order_index, bloom_level, question_type,
+          prompt_markdown, options_json, user_answer_text, time_spent_sec
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0)`,
+        [
+          newId(),
+          evalId,
+          q.chunk_id,
+          idx,
+          q.bloom_level,
+          q.question_type,
+          q.prompt_markdown,
+          q.options ? JSON.stringify(q.options) : null,
+        ]
       );
-    });
+    }
   });
 
-  tx();
-  return getEvaluationWithQuestions(evalId)!;
+  return (await getEvaluationWithQuestions(evalId))!;
 }
 
-export function updateEvaluationQuestionAnswer(
+export async function updateEvaluationQuestionAnswer(
   questionId: string,
   patch: {
     user_answer_text?: string;
     user_answer_image_path?: string | null;
     time_spent_sec?: number;
   }
-): EvaluationQuestion | null {
-  const db = getDb();
-  const existing = db
-    .prepare("SELECT * FROM evaluation_questions WHERE id = ?")
-    .get(questionId) as EvaluationQuestionRow | undefined;
+): Promise<EvaluationQuestion | null> {
+  const db = await getDbClient();
+  const existing = await db.queryOne<EvaluationQuestionRow>(
+    "SELECT * FROM evaluation_questions WHERE id = ?",
+    [questionId]
+  );
   if (!existing) return null;
 
   const user_answer_text =
@@ -3243,35 +3626,35 @@ export function updateEvaluationQuestionAnswer(
       ? Math.max(0, Math.round(patch.time_spent_sec))
       : existing.time_spent_sec;
 
-  db.prepare(
+  await db.execute(
     `UPDATE evaluation_questions
      SET user_answer_text = ?, user_answer_image_path = ?, time_spent_sec = ?
-     WHERE id = ?`
-  ).run(user_answer_text, user_answer_image_path, time_spent_sec, questionId);
+     WHERE id = ?`,
+    [user_answer_text, user_answer_image_path, time_spent_sec, questionId]
+  );
 
-  const updated = db
-    .prepare(
-      `SELECT q.*, c.topic_title AS chunk_topic_title, c.chapter_title AS chunk_chapter_title
-       FROM evaluation_questions q
-       LEFT JOIN chunks c ON c.id = q.chunk_id
-       WHERE q.id = ?`
-    )
-    .get(questionId) as EvaluationQuestionRow;
+  const updated = (await db.queryOne<EvaluationQuestionRow>(
+    `SELECT q.*, c.topic_title AS chunk_topic_title, c.chapter_title AS chunk_chapter_title
+     FROM evaluation_questions q
+     LEFT JOIN chunks c ON c.id = q.chunk_id
+     WHERE q.id = ?`,
+    [questionId]
+  ))!;
   return mapQuestionRow(updated);
 }
 
-export function updateEvaluationElapsedTime(
+export async function updateEvaluationElapsedTime(
   evaluationId: string,
   actualDurationSec: number
-): void {
-  getDb()
-    .prepare(
-      "UPDATE evaluations SET actual_duration_sec = ? WHERE id = ? AND status = 'in_progress'"
-    )
-    .run(Math.max(0, Math.round(actualDurationSec)), evaluationId);
+): Promise<void> {
+  const db = await getDbClient();
+  await db.execute(
+    "UPDATE evaluations SET actual_duration_sec = ? WHERE id = ? AND status = 'in_progress'",
+    [Math.max(0, Math.round(actualDurationSec)), evaluationId]
+  );
 }
 
-export function completeEvaluationAndUpdateChunks(input: {
+export async function completeEvaluationAndUpdateChunks(input: {
   evaluation_id: string;
   actual_duration_sec: number;
   status: "completed" | "overtime_submitted";
@@ -3285,13 +3668,13 @@ export function completeEvaluationAndUpdateChunks(input: {
     ai_feedback_markdown: string;
     ideal_answer_markdown: string;
   }[];
-}): {
+}): Promise<{
   evaluation: Evaluation;
   questions: EvaluationQuestion[];
   updatedChunks: { chunk_id: string; status: ChunkStatus; avgScore: number }[];
-} | null {
-  const db = getDb();
-  const current = getEvaluationWithQuestions(input.evaluation_id);
+} | null> {
+  const db = await getDbClient();
+  const current = await getEvaluationWithQuestions(input.evaluation_id);
   if (!current) return null;
 
   const ts = nowIso();
@@ -3301,15 +3684,13 @@ export function completeEvaluationAndUpdateChunks(input: {
     avgScore: number;
   }[] = [];
 
-  const tx = db.transaction(() => {
-    const updateRes = db
-      .prepare(
-        `UPDATE evaluations
-         SET actual_duration_sec = ?, status = ?, mastery_score = ?, time_value_score = ?,
-             overall_rating = ?, ai_summary_markdown = ?, completed_at = ?
-         WHERE id = ? AND status = 'in_progress'`
-      )
-      .run(
+  const committed = await db.transaction(async (tx) => {
+    const updateRes = await tx.execute(
+      `UPDATE evaluations
+       SET actual_duration_sec = ?, status = ?, mastery_score = ?, time_value_score = ?,
+           overall_rating = ?, ai_summary_markdown = ?, completed_at = ?
+       WHERE id = ? AND status = 'in_progress'`,
+      [
         Math.max(0, Math.round(input.actual_duration_sec)),
         input.status,
         input.mastery_score,
@@ -3317,18 +3698,13 @@ export function completeEvaluationAndUpdateChunks(input: {
         input.overall_rating,
         input.ai_summary_markdown,
         ts,
-        input.evaluation_id
-      );
+        input.evaluation_id,
+      ]
+    );
 
     if (updateRes.changes === 0) {
       return false;
     }
-
-    const updateQ = db.prepare(
-      `UPDATE evaluation_questions
-       SET ai_score = ?, ai_feedback_markdown = ?, ideal_answer_markdown = ?
-       WHERE id = ? AND evaluation_id = ?`
-    );
 
     const chunkScores = new Map<string, number[]>();
     const qToChunk = new Map<string, string>(
@@ -3337,12 +3713,17 @@ export function completeEvaluationAndUpdateChunks(input: {
 
     for (const g of input.questionGrades) {
       const clamped = Math.min(100, Math.max(0, Math.round(g.ai_score)));
-      updateQ.run(
-        clamped,
-        g.ai_feedback_markdown,
-        g.ideal_answer_markdown,
-        g.question_id,
-        input.evaluation_id
+      await tx.execute(
+        `UPDATE evaluation_questions
+         SET ai_score = ?, ai_feedback_markdown = ?, ideal_answer_markdown = ?
+         WHERE id = ? AND evaluation_id = ?`,
+        [
+          clamped,
+          g.ai_feedback_markdown,
+          g.ideal_answer_markdown,
+          g.question_id,
+          input.evaluation_id,
+        ]
       );
       const cid = qToChunk.get(g.question_id);
       if (cid) {
@@ -3352,9 +3733,6 @@ export function completeEvaluationAndUpdateChunks(input: {
       }
     }
 
-    const updateChunkStmt = db.prepare(
-      "UPDATE chunks SET status = ? WHERE id = ?"
-    );
     for (const [cid, scores] of chunkScores.entries()) {
       const avg = Math.round(
         scores.reduce((a, b) => a + b, 0) / scores.length
@@ -3366,29 +3744,33 @@ export function completeEvaluationAndUpdateChunks(input: {
         nextStatus = "needs_review";
       }
       if (nextStatus) {
-        updateChunkStmt.run(nextStatus, cid);
+        await tx.execute("UPDATE chunks SET status = ? WHERE id = ?", [
+          nextStatus,
+          cid,
+        ]);
         updatedChunks.push({ chunk_id: cid, status: nextStatus, avgScore: avg });
       }
     }
 
-    db.prepare("UPDATE subjects SET updated_at = ? WHERE id = ?").run(
+    await tx.execute("UPDATE subjects SET updated_at = ? WHERE id = ?", [
       ts,
-      current.evaluation.subject_id
-    );
+      current.evaluation.subject_id,
+    ]);
     return true;
   });
 
-  const committed = tx();
   if (!committed) {
     throw new ConflictError("This evaluation has already been submitted.");
   }
-  const refreshed = getEvaluationWithQuestions(input.evaluation_id)!;
+  const refreshed = (await getEvaluationWithQuestions(input.evaluation_id))!;
   return { ...refreshed, updatedChunks };
 }
 
-export function getSubjectDashboardData(subjectId: string): SubjectDashboardData {
-  const db = getDb();
-  const chunks = listChunksBySubject(subjectId);
+export async function getSubjectDashboardData(
+  subjectId: string
+): Promise<SubjectDashboardData> {
+  const db = await getDbClient();
+  const chunks = await listChunksBySubject(subjectId);
 
   const counts = {
     total: chunks.length,
@@ -3401,19 +3783,18 @@ export function getSubjectDashboardData(subjectId: string): SubjectDashboardData
     verified: chunks.filter((c) => c.status === "verified").length,
   };
 
-  const bloomRows = db
-    .prepare(
-      `SELECT q.bloom_level, COUNT(*) AS cnt, AVG(q.ai_score) AS avg_score
-       FROM evaluation_questions q
-       JOIN evaluations e ON e.id = q.evaluation_id
-       WHERE e.subject_id = ? AND q.ai_score IS NOT NULL
-       GROUP BY q.bloom_level`
-    )
-    .all(subjectId) as {
+  const bloomRows = await db.query<{
     bloom_level: BloomLevel;
     cnt: number;
     avg_score: number | null;
-  }[];
+  }>(
+    `SELECT q.bloom_level, COUNT(*) AS cnt, AVG(q.ai_score) AS avg_score
+     FROM evaluation_questions q
+     JOIN evaluations e ON e.id = q.evaluation_id
+     WHERE e.subject_id = ? AND q.ai_score IS NOT NULL
+     GROUP BY q.bloom_level`,
+    [subjectId]
+  );
 
   const bloomMap = new Map(bloomRows.map((r) => [r.bloom_level, r]));
   const bloomProfile: BloomProfileStat[] = BLOOM_LEVELS.map((b) => {
@@ -3421,20 +3802,19 @@ export function getSubjectDashboardData(subjectId: string): SubjectDashboardData
     return {
       level: b.id,
       label: b.label,
-      question_count: row ? row.cnt : 0,
+      question_count: row ? Number(row.cnt) : 0,
       average_score:
-        row && row.avg_score !== null ? Math.round(row.avg_score) : null,
+        row && row.avg_score !== null ? Math.round(Number(row.avg_score)) : null,
     };
   });
 
-  const evaluations = listEvaluationsBySubject(subjectId);
-  const liveSessions = listLiveSessionsBySubject(subjectId);
+  const evaluations = await listEvaluationsBySubject(subjectId);
+  const liveSessions = await listLiveSessionsBySubject(subjectId);
   const needsReviewChunks = chunks.filter((c) => c.status === "needs_review");
-  const openAnomaliesRow = db
-    .prepare(
-      "SELECT COUNT(*) AS cnt FROM anomalies WHERE subject_id = ? AND status = 'open'"
-    )
-    .get(subjectId) as { cnt: number };
+  const openAnomaliesRow = await db.queryOne<{ cnt: number }>(
+    "SELECT COUNT(*) AS cnt FROM anomalies WHERE subject_id = ? AND status = 'open'",
+    [subjectId]
+  );
 
   return {
     counts,
@@ -3442,7 +3822,7 @@ export function getSubjectDashboardData(subjectId: string): SubjectDashboardData
     evaluations,
     liveSessions,
     needsReviewChunks,
-    openAnomaliesCount: openAnomaliesRow.cnt,
+    openAnomaliesCount: Number(openAnomaliesRow?.cnt ?? 0),
   };
 }
 
@@ -3510,30 +3890,32 @@ function mapLiveSessionRow(row: LiveSessionRow): LiveSession {
   };
 }
 
-export function listLiveSessionsBySubject(subjectId: string): LiveSession[] {
-  const rows = getDb()
-    .prepare(
-      "SELECT * FROM live_sessions WHERE subject_id = ? ORDER BY started_at DESC"
-    )
-    .all(subjectId) as LiveSessionRow[];
+export async function listLiveSessionsBySubject(
+  subjectId: string
+): Promise<LiveSession[]> {
+  const db = await getDbClient();
+  const rows = await db.query<LiveSessionRow>(
+    "SELECT * FROM live_sessions WHERE subject_id = ? ORDER BY started_at DESC",
+    [subjectId]
+  );
   return rows.map(mapLiveSessionRow);
 }
 
-export function getLiveSessionWithTurns(sessionId: string): {
+export async function getLiveSessionWithTurns(sessionId: string): Promise<{
   session: LiveSession;
   turns: LiveTurn[];
-} | null {
-  const db = getDb();
-  const row = db
-    .prepare("SELECT * FROM live_sessions WHERE id = ?")
-    .get(sessionId) as LiveSessionRow | undefined;
+} | null> {
+  const db = await getDbClient();
+  const row = await db.queryOne<LiveSessionRow>(
+    "SELECT * FROM live_sessions WHERE id = ?",
+    [sessionId]
+  );
   if (!row) return null;
 
-  const turns = db
-    .prepare(
-      "SELECT * FROM live_turns WHERE session_id = ? ORDER BY turn_index ASC, created_at ASC"
-    )
-    .all(sessionId) as LiveTurn[];
+  const turns = await db.query<LiveTurn>(
+    "SELECT * FROM live_turns WHERE session_id = ? ORDER BY turn_index ASC, created_at ASC",
+    [sessionId]
+  );
 
   return {
     session: mapLiveSessionRow(row),
@@ -3541,7 +3923,7 @@ export function getLiveSessionWithTurns(sessionId: string): {
   };
 }
 
-export function createLiveSession(input: {
+export async function createLiveSession(input: {
   subject_id: string;
   chunk_id: string | null;
   session_type: LiveSessionType;
@@ -3551,33 +3933,34 @@ export function createLiveSession(input: {
   difficulty: EvaluationDifficulty;
   language_mode: LanguageMode;
   planned_duration_sec: number;
-}): LiveSession {
-  const db = getDb();
+}): Promise<LiveSession> {
+  const db = await getDbClient();
   const id = newId();
   const ts = nowIso();
-  db.prepare(
+  await db.execute(
     `INSERT INTO live_sessions (
       id, subject_id, chunk_id, session_type, simulation_role,
       syllabus_chunk_ids_json, bloom_levels_json, difficulty, language_mode,
       planned_duration_sec, actual_duration_sec, started_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
-  ).run(
-    id,
-    input.subject_id,
-    input.chunk_id,
-    input.session_type,
-    input.simulation_role,
-    JSON.stringify(input.syllabus_chunk_ids),
-    JSON.stringify(input.bloom_levels),
-    input.difficulty,
-    input.language_mode,
-    input.planned_duration_sec,
-    ts
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+    [
+      id,
+      input.subject_id,
+      input.chunk_id,
+      input.session_type,
+      input.simulation_role,
+      JSON.stringify(input.syllabus_chunk_ids),
+      JSON.stringify(input.bloom_levels),
+      input.difficulty,
+      input.language_mode,
+      input.planned_duration_sec,
+      ts,
+    ]
   );
-  return getLiveSessionWithTurns(id)!.session;
+  return (await getLiveSessionWithTurns(id))!.session;
 }
 
-export function updateLiveSession(
+export async function updateLiveSession(
   sessionId: string,
   patch: Partial<
     Pick<
@@ -3588,18 +3971,17 @@ export function updateLiveSession(
       | "local_fallback_filename"
     >
   >
-): LiveSession | null {
-  const current = getLiveSessionWithTurns(sessionId);
+): Promise<LiveSession | null> {
+  const current = await getLiveSessionWithTurns(sessionId);
   if (!current) return null;
   const s = current.session;
 
-  getDb()
-    .prepare(
-      `UPDATE live_sessions
-       SET actual_duration_sec = ?, drive_file_id = ?, drive_web_view_link = ?, local_fallback_filename = ?
-       WHERE id = ?`
-    )
-    .run(
+  const db = await getDbClient();
+  await db.execute(
+    `UPDATE live_sessions
+     SET actual_duration_sec = ?, drive_file_id = ?, drive_web_view_link = ?, local_fallback_filename = ?
+     WHERE id = ?`,
+    [
       patch.actual_duration_sec !== undefined
         ? Math.max(0, Math.round(patch.actual_duration_sec))
         : s.actual_duration_sec,
@@ -3610,54 +3992,54 @@ export function updateLiveSession(
       patch.local_fallback_filename !== undefined
         ? patch.local_fallback_filename
         : s.local_fallback_filename,
-      sessionId
-    );
-  return getLiveSessionWithTurns(sessionId)!.session;
+      sessionId,
+    ]
+  );
+  return (await getLiveSessionWithTurns(sessionId))!.session;
 }
 
-export function appendLiveTurn(input: {
+export async function appendLiveTurn(input: {
   session_id: string;
   speaker: "user" | "ai";
   transcript_text: string;
   timestamp_sec: number;
-}): LiveTurn {
-  const db = getDb();
+}): Promise<LiveTurn> {
+  const db = await getDbClient();
   const id = newId();
   const ts = nowIso();
   const safeTimestamp = Number.isFinite(input.timestamp_sec)
     ? Math.max(0, Math.round(input.timestamp_sec))
     : 0;
 
-  const tx = db.transaction(() => {
-    const maxRow = db
-      .prepare(
-        "SELECT COALESCE(MAX(turn_index), -1) AS max_idx FROM live_turns WHERE session_id = ?"
-      )
-      .get(input.session_id) as { max_idx: number };
-    const turnIndex = maxRow.max_idx + 1;
+  return db.transaction(async (tx) => {
+    const maxRow = await tx.queryOne<{ max_idx: number }>(
+      "SELECT COALESCE(MAX(turn_index), -1) AS max_idx FROM live_turns WHERE session_id = ?",
+      [input.session_id]
+    );
+    const turnIndex = Number(maxRow?.max_idx ?? -1) + 1;
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO live_turns (id, session_id, turn_index, speaker, transcript_text, timestamp_sec, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      input.session_id,
-      turnIndex,
-      input.speaker,
-      input.transcript_text.trim(),
-      safeTimestamp,
-      ts
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        input.session_id,
+        turnIndex,
+        input.speaker,
+        input.transcript_text.trim(),
+        safeTimestamp,
+        ts,
+      ]
     );
 
-    return db
-      .prepare("SELECT * FROM live_turns WHERE id = ?")
-      .get(id) as LiveTurn;
+    return (await tx.queryOne<LiveTurn>(
+      "SELECT * FROM live_turns WHERE id = ?",
+      [id]
+    ))!;
   });
-
-  return tx();
 }
 
-export function completeLiveSessionAndUpdateChunks(input: {
+export async function completeLiveSessionAndUpdateChunks(input: {
   session_id: string;
   actual_duration_sec: number;
   mastery_score: number;
@@ -3666,13 +4048,13 @@ export function completeLiveSessionAndUpdateChunks(input: {
   overall_rating: number;
   ai_debrief_markdown: string;
   chunkScores?: { chunk_id: string; score: number }[];
-}): {
+}): Promise<{
   session: LiveSession;
   turns: LiveTurn[];
   updatedChunks: { chunk_id: string; status: ChunkStatus; score: number }[];
-} | null {
-  const db = getDb();
-  const existing = getLiveSessionWithTurns(input.session_id);
+} | null> {
+  const db = await getDbClient();
+  const existing = await getLiveSessionWithTurns(input.session_id);
   if (!existing) return null;
 
   const ts = nowIso();
@@ -3682,15 +4064,13 @@ export function completeLiveSessionAndUpdateChunks(input: {
     score: number;
   }[] = [];
 
-  const tx = db.transaction(() => {
-    const updateRes = db
-      .prepare(
-        `UPDATE live_sessions
-         SET actual_duration_sec = ?, mastery_score = ?, clarity_score = ?,
-             time_value_score = ?, overall_rating = ?, ai_debrief_markdown = ?, completed_at = ?
-         WHERE id = ? AND completed_at IS NULL`
-      )
-      .run(
+  const committed = await db.transaction(async (tx) => {
+    const updateRes = await tx.execute(
+      `UPDATE live_sessions
+       SET actual_duration_sec = ?, mastery_score = ?, clarity_score = ?,
+           time_value_score = ?, overall_rating = ?, ai_debrief_markdown = ?, completed_at = ?
+       WHERE id = ? AND completed_at IS NULL`,
+      [
         Math.max(0, Math.round(input.actual_duration_sec)),
         input.mastery_score,
         input.clarity_score,
@@ -3698,16 +4078,13 @@ export function completeLiveSessionAndUpdateChunks(input: {
         input.overall_rating,
         input.ai_debrief_markdown,
         ts,
-        input.session_id
-      );
+        input.session_id,
+      ]
+    );
 
     if (updateRes.changes === 0) {
       return false;
     }
-
-    const updateChunkStmt = db.prepare(
-      "UPDATE chunks SET status = ? WHERE id = ?"
-    );
 
     const scoresList =
       input.chunkScores && input.chunkScores.length > 0
@@ -3722,7 +4099,10 @@ export function completeLiveSessionAndUpdateChunks(input: {
       if (item.score >= 75) nextStatus = "verified";
       else if (item.score < 55) nextStatus = "needs_review";
       if (nextStatus) {
-        updateChunkStmt.run(nextStatus, item.chunk_id);
+        await tx.execute("UPDATE chunks SET status = ? WHERE id = ?", [
+          nextStatus,
+          item.chunk_id,
+        ]);
         updatedChunks.push({
           chunk_id: item.chunk_id,
           status: nextStatus,
@@ -3731,18 +4111,17 @@ export function completeLiveSessionAndUpdateChunks(input: {
       }
     }
 
-    db.prepare("UPDATE subjects SET updated_at = ? WHERE id = ?").run(
+    await tx.execute("UPDATE subjects SET updated_at = ? WHERE id = ?", [
       ts,
-      existing.session.subject_id
-    );
+      existing.session.subject_id,
+    ]);
     return true;
   });
 
-  const committed = tx();
   if (!committed) {
     throw new ConflictError("This live session has already been completed.");
   }
-  const refreshed = getLiveSessionWithTurns(input.session_id)!;
+  const refreshed = (await getLiveSessionWithTurns(input.session_id))!;
   return { ...refreshed, updatedChunks };
 }
 

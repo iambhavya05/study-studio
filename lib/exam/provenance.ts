@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
-import { getDb, getSetting } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
+import { getSetting } from "@/lib/db";
 import { completeStructuredJson, hasConfiguredApiKey } from "@/lib/ai/provider";
 import { detectMojibake } from "@/lib/pdf/mojibake";
 import type {
@@ -9,7 +10,7 @@ import type {
   SyllabusLinkType,
 } from "@/types/study-studio-v6-5";
 
-const FAST_GEMINI_MODEL = "gemini-4-hydrogen";
+const FAST_GEMINI_MODEL = "gemini-helium";
 
 export type ChunkProvenanceType =
   | "pdf_page"
@@ -199,7 +200,7 @@ function extractGeminiResponseText(res: unknown): string {
 }
 
 /**
- * Shared BYOK Gemini 4 Hydrogen / configured provider structured JSON helper.
+ * Shared BYOK Gemini Helium / configured provider structured JSON helper.
  * Always disables retries (`attempts: 1`) and uses `ThinkingLevel.LOW` (never MINIMAL).
  */
 export async function callTieredGeminiJson<T>(opts: {
@@ -209,8 +210,8 @@ export async function callTieredGeminiJson<T>(opts: {
   temperature?: number;
   maxTokens?: number;
 }): Promise<T | null> {
-  const geminiKey = (getSetting("gemini_api_key") || "").trim();
-  const configuredProvider = (getSetting("ai_provider") || "gemini").trim();
+  const geminiKey = ((await getSetting("gemini_api_key")) || "").trim();
+  const configuredProvider = ((await getSetting("ai_provider")) || "gemini").trim();
 
   if (geminiKey && configuredProvider === "gemini") {
     try {
@@ -239,7 +240,7 @@ export async function callTieredGeminiJson<T>(opts: {
     return null;
   }
 
-  if (hasConfiguredApiKey()) {
+  if (await hasConfiguredApiKey()) {
     try {
       const raw = await completeStructuredJson({
         systemInstruction: opts.systemInstruction,
@@ -362,7 +363,7 @@ async function proofreadLayer2Text(
   meta: { topicTitle: string; chapterTitle: string; useAi: boolean }
 ): Promise<string> {
   const deterministic = cleanTextDeterministically(rawText);
-  if (!meta.useAi || !hasConfiguredApiKey()) {
+  if (!meta.useAi || !(await hasConfiguredApiKey())) {
     return deterministic;
   }
   if (!shouldAttemptAiCleanup(rawText) && !shouldAttemptAiCleanup(deterministic)) {
@@ -513,12 +514,12 @@ function sqlIn(values: string[]): string {
   return values.map(() => "?").join(",");
 }
 
-function fetchTargetChunks(opts: {
+async function fetchTargetChunks(opts: {
   chunkIds?: string[];
   subjectId?: string;
   limit?: number;
-}): ChunkProvenanceRow[] {
-  const db = getDb();
+}): Promise<ChunkProvenanceRow[]> {
+  const db = await getDbClient();
   const clauses: string[] = [];
   const params: unknown[] = [];
 
@@ -541,43 +542,45 @@ function fetchTargetChunks(opts: {
     typeof opts.limit === "number" && opts.limit > 0
       ? `LIMIT ${Math.min(500, Math.round(opts.limit))}`
       : "";
+  const tieBreaker = db.dialect === "sqlite" ? "c.rowid" : "c.id";
 
-  return db
-    .prepare(
-      `SELECT c.id, c.subject_id, c.source_id, c.material_id, c.chapter_title,
-              c.topic_title, c.order_index, c.content_markdown, c.raw_text,
-              c.cleaned_text, c.provenance_type, c.source_page_ref, c.is_verified,
-              c.status, c.media_start_sec, c.media_end_sec,
-              COALESCE(s.source_type, sm.source_type, 'manual') AS source_type,
-              s.title AS source_title,
-              s.original_ref AS source_original_ref,
-              subj.subject_mode AS subject_mode
-       FROM chunks c
-       LEFT JOIN sources s ON s.id = c.source_id
-       LEFT JOIN study_materials sm ON sm.id = COALESCE(c.material_id, c.source_id)
-       LEFT JOIN subjects subj ON subj.id = c.subject_id
-       ${where}
-       ORDER BY c.order_index ASC, c.rowid ASC
-       ${limitSql}`
-    )
-    .all(...params) as ChunkProvenanceRow[];
+  return db.query<ChunkProvenanceRow>(
+    `SELECT c.id, c.subject_id, c.source_id, c.material_id, c.chapter_title,
+            c.topic_title, c.order_index, c.content_markdown, c.raw_text,
+            c.cleaned_text, c.provenance_type, c.source_page_ref, c.is_verified,
+            c.status, c.media_start_sec, c.media_end_sec,
+            COALESCE(s.source_type, sm.source_type, 'manual') AS source_type,
+            s.title AS source_title,
+            s.original_ref AS source_original_ref,
+            subj.subject_mode AS subject_mode
+     FROM chunks c
+     LEFT JOIN sources s ON s.id = c.source_id
+     LEFT JOIN study_materials sm ON sm.id = COALESCE(c.material_id, c.source_id)
+     LEFT JOIN subjects subj ON subj.id = c.subject_id
+     ${where}
+     ORDER BY c.order_index ASC, ${tieBreaker} ASC
+     ${limitSql}`,
+    params
+  );
 }
 
-function loadCaEntriesByChunkIds(chunkIds: string[]): Map<string, CaEntryMetaRow> {
+async function loadCaEntriesByChunkIds(
+  chunkIds: string[]
+): Promise<Map<string, CaEntryMetaRow>> {
   const map = new Map<string, CaEntryMetaRow>();
   if (chunkIds.length === 0) return map;
 
-  const rows = getDb()
-    .prepare(
-      `SELECT ce.id, ce.subject_id, ce.ca_source_id, ce.chunk_id, ce.event_date,
-              ce.publication_name, ce.headline, ce.theme, ce.summary_markdown,
-              ce.key_facts_json, ce.status, cs.material_id
-       FROM ca_entries ce
-       LEFT JOIN ca_sources cs ON cs.id = ce.ca_source_id
-       WHERE ce.chunk_id IN (${sqlIn(chunkIds)})
-       ORDER BY ce.event_date DESC, ce.created_at DESC`
-    )
-    .all(...chunkIds) as CaEntryMetaRow[];
+  const db = await getDbClient();
+  const rows = await db.query<CaEntryMetaRow>(
+    `SELECT ce.id, ce.subject_id, ce.ca_source_id, ce.chunk_id, ce.event_date,
+            ce.publication_name, ce.headline, ce.theme, ce.summary_markdown,
+            ce.key_facts_json, ce.status, cs.material_id
+     FROM ca_entries ce
+     LEFT JOIN ca_sources cs ON cs.id = ce.ca_source_id
+     WHERE ce.chunk_id IN (${sqlIn(chunkIds)})
+     ORDER BY ce.event_date DESC, ce.created_at DESC`,
+    chunkIds
+  );
 
   for (const row of rows) {
     if (row.chunk_id && !map.has(row.chunk_id)) {
@@ -587,26 +590,25 @@ function loadCaEntriesByChunkIds(chunkIds: string[]): Map<string, CaEntryMetaRow
   return map;
 }
 
-function loadMediaForChunks(
+async function loadMediaForChunks(
   chunks: Array<{ id: string; material_id: string | null; source_id?: string | null }>
-): {
+): Promise<{
   pathsByChunk: Map<string, string[]>;
   pagesByChunk: Map<string, number[]>;
-} {
+}> {
   const pathsByChunk = new Map<string, string[]>();
   const pagesByChunk = new Map<string, number[]>();
   if (chunks.length === 0) return { pathsByChunk, pagesByChunk };
 
-  const db = getDb();
+  const db = await getDbClient();
   const chunkIds = Array.from(new Set(chunks.map((c) => c.id)));
-  const directAssets = db
-    .prepare(
-      `SELECT id, subject_id, material_id, chunk_id, page_number, file_path
-       FROM media_assets
-       WHERE chunk_id IN (${sqlIn(chunkIds)})
-       ORDER BY COALESCE(page_number, 0) ASC, created_at ASC`
-    )
-    .all(...chunkIds) as MediaAssetMetaRow[];
+  const directAssets = await db.query<MediaAssetMetaRow>(
+    `SELECT id, subject_id, material_id, chunk_id, page_number, file_path
+     FROM media_assets
+     WHERE chunk_id IN (${sqlIn(chunkIds)})
+     ORDER BY COALESCE(page_number, 0) ASC, created_at ASC`,
+    chunkIds
+  );
 
   const pushAsset = (chunkId: string, asset: MediaAssetMetaRow) => {
     const normalizedPath = asset.file_path.replace(/\\/g, "/");
@@ -640,28 +642,26 @@ function loadMediaForChunks(
     )
   );
   if (matIds.length > 0) {
-    const countRows = db
-      .prepare(
-        `SELECT COALESCE(material_id, source_id) AS mat_id, COUNT(*) AS cnt
-         FROM chunks
-         WHERE COALESCE(material_id, source_id) IN (${sqlIn(matIds)})
-         GROUP BY COALESCE(material_id, source_id)`
-      )
-      .all(...matIds) as Array<{ mat_id: string; cnt: number }>;
+    const countRows = await db.query<{ mat_id: string; cnt: number }>(
+      `SELECT COALESCE(material_id, source_id) AS mat_id, COUNT(*) AS cnt
+       FROM chunks
+       WHERE COALESCE(material_id, source_id) IN (${sqlIn(matIds)})
+       GROUP BY COALESCE(material_id, source_id)`,
+      matIds
+    );
 
     const singleChunkMatIds = countRows
       .filter((r) => Number(r.cnt ?? 0) === 1)
       .map((r) => r.mat_id);
 
     if (singleChunkMatIds.length > 0) {
-      const matAssets = db
-        .prepare(
-          `SELECT id, subject_id, material_id, chunk_id, page_number, file_path
-           FROM media_assets
-           WHERE chunk_id IS NULL AND material_id IN (${sqlIn(singleChunkMatIds)})
-           ORDER BY COALESCE(page_number, 0) ASC, created_at ASC`
-        )
-        .all(...singleChunkMatIds) as MediaAssetMetaRow[];
+      const matAssets = await db.query<MediaAssetMetaRow>(
+        `SELECT id, subject_id, material_id, chunk_id, page_number, file_path
+         FROM media_assets
+         WHERE chunk_id IS NULL AND material_id IN (${sqlIn(singleChunkMatIds)})
+         ORDER BY COALESCE(page_number, 0) ASC, created_at ASC`,
+        singleChunkMatIds
+      );
 
       const chunkByMat = new Map<string, string>();
       for (const c of chunksWithoutAssets) {
@@ -684,13 +684,13 @@ function loadMediaForChunks(
 /**
  * Ensures immutable Layer 1 (`chunks.raw_text` — NEVER overwrites non-empty
  * `raw_text`), writes Layer 2 (`cleaned_text`) deterministically or via optional
- * Gemini 4 Hydrogen proofreading, and preserves `provenance_type`, `source_page_ref`,
+ * Gemini Helium proofreading, and preserves `provenance_type`, `source_page_ref`,
  * and `is_verified`.
  */
 export async function ensureChunkThreeLayerProvenance(
   params: EnsureProvenanceParams = {}
 ): Promise<EnsureProvenanceResult> {
-  const chunks = fetchTargetChunks({
+  const chunks = await fetchTargetChunks({
     chunkIds: params.chunkIds,
     subjectId: params.subjectId,
     limit: params.chunkIds || params.subjectId ? undefined : 250,
@@ -707,8 +707,8 @@ export async function ensureChunkThreeLayerProvenance(
   }
 
   const ids = chunks.map((c) => c.id);
-  const caMap = loadCaEntriesByChunkIds(ids);
-  const { pathsByChunk, pagesByChunk } = loadMediaForChunks(chunks);
+  const caMap = await loadCaEntriesByChunkIds(ids);
+  const { pathsByChunk, pagesByChunk } = await loadMediaForChunks(chunks);
 
   const useAi = params.useAi !== false;
   const forceReclean = Boolean(params.forceReclean);
@@ -772,50 +772,49 @@ export async function ensureChunkThreeLayerProvenance(
     });
   }
 
-  const db = getDb();
+  const db = await getDbClient();
   const summaries: EnsureProvenanceResult["chunks"] = [];
 
-  const tx = db.transaction(() => {
-    const backfillRawStmt = db.prepare(
-      "UPDATE chunks SET raw_text = ? WHERE id = ? AND (raw_text IS NULL OR TRIM(raw_text) = '')"
-    );
-    const updateWithCleanedStmt = db.prepare(
-      `UPDATE chunks
-       SET cleaned_text = ?,
-           provenance_type = ?,
-           source_page_ref = COALESCE(?, source_page_ref),
-           is_verified = ?
-       WHERE id = ?`
-    );
-    const updateMetaOnlyStmt = db.prepare(
-      `UPDATE chunks
-       SET provenance_type = ?,
-           source_page_ref = COALESCE(?, source_page_ref),
-           is_verified = ?
-       WHERE id = ?`
-    );
-
+  await db.transaction(async (tx) => {
     for (const item of prepared) {
       if (item.needsRawBackfill) {
-        const res = backfillRawStmt.run(item.rawToBackfill, item.id);
+        const res = await tx.execute(
+          "UPDATE chunks SET raw_text = ? WHERE id = ? AND (raw_text IS NULL OR TRIM(raw_text) = '')",
+          [item.rawToBackfill, item.id]
+        );
         if (res.changes > 0) rawBackfilledCount += 1;
       }
 
       if (item.updateCleaned) {
         cleanedCount += 1;
-        updateWithCleanedStmt.run(
-          item.cleanedText,
-          item.provenanceType,
-          item.sourcePageRef,
-          item.isVerified,
-          item.id
+        await tx.execute(
+          `UPDATE chunks
+           SET cleaned_text = ?,
+               provenance_type = ?,
+               source_page_ref = COALESCE(?, source_page_ref),
+               is_verified = ?
+           WHERE id = ?`,
+          [
+            item.cleanedText,
+            item.provenanceType,
+            item.sourcePageRef,
+            item.isVerified,
+            item.id,
+          ]
         );
       } else {
-        updateMetaOnlyStmt.run(
-          item.provenanceType,
-          item.sourcePageRef,
-          item.isVerified,
-          item.id
+        await tx.execute(
+          `UPDATE chunks
+           SET provenance_type = ?,
+               source_page_ref = COALESCE(?, source_page_ref),
+               is_verified = ?
+           WHERE id = ?`,
+          [
+            item.provenanceType,
+            item.sourcePageRef,
+            item.isVerified,
+            item.id,
+          ]
         );
       }
 
@@ -828,7 +827,6 @@ export async function ensureChunkThreeLayerProvenance(
       });
     }
   });
-  tx();
 
   return {
     processedCount: chunks.length,
@@ -856,19 +854,19 @@ function normalizeLinkType(val: unknown): SyllabusLinkType {
   return "chunk";
 }
 
-function loadMediaPathsByMaterialIds(
+async function loadMediaPathsByMaterialIds(
   materialIds: string[]
-): Map<string, { paths: string[]; pages: number[] }> {
+): Promise<Map<string, { paths: string[]; pages: number[] }>> {
   const out = new Map<string, { paths: string[]; pages: number[] }>();
   if (materialIds.length === 0) return out;
-  const rows = getDb()
-    .prepare(
-      `SELECT id, subject_id, material_id, chunk_id, page_number, file_path
-       FROM media_assets
-       WHERE material_id IN (${sqlIn(materialIds)})
-       ORDER BY COALESCE(page_number, 0) ASC, created_at ASC`
-    )
-    .all(...materialIds) as MediaAssetMetaRow[];
+  const db = await getDbClient();
+  const rows = await db.query<MediaAssetMetaRow>(
+    `SELECT id, subject_id, material_id, chunk_id, page_number, file_path
+     FROM media_assets
+     WHERE material_id IN (${sqlIn(materialIds)})
+     ORDER BY COALESCE(page_number, 0) ASC, created_at ASC`,
+    materialIds
+  );
 
   for (const r of rows) {
     if (!r.material_id) continue;
@@ -892,23 +890,14 @@ function loadMediaPathsByMaterialIds(
  * unifying chunks, video segments, study_materials, ca_entries, and media_assets
  * diagram paths with provenance pills and diff readiness.
  */
-export function assembleProvenanceBlocksForSyllabusNode(
+export async function assembleProvenanceBlocksForSyllabusNode(
   syllabusNodeId: string
-): ProvenanceBlock[] {
+): Promise<ProvenanceBlock[]> {
   const cleanId = (syllabusNodeId || "").trim();
   if (!cleanId) return [];
 
-  const db = getDb();
-  const links = db
-    .prepare(
-      `SELECT id, syllabus_node_id, link_type, target_id, provenance_layer,
-              relevance_score, dedup_hash, conflict_flag, conflict_note,
-              conflict_resolved_at, created_at
-       FROM syllabus_node_links
-       WHERE syllabus_node_id = ?
-       ORDER BY relevance_score DESC, created_at DESC`
-    )
-    .all(cleanId) as Array<{
+  const db = await getDbClient();
+  const links = await db.query<{
     id: string;
     syllabus_node_id: string;
     link_type: string;
@@ -920,7 +909,15 @@ export function assembleProvenanceBlocksForSyllabusNode(
     conflict_note: string | null;
     conflict_resolved_at: string | null;
     created_at: string;
-  }>;
+  }>(
+    `SELECT id, syllabus_node_id, link_type, target_id, provenance_layer,
+            relevance_score, dedup_hash, conflict_flag, conflict_note,
+            conflict_resolved_at, created_at
+     FROM syllabus_node_links
+     WHERE syllabus_node_id = ?
+     ORDER BY relevance_score DESC, created_at DESC`,
+    [cleanId]
+  );
 
   if (links.length === 0) return [];
 
@@ -941,22 +938,21 @@ export function assembleProvenanceBlocksForSyllabusNode(
 
   const chunkMap = new Map<string, ChunkProvenanceRow>();
   if (chunkTargetIds.length > 0) {
-    const chunkRows = fetchTargetChunks({ chunkIds: chunkTargetIds });
+    const chunkRows = await fetchTargetChunks({ chunkIds: chunkTargetIds });
     for (const c of chunkRows) chunkMap.set(c.id, c);
   }
 
   const caMap = new Map<string, CaEntryMetaRow>();
   if (caTargetIds.length > 0) {
-    const caRows = db
-      .prepare(
-        `SELECT ce.id, ce.subject_id, ce.ca_source_id, ce.chunk_id, ce.event_date,
-                ce.publication_name, ce.headline, ce.theme, ce.summary_markdown,
-                ce.key_facts_json, ce.status, cs.material_id
-         FROM ca_entries ce
-         LEFT JOIN ca_sources cs ON cs.id = ce.ca_source_id
-         WHERE ce.id IN (${sqlIn(caTargetIds)})`
-      )
-      .all(...caTargetIds) as CaEntryMetaRow[];
+    const caRows = await db.query<CaEntryMetaRow>(
+      `SELECT ce.id, ce.subject_id, ce.ca_source_id, ce.chunk_id, ce.event_date,
+              ce.publication_name, ce.headline, ce.theme, ce.summary_markdown,
+              ce.key_facts_json, ce.status, cs.material_id
+       FROM ca_entries ce
+       LEFT JOIN ca_sources cs ON cs.id = ce.ca_source_id
+       WHERE ce.id IN (${sqlIn(caTargetIds)})`,
+      caTargetIds
+    );
 
     const extraChunkIds: string[] = [];
     for (const ce of caRows) {
@@ -966,7 +962,7 @@ export function assembleProvenanceBlocksForSyllabusNode(
       }
     }
     if (extraChunkIds.length > 0) {
-      for (const c of fetchTargetChunks({ chunkIds: extraChunkIds })) {
+      for (const c of await fetchTargetChunks({ chunkIds: extraChunkIds })) {
         chunkMap.set(c.id, c);
       }
     }
@@ -985,15 +981,7 @@ export function assembleProvenanceBlocksForSyllabusNode(
     }
   >();
   if (materialTargetIds.length > 0) {
-    const matRows = db
-      .prepare(
-        `SELECT sm.id, sm.subject_id, sm.title, sm.source_type, sm.file_name,
-                s.raw_text AS source_raw_text, s.original_ref
-         FROM study_materials sm
-         LEFT JOIN sources s ON s.id = sm.id
-         WHERE sm.id IN (${sqlIn(materialTargetIds)})`
-      )
-      .all(...materialTargetIds) as Array<{
+    const matRows = await db.query<{
       id: string;
       subject_id: string;
       title: string;
@@ -1001,15 +989,22 @@ export function assembleProvenanceBlocksForSyllabusNode(
       file_name: string | null;
       source_raw_text: string | null;
       original_ref: string | null;
-    }>;
+    }>(
+      `SELECT sm.id, sm.subject_id, sm.title, sm.source_type, sm.file_name,
+              s.raw_text AS source_raw_text, s.original_ref
+       FROM study_materials sm
+       LEFT JOIN sources s ON s.id = sm.id
+       WHERE sm.id IN (${sqlIn(materialTargetIds)})`,
+      materialTargetIds
+    );
     for (const m of matRows) {
       materialMap.set(m.id, m);
     }
   }
 
   const allChunksList = Array.from(chunkMap.values());
-  const chunkCaMap = loadCaEntriesByChunkIds(allChunksList.map((c) => c.id));
-  const { pathsByChunk, pagesByChunk } = loadMediaForChunks(allChunksList);
+  const chunkCaMap = await loadCaEntriesByChunkIds(allChunksList.map((c) => c.id));
+  const { pathsByChunk, pagesByChunk } = await loadMediaForChunks(allChunksList);
 
   const allMatIdsForMedia = Array.from(
     new Set([
@@ -1019,7 +1014,7 @@ export function assembleProvenanceBlocksForSyllabusNode(
         .filter(Boolean),
     ])
   );
-  const mediaByMat = loadMediaPathsByMaterialIds(allMatIdsForMedia);
+  const mediaByMat = await loadMediaPathsByMaterialIds(allMatIdsForMedia);
 
   const blocks: ProvenanceBlock[] = [];
 
@@ -1140,9 +1135,9 @@ export function assembleProvenanceBlocksForSyllabusNode(
     if (linkType === "material") {
       const mat = materialMap.get(link.target_id);
       if (!mat) continue;
-      const matChunks = fetchTargetChunks({ subjectId: mat.subject_id }).filter(
-        (c) => c.material_id === mat.id || c.source_id === mat.id
-      );
+      const matChunks = (
+        await fetchTargetChunks({ subjectId: mat.subject_id })
+      ).filter((c) => c.material_id === mat.id || c.source_id === mat.id);
       const matMedia = mediaByMat.get(mat.id);
       const diagramPaths = matMedia?.paths ?? [];
       const pages = matMedia?.pages ?? [];
@@ -1208,28 +1203,28 @@ export function assembleProvenanceBlocksForSyllabusNode(
  * Returns Layer 1 immutable `raw_text` vs Layer 2 `cleaned_text` line-by-line
  * diff details for a chunk, ready for the ProvenanceDiffDrawer UI.
  */
-export function getChunkRawCleanedDiff(chunkId: string): ChunkRawCleanedDiff {
+export async function getChunkRawCleanedDiff(
+  chunkId: string
+): Promise<ChunkRawCleanedDiff> {
   const cleanId = (chunkId || "").trim();
-  const row = getDb()
-    .prepare(
-      `SELECT c.id, c.content_markdown, c.raw_text, c.cleaned_text,
-              c.source_page_ref, c.provenance_type,
-              COALESCE(s.source_type, 'manual') AS source_type
-       FROM chunks c
-       LEFT JOIN sources s ON s.id = c.source_id
-       WHERE c.id = ?`
-    )
-    .get(cleanId) as
-    | {
-        id: string;
-        content_markdown: string;
-        raw_text: string | null;
-        cleaned_text: string | null;
-        source_page_ref: string | null;
-        provenance_type: string | null;
-        source_type: string;
-      }
-    | undefined;
+  const db = await getDbClient();
+  const row = await db.queryOne<{
+    id: string;
+    content_markdown: string;
+    raw_text: string | null;
+    cleaned_text: string | null;
+    source_page_ref: string | null;
+    provenance_type: string | null;
+    source_type: string;
+  }>(
+    `SELECT c.id, c.content_markdown, c.raw_text, c.cleaned_text,
+            c.source_page_ref, c.provenance_type,
+            COALESCE(s.source_type, 'manual') AS source_type
+     FROM chunks c
+     LEFT JOIN sources s ON s.id = c.source_id
+     WHERE c.id = ?`,
+    [cleanId]
+  );
 
   if (!row) {
     throw new Error(`Chunk not found: ${chunkId}`);

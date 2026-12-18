@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import type Database from "better-sqlite3";
-import { AUDIO_DIR, getDb, newId, nowIso, UPLOAD_DIR } from "@/lib/db";
+import { AUDIO_DIR, newId, nowIso, UPLOAD_DIR } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
 import { extractYoutubeVideoId, formatTimestamp } from "@/lib/youtube";
 import {
   getVideoWatchState,
@@ -104,26 +104,29 @@ export function mapStudyMaterialRow(
   };
 }
 
-export function listMaterialsBySubject(subjectId: string): StudyMaterial[] {
-  const rows = getDb()
-    .prepare(
-      `SELECT sm.*,
-         s.original_ref AS source_ref,
-         (SELECT COUNT(*)
-          FROM chunks c
-          WHERE c.material_id = sm.id
-             OR (c.material_id IS NULL AND c.source_id = sm.id)) AS live_chunk_count
-       FROM study_materials sm
-       LEFT JOIN sources s ON s.id = sm.id
-       WHERE sm.subject_id = ?
-       ORDER BY sm.created_at ASC, sm.rowid ASC`
-    )
-    .all(subjectId) as StudyMaterialQueryRow[];
+export async function listMaterialsBySubject(
+  subjectId: string
+): Promise<StudyMaterial[]> {
+  const db = await getDbClient();
+  const tieBreaker = db.dialect === "postgres" ? "sm.id" : "sm.rowid";
+  const rows = await db.query<StudyMaterialQueryRow>(
+    `SELECT sm.*,
+       s.original_ref AS source_ref,
+       (SELECT COUNT(*)
+        FROM chunks c
+        WHERE c.material_id = sm.id
+           OR (c.material_id IS NULL AND c.source_id = sm.id)) AS live_chunk_count
+     FROM study_materials sm
+     LEFT JOIN sources s ON s.id = sm.id
+     WHERE sm.subject_id = ?
+     ORDER BY sm.created_at ASC, ${tieBreaker} ASC`,
+    [subjectId]
+  );
 
   const hasYoutube = rows.some((r) => r.source_type === "youtube");
   const videoMap = new Map<string, VideoWatchState>();
   if (hasYoutube) {
-    for (const vs of listVideoWatchStatesBySubject(subjectId)) {
+    for (const vs of await listVideoWatchStatesBySubject(subjectId)) {
       videoMap.set(vs.material_id, vs);
     }
   }
@@ -133,9 +136,10 @@ export function listMaterialsBySubject(subjectId: string): StudyMaterial[] {
   );
 }
 
-export function getMaterial(id: string): StudyMaterial | null {
-  const row = getDb()
-    .prepare(
+export async function getMaterial(id: string): Promise<StudyMaterial | null> {
+  const db = await getDbClient();
+  const row =
+    (await db.queryOne<StudyMaterialQueryRow>(
       `SELECT sm.*,
          s.original_ref AS source_ref,
          (SELECT COUNT(*)
@@ -144,39 +148,42 @@ export function getMaterial(id: string): StudyMaterial | null {
              OR (c.material_id IS NULL AND c.source_id = sm.id)) AS live_chunk_count
        FROM study_materials sm
        LEFT JOIN sources s ON s.id = sm.id
-       WHERE sm.id = ?`
-    )
-    .get(id) as StudyMaterialQueryRow | undefined;
+       WHERE sm.id = ?`,
+      [id]
+    )) ?? undefined;
   if (!row) return null;
   const videoProgress =
-    row.source_type === "youtube" ? getVideoWatchState(row.id) : null;
+    row.source_type === "youtube" ? await getVideoWatchState(row.id) : null;
   return mapStudyMaterialRow(row, videoProgress);
 }
 
 export const INACTIVE_MATERIAL_AI_ERROR =
   "This study material is disabled in Study Material Manager. Enable it to use AI tools on it.";
 
-export function isChunkMaterialActive(chunk: {
+export async function isChunkMaterialActive(chunk: {
   material_id?: string | null;
   source_id?: string | null;
-}): boolean {
+}): Promise<boolean> {
   const matId = chunk.material_id || chunk.source_id;
   if (!matId) return true;
-  const row = getDb()
-    .prepare("SELECT is_active FROM study_materials WHERE id = ?")
-    .get(matId) as { is_active: number } | undefined;
+  const db = await getDbClient();
+  const row =
+    (await db.queryOne<{ is_active: number }>(
+      "SELECT is_active FROM study_materials WHERE id = ?",
+      [matId]
+    )) ?? undefined;
   return row ? Boolean(row.is_active) : true;
 }
 
-export function filterActiveChunksForSubject(
+export async function filterActiveChunksForSubject(
   subjectId: string,
   chunks: Chunk[]
-): Chunk[] {
-  const inactiveRows = getDb()
-    .prepare(
-      "SELECT id FROM study_materials WHERE subject_id = ? AND is_active = 0"
-    )
-    .all(subjectId) as { id: string }[];
+): Promise<Chunk[]> {
+  const db = await getDbClient();
+  const inactiveRows = await db.query<{ id: string }>(
+    "SELECT id FROM study_materials WHERE subject_id = ? AND is_active = 0",
+    [subjectId]
+  );
   if (inactiveRows.length === 0) return chunks;
   const inactiveIds = new Set(inactiveRows.map((r) => r.id));
   return chunks.filter((c) => {
@@ -185,21 +192,25 @@ export function filterActiveChunksForSubject(
   });
 }
 
-export function getMaterialSource(materialId: string): Source | null {
-  const row = getDb()
-    .prepare("SELECT * FROM sources WHERE id = ?")
-    .get(materialId) as Source | undefined;
+export async function getMaterialSource(
+  materialId: string
+): Promise<Source | null> {
+  const db = await getDbClient();
+  const row =
+    (await db.queryOne<Source>("SELECT * FROM sources WHERE id = ?", [
+      materialId,
+    ])) ?? undefined;
   return row ?? null;
 }
 
-export function updateMaterial(
+export async function updateMaterial(
   id: string,
   patch: {
     title?: string;
     is_active?: boolean | 0 | 1;
   }
-): StudyMaterial | null {
-  const existing = getMaterial(id);
+): Promise<StudyMaterial | null> {
+  const existing = await getMaterial(id);
   if (!existing) return null;
 
   const nextTitle =
@@ -215,29 +226,29 @@ export function updateMaterial(
   }
 
   const ts = nowIso();
-  const db = getDb();
+  const db = await getDbClient();
 
-  const tx = db.transaction(() => {
-    db.prepare(
+  await db.transaction(async (tx) => {
+    await tx.execute(
       `UPDATE study_materials
        SET title = ?, is_active = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(nextTitle, nextActiveInt, ts, id);
+       WHERE id = ?`,
+      [nextTitle, nextActiveInt, ts, id]
+    );
 
     if (patch.title !== undefined) {
-      db.prepare("UPDATE sources SET title = ? WHERE id = ?").run(
+      await tx.execute("UPDATE sources SET title = ? WHERE id = ?", [
         nextTitle,
-        id
-      );
+        id,
+      ]);
     }
 
-    db.prepare("UPDATE subjects SET updated_at = ? WHERE id = ?").run(
+    await tx.execute("UPDATE subjects SET updated_at = ? WHERE id = ?", [
       ts,
-      existing.subject_id
-    );
+      existing.subject_id,
+    ]);
   });
 
-  tx();
   return getMaterial(id);
 }
 
@@ -287,8 +298,8 @@ export interface ReplacementChunkInput {
   media_end_sec?: number | null;
 }
 
-function handleVideoBookmarksBeforeDelete(
-  db: Database.Database,
+async function handleVideoBookmarksBeforeDelete(
+  db: DbClient,
   params: {
     subjectId: string;
     materialId: string;
@@ -296,21 +307,20 @@ function handleVideoBookmarksBeforeDelete(
     keepUserAnnotations: boolean;
     ts: string;
   }
-) {
+): Promise<void> {
   const { subjectId, materialId, materialTitle, keepUserAnnotations, ts } = params;
   if (keepUserAnnotations) {
-    const bookmarks = db
-      .prepare(
-        `SELECT timestamp_sec, label, note_markdown
-         FROM video_bookmarks
-         WHERE material_id = ?
-         ORDER BY timestamp_sec ASC, created_at ASC`
-      )
-      .all(materialId) as {
+    const bookmarks = await db.query<{
       timestamp_sec: number;
       label: string;
       note_markdown: string;
-    }[];
+    }>(
+      `SELECT timestamp_sec, label, note_markdown
+       FROM video_bookmarks
+       WHERE material_id = ?
+       ORDER BY timestamp_sec ASC, created_at ASC`,
+      [materialId]
+    );
 
     if (bookmarks.length > 0) {
       const lines = bookmarks.map((b) => {
@@ -319,19 +329,20 @@ function handleVideoBookmarksBeforeDelete(
         return `- **[${stamp}] ${b.label}**${note}`;
       });
       const body = `### Preserved Video Bookmarks (${materialTitle})\n\n${lines.join("\n")}`;
-      db.prepare(
+      await db.execute(
         `INSERT INTO notes (id, subject_id, chunk_id, note_type, content_markdown, image_path, created_at, updated_at)
-         VALUES (?, ?, NULL, 'manual', ?, NULL, ?, ?)`
-      ).run(newId(), subjectId, body, ts, ts);
+         VALUES (?, ?, NULL, 'manual', ?, NULL, ?, ?)`,
+        [newId(), subjectId, body, ts, ts]
+      );
     }
   }
-  db.prepare("DELETE FROM video_bookmarks WHERE material_id = ?").run(
-    materialId
-  );
+  await db.execute("DELETE FROM video_bookmarks WHERE material_id = ?", [
+    materialId,
+  ]);
 }
 
-function handleAnnotationsBeforeChunkDelete(
-  db: Database.Database,
+async function handleAnnotationsBeforeChunkDelete(
+  db: DbClient,
   params: {
     subjectId: string;
     materialId: string;
@@ -339,18 +350,17 @@ function handleAnnotationsBeforeChunkDelete(
     keepUserAnnotations: boolean;
     replacementChunks?: ReplacementChunkInput[];
   }
-): { orphanedNoteImages: string[] } {
+): Promise<{ orphanedNoteImages: string[] }> {
   const { subjectId, materialId, materialTitle, keepUserAnnotations } = params;
   const ts = nowIso();
   const chunkFilterSql = `(c.material_id = ? OR (c.material_id IS NULL AND c.source_id = ?))`;
 
-  const chunkMetaRows = db
-    .prepare(
-      `SELECT c.id, c.chapter_title, c.topic_title, c.order_index
-       FROM chunks c
-       WHERE ${chunkFilterSql}`
-    )
-    .all(materialId, materialId) as ChunkMetaRow[];
+  const chunkMetaRows = await db.query<ChunkMetaRow>(
+    `SELECT c.id, c.chapter_title, c.topic_title, c.order_index
+     FROM chunks c
+     WHERE ${chunkFilterSql}`,
+    [materialId, materialId]
+  );
 
   if (chunkMetaRows.length === 0) {
     return { orphanedNoteImages: [] };
@@ -361,17 +371,17 @@ function handleAnnotationsBeforeChunkDelete(
   const chunkIdSubquery = `SELECT c.id FROM chunks c WHERE ${chunkFilterSql}`;
 
   if (!keepUserAnnotations) {
-    const noteImageRows = db
-      .prepare(
-        `SELECT image_path FROM notes
-         WHERE chunk_id IN (${chunkIdSubquery}) AND image_path IS NOT NULL`
-      )
-      .all(materialId, materialId) as { image_path: string }[];
+    const noteImageRows = await db.query<{ image_path: string }>(
+      `SELECT image_path FROM notes
+       WHERE chunk_id IN (${chunkIdSubquery}) AND image_path IS NOT NULL`,
+      [materialId, materialId]
+    );
 
     // highlights has no FK constraint on chunks, so remove them explicitly
-    db.prepare(
-      `DELETE FROM highlights WHERE chunk_id IN (${chunkIdSubquery})`
-    ).run(materialId, materialId);
+    await db.execute(
+      `DELETE FROM highlights WHERE chunk_id IN (${chunkIdSubquery})`,
+      [materialId, materialId]
+    );
 
     return {
       orphanedNoteImages: noteImageRows
@@ -383,23 +393,21 @@ function handleAnnotationsBeforeChunkDelete(
   // 1. Preserve notes: notes.chunk_id has ON DELETE CASCADE in SQLite, so unlink
   //    to subject-level notes BEFORE deleting chunks. Updating note_type = note_type
   //    also triggers notes_au so FTS5 search_index updates chunk_id = ''.
-  db.prepare(
+  await db.execute(
     `UPDATE notes
      SET chunk_id = NULL, note_type = note_type, updated_at = ?
-     WHERE chunk_id IN (${chunkIdSubquery})`
-  ).run(ts, materialId, materialId);
-
-  const insertPreservedNote = db.prepare(
-    `INSERT INTO notes (id, subject_id, chunk_id, note_type, content_markdown, image_path, created_at, updated_at)
-     VALUES (?, ?, NULL, 'manual', ?, NULL, ?, ?)`
+     WHERE chunk_id IN (${chunkIdSubquery})`,
+    [ts, materialId, materialId]
   );
 
+  const insertPreservedNoteSql = `INSERT INTO notes (id, subject_id, chunk_id, note_type, content_markdown, image_path, created_at, updated_at)
+     VALUES (?, ?, NULL, 'manual', ?, NULL, ?, ?)`;
+
   // 2. Preserve anomalies (anomalies.chunk_id is NOT NULL ON DELETE CASCADE)
-  const anomalies = db
-    .prepare(
-      `SELECT * FROM anomalies WHERE chunk_id IN (${chunkIdSubquery}) ORDER BY created_at ASC`
-    )
-    .all(materialId, materialId) as AnomalyRow[];
+  const anomalies = await db.query<AnomalyRow>(
+    `SELECT * FROM anomalies WHERE chunk_id IN (${chunkIdSubquery}) ORDER BY created_at ASC`,
+    [materialId, materialId]
+  );
 
   for (const a of anomalies) {
     const meta = chunkMetaMap.get(a.chunk_id);
@@ -414,15 +422,14 @@ function handleAnnotationsBeforeChunkDelete(
     ]
       .filter(Boolean)
       .join("\n\n");
-    insertPreservedNote.run(newId(), subjectId, body, ts, ts);
+    await db.execute(insertPreservedNoteSql, [newId(), subjectId, body, ts, ts]);
   }
 
   // 3. Preserve doubts (doubts.chunk_id is NOT NULL ON DELETE CASCADE)
-  const doubts = db
-    .prepare(
-      `SELECT * FROM doubts WHERE chunk_id IN (${chunkIdSubquery}) ORDER BY created_at ASC`
-    )
-    .all(materialId, materialId) as DoubtRow[];
+  const doubts = await db.query<DoubtRow>(
+    `SELECT * FROM doubts WHERE chunk_id IN (${chunkIdSubquery}) ORDER BY created_at ASC`,
+    [materialId, materialId]
+  );
 
   const doubtsByChunk = new Map<string, DoubtRow[]>();
   for (const d of doubts) {
@@ -443,25 +450,20 @@ function handleAnnotationsBeforeChunkDelete(
       )
       .join("\n\n");
     const body = `### Preserved Doubt Thread (${location})\n\n${transcript}`;
-    insertPreservedNote.run(newId(), subjectId, body, ts, ts);
+    await db.execute(insertPreservedNoteSql, [newId(), subjectId, body, ts, ts]);
   }
 
   // 4. Preserve highlights: re-anchor to matching replacement chunks when possible,
   //    or unlink (chunk_id = '') and record a preserved subject note for margin notes/quotes.
-  const highlights = db
-    .prepare(
-      `SELECT * FROM highlights WHERE chunk_id IN (${chunkIdSubquery}) ORDER BY created_at ASC`
-    )
-    .all(materialId, materialId) as HighlightDbRow[];
+  const highlights = await db.query<HighlightDbRow>(
+    `SELECT * FROM highlights WHERE chunk_id IN (${chunkIdSubquery}) ORDER BY created_at ASC`,
+    [materialId, materialId]
+  );
 
-  const updateHighlightAnchor = db.prepare(
-    `UPDATE highlights
+  const updateHighlightAnchorSql = `UPDATE highlights
      SET chunk_id = ?, start_offset = ?, end_offset = ?, updated_at = ?
-     WHERE id = ?`
-  );
-  const unlinkHighlight = db.prepare(
-    `UPDATE highlights SET chunk_id = '', updated_at = ? WHERE id = ?`
-  );
+     WHERE id = ?`;
+  const unlinkHighlightSql = `UPDATE highlights SET chunk_id = '', updated_at = ? WHERE id = ?`;
 
   for (const h of highlights) {
     let reanchored = false;
@@ -469,13 +471,13 @@ function handleAnnotationsBeforeChunkDelete(
       for (const nextChunk of params.replacementChunks) {
         const idx = nextChunk.content_markdown.indexOf(h.exact_text);
         if (idx !== -1) {
-          updateHighlightAnchor.run(
+          await db.execute(updateHighlightAnchorSql, [
             nextChunk.id,
             idx,
             idx + h.exact_text.length,
             ts,
-            h.id
-          );
+            h.id,
+          ]);
           reanchored = true;
           break;
         }
@@ -483,7 +485,7 @@ function handleAnnotationsBeforeChunkDelete(
     }
 
     if (!reanchored) {
-      unlinkHighlight.run(ts, h.id);
+      await db.execute(unlinkHighlightSql, [ts, h.id]);
       const meta = chunkMetaMap.get(h.chunk_id);
       const location = meta
         ? `${meta.chapter_title} — ${meta.topic_title}`
@@ -495,14 +497,16 @@ function handleAnnotationsBeforeChunkDelete(
       ]
         .filter(Boolean)
         .join("\n\n");
-      insertPreservedNote.run(newId(), subjectId, body, ts, ts);
+      await db.execute(insertPreservedNoteSql, [newId(), subjectId, body, ts, ts]);
     }
   }
 
   return { orphanedNoteImages: [] };
 }
 
-function cleanupUploadFileIfUnused(relativePath: string | null | undefined) {
+async function cleanupUploadFileIfUnused(
+  relativePath: string | null | undefined
+): Promise<void> {
   if (!relativePath) return;
   // Ignore URLs and sentinel refs
   if (
@@ -514,9 +518,11 @@ function cleanupUploadFileIfUnused(relativePath: string | null | undefined) {
     return;
   }
 
-  const stillReferenced = getDb()
-    .prepare("SELECT 1 FROM sources WHERE original_ref = ? LIMIT 1")
-    .get(relativePath);
+  const db = await getDbClient();
+  const stillReferenced = await db.queryOne(
+    "SELECT 1 FROM sources WHERE original_ref = ? LIMIT 1",
+    [relativePath]
+  );
   if (stillReferenced) return;
 
   const uploadRoot = path.resolve(UPLOAD_DIR);
@@ -596,17 +602,19 @@ export interface ReplaceMaterialInput {
   }[];
 }
 
-export function replaceMaterialContent(input: ReplaceMaterialInput): {
+export async function replaceMaterialContent(
+  input: ReplaceMaterialInput
+): Promise<{
   material: StudyMaterial;
   replacedChunkIds: string[];
   newChunkIds: string[];
-} | null {
-  const existing = getMaterial(input.materialId);
+} | null> {
+  const existing = await getMaterial(input.materialId);
   if (!existing) return null;
 
-  const db = getDb();
+  const db = await getDbClient();
   const ts = nowIso();
-  const existingSource = getMaterialSource(input.materialId);
+  const existingSource = await getMaterialSource(input.materialId);
   const oldOriginalRef = existingSource?.original_ref ?? null;
 
   const replacementChunks: ReplacementChunkInput[] = input.chunks.map((c) => ({
@@ -621,55 +629,55 @@ export function replaceMaterialContent(input: ReplaceMaterialInput): {
   let oldChunkIds: string[] = [];
   let orphanedNoteImages: string[] = [];
 
-  const tx = db.transaction(() => {
-    const oldChunks = db
-      .prepare(
-        `SELECT id, order_index
-         FROM chunks
-         WHERE material_id = ? OR (material_id IS NULL AND source_id = ?)
-         ORDER BY order_index ASC`
-      )
-      .all(input.materialId, input.materialId) as {
-      id: string;
-      order_index: number;
-    }[];
+  await db.transaction(async (tx) => {
+    const oldChunks = await tx.query<{ id: string; order_index: number }>(
+      `SELECT id, order_index
+       FROM chunks
+       WHERE material_id = ? OR (material_id IS NULL AND source_id = ?)
+       ORDER BY order_index ASC`,
+      [input.materialId, input.materialId]
+    );
 
     oldChunkIds = oldChunks.map((c) => c.id);
     const oldChunkSet = new Set(oldChunkIds);
 
-    const subj = db
-      .prepare("SELECT active_chunk_id FROM subjects WHERE id = ?")
-      .get(existing.subject_id) as { active_chunk_id: string | null } | undefined;
+    const subj =
+      (await tx.queryOne<{ active_chunk_id: string | null }>(
+        "SELECT active_chunk_id FROM subjects WHERE id = ?",
+        [existing.subject_id]
+      )) ?? undefined;
 
     // Ensure sources row exists so chunks.source_id FK is always satisfied
     if (existingSource) {
-      db.prepare(
+      await tx.execute(
         `UPDATE sources
          SET title = ?, source_type = ?, original_ref = ?, raw_text = ?
-         WHERE id = ?`
-      ).run(
-        input.title,
-        input.sourceType,
-        input.originalRef,
-        input.rawText,
-        input.materialId
+         WHERE id = ?`,
+        [
+          input.title,
+          input.sourceType,
+          input.originalRef,
+          input.rawText,
+          input.materialId,
+        ]
       );
     } else {
-      db.prepare(
+      await tx.execute(
         `INSERT INTO sources (id, subject_id, title, source_type, original_ref, raw_text, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        input.materialId,
-        existing.subject_id,
-        input.title,
-        input.sourceType,
-        input.originalRef,
-        input.rawText,
-        existing.created_at || ts
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          input.materialId,
+          existing.subject_id,
+          input.title,
+          input.sourceType,
+          input.originalRef,
+          input.rawText,
+          existing.created_at || ts,
+        ]
       );
     }
 
-    const annotationRes = handleAnnotationsBeforeChunkDelete(db, {
+    const annotationRes = await handleAnnotationsBeforeChunkDelete(tx, {
       subjectId: existing.subject_id,
       materialId: input.materialId,
       materialTitle: existing.title,
@@ -687,7 +695,7 @@ export function replaceMaterialContent(input: ReplaceMaterialInput): {
         ? extractYoutubeVideoId(input.originalRef || "")
         : null;
     if (input.sourceType !== "youtube" || oldVideoId !== newVideoId) {
-      handleVideoBookmarksBeforeDelete(db, {
+      await handleVideoBookmarksBeforeDelete(tx, {
         subjectId: existing.subject_id,
         materialId: input.materialId,
         materialTitle: existing.title,
@@ -697,10 +705,11 @@ export function replaceMaterialContent(input: ReplaceMaterialInput): {
     }
 
     // Delete old chunks belonging to this material
-    db.prepare(
+    await tx.execute(
       `DELETE FROM chunks
-       WHERE material_id = ? OR (material_id IS NULL AND source_id = ?)`
-    ).run(input.materialId, input.materialId);
+       WHERE material_id = ? OR (material_id IS NULL AND source_id = ?)`,
+      [input.materialId, input.materialId]
+    );
 
     // Determine starting order_index: preserve relative position if chunks existed
     let startOrder = 0;
@@ -709,33 +718,31 @@ export function replaceMaterialContent(input: ReplaceMaterialInput): {
       const maxOldOrder = oldChunks[oldChunks.length - 1].order_index;
       const delta = replacementChunks.length - oldChunks.length;
       if (delta !== 0) {
-        db.prepare(
+        await tx.execute(
           `UPDATE chunks
            SET order_index = order_index + ?
-           WHERE subject_id = ? AND order_index > ?`
-        ).run(delta, existing.subject_id, maxOldOrder);
+           WHERE subject_id = ? AND order_index > ?`,
+          [delta, existing.subject_id, maxOldOrder]
+        );
       }
       startOrder = minOldOrder;
     } else {
-      const maxRow = db
-        .prepare(
-          "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM chunks WHERE subject_id = ?"
-        )
-        .get(existing.subject_id) as { max_idx: number };
-      startOrder = maxRow.max_idx + 1;
+      const maxRow = await tx.queryOne<{ max_idx: number }>(
+        "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM chunks WHERE subject_id = ?",
+        [existing.subject_id]
+      );
+      startOrder = Number(maxRow?.max_idx ?? -1) + 1;
     }
 
-    const insertChunk = db.prepare(
-      `INSERT INTO chunks (
+    const insertChunkSql = `INSERT INTO chunks (
          id, subject_id, source_id, material_id, chapter_title, topic_title,
          order_index, content_markdown, status, scroll_progress, last_read_at,
          media_start_sec, media_end_sec
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unopened', 0, NULL, ?, ?)`
-    );
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unopened', 0, NULL, ?, ?)`;
 
     let orderIdx = startOrder;
     for (const ch of replacementChunks) {
-      insertChunk.run(
+      await tx.execute(insertChunkSql, [
         ch.id,
         existing.subject_id,
         input.materialId,
@@ -745,8 +752,8 @@ export function replaceMaterialContent(input: ReplaceMaterialInput): {
         orderIdx++,
         ch.content_markdown,
         ch.media_start_sec ?? null,
-        ch.media_end_sec ?? null
-      );
+        ch.media_end_sec ?? null,
+      ]);
     }
 
     if (input.sourceType === "youtube") {
@@ -758,156 +765,162 @@ export function replaceMaterialContent(input: ReplaceMaterialInput): {
           ? input.durationSec
           : 0;
       if (oldVideoId && vid && oldVideoId === vid) {
-        db.prepare(
+        await tx.execute(
           `UPDATE video_watch_states
            SET video_url = ?, duration_sec = CASE WHEN duration_sec <= 0 THEN ? ELSE duration_sec END, updated_at = ?
-           WHERE material_id = ?`
-        ).run(input.originalRef, dur, ts, input.materialId);
-      } else {
-        db.prepare("DELETE FROM video_watch_states WHERE material_id = ?").run(
-          input.materialId
+           WHERE material_id = ?`,
+          [input.originalRef, dur, ts, input.materialId]
         );
-        db.prepare(
+      } else {
+        await tx.execute(
+          "DELETE FROM video_watch_states WHERE material_id = ?",
+          [input.materialId]
+        );
+        await tx.execute(
           `INSERT INTO video_watch_states (
             material_id, subject_id, video_id, video_url, duration_sec,
             last_position_sec, max_position_sec, watched_ranges_json,
             watched_seconds, watch_percent, completed, playback_rate,
             last_watched_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, 0, 0, '[]', 0, 0, 0, 1.0, NULL, ?)`
-        ).run(
-          input.materialId,
-          existing.subject_id,
-          vid,
-          input.originalRef,
-          dur,
-          ts
+          ) VALUES (?, ?, ?, ?, ?, 0, 0, '[]', 0, 0, 0, 1.0, NULL, ?)`,
+          [
+            input.materialId,
+            existing.subject_id,
+            vid,
+            input.originalRef,
+            dur,
+            ts,
+          ]
         );
       }
     } else {
-      db.prepare("DELETE FROM video_watch_states WHERE material_id = ?").run(
-        input.materialId
+      await tx.execute(
+        "DELETE FROM video_watch_states WHERE material_id = ?",
+        [input.materialId]
       );
     }
 
     // Update study_materials metadata
-    db.prepare(
+    await tx.execute(
       `UPDATE study_materials
        SET title = ?, source_type = ?, file_name = ?, chunk_count = ?,
            language_mode = ?, encoding_status = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(
-      input.title,
-      input.sourceType,
-      input.fileName,
-      replacementChunks.length,
-      input.languageMode,
-      input.encodingStatus,
-      ts,
-      input.materialId
+       WHERE id = ?`,
+      [
+        input.title,
+        input.sourceType,
+        input.fileName,
+        replacementChunks.length,
+        input.languageMode,
+        input.encodingStatus,
+        ts,
+        input.materialId,
+      ]
     );
 
     // Update active_chunk_id if it pointed to one of the replaced chunks
     if (subj?.active_chunk_id && oldChunkSet.has(subj.active_chunk_id)) {
       const nextActive = replacementChunks[0]?.id ?? null;
-      db.prepare(
-        "UPDATE subjects SET active_chunk_id = ?, updated_at = ? WHERE id = ?"
-      ).run(nextActive, ts, existing.subject_id);
-    } else if (subj && !subj.active_chunk_id && replacementChunks.length > 0) {
-      db.prepare(
-        "UPDATE subjects SET active_chunk_id = ?, updated_at = ? WHERE id = ?"
-      ).run(replacementChunks[0].id, ts, existing.subject_id);
-    } else {
-      db.prepare("UPDATE subjects SET updated_at = ? WHERE id = ?").run(
-        ts,
-        existing.subject_id
+      await tx.execute(
+        "UPDATE subjects SET active_chunk_id = ?, updated_at = ? WHERE id = ?",
+        [nextActive, ts, existing.subject_id]
       );
+    } else if (subj && !subj.active_chunk_id && replacementChunks.length > 0) {
+      await tx.execute(
+        "UPDATE subjects SET active_chunk_id = ?, updated_at = ? WHERE id = ?",
+        [replacementChunks[0].id, ts, existing.subject_id]
+      );
+    } else {
+      await tx.execute("UPDATE subjects SET updated_at = ? WHERE id = ?", [
+        ts,
+        existing.subject_id,
+      ]);
     }
   });
-
-  tx();
 
   // Post-commit filesystem cleanup
   cleanupAudioFilesForChunks(oldChunkIds);
   if (oldOriginalRef && oldOriginalRef !== input.originalRef) {
-    cleanupUploadFileIfUnused(oldOriginalRef);
+    await cleanupUploadFileIfUnused(oldOriginalRef);
   }
   if (!input.keepUserAnnotations) {
     cleanupNoteImages(orphanedNoteImages);
   }
 
   return {
-    material: getMaterial(input.materialId)!,
+    material: (await getMaterial(input.materialId))!,
     replacedChunkIds: oldChunkIds,
     newChunkIds: replacementChunks.map((c) => c.id),
   };
 }
 
-export function deleteMaterial(
+export async function deleteMaterial(
   id: string,
   keepUserAnnotations = true
-): { deleted: boolean; deletedChunkIds: string[] } | null {
-  const existing = getMaterial(id);
+): Promise<{ deleted: boolean; deletedChunkIds: string[] } | null> {
+  const existing = await getMaterial(id);
   if (!existing) return null;
 
-  const db = getDb();
+  const db = await getDbClient();
   const ts = nowIso();
-  const existingSource = getMaterialSource(id);
+  const existingSource = await getMaterialSource(id);
 
   let chunkIds: string[] = [];
   let orphanedNoteImages: string[] = [];
   let orphanedMediaPaths: string[] = [];
   let affectedCaThreadIds: string[] = [];
 
-  const tx = db.transaction(() => {
-    const chunkRows = db
-      .prepare(
-        `SELECT id
-         FROM chunks
-         WHERE material_id = ? OR (material_id IS NULL AND source_id = ?)`
-      )
-      .all(id, id) as { id: string }[];
+  await db.transaction(async (tx) => {
+    const chunkRows = await tx.query<{ id: string }>(
+      `SELECT id
+       FROM chunks
+       WHERE material_id = ? OR (material_id IS NULL AND source_id = ?)`,
+      [id, id]
+    );
     chunkIds = chunkRows.map((c) => c.id);
     const chunkSet = new Set(chunkIds);
 
-    const caSourceRows = db
-      .prepare("SELECT id FROM ca_sources WHERE material_id = ?")
-      .all(id) as { id: string }[];
+    const caSourceRows = await tx.query<{ id: string }>(
+      "SELECT id FROM ca_sources WHERE material_id = ?",
+      [id]
+    );
     const caSourceIds = caSourceRows.map((r) => r.id);
 
     const threadIdSet = new Set<string>();
     if (caSourceIds.length > 0) {
       const ph = caSourceIds.map(() => "?").join(",");
-      const tRows = db
-        .prepare(
-          `SELECT DISTINCT issue_thread_id FROM ca_entries WHERE ca_source_id IN (${ph}) AND issue_thread_id IS NOT NULL`
-        )
-        .all(...caSourceIds) as { issue_thread_id: string }[];
-      for (const r of tRows) threadIdSet.add(r.issue_thread_id);
-      db.prepare(`DELETE FROM ca_entries WHERE ca_source_id IN (${ph})`).run(
-        ...caSourceIds
+      const tRows = await tx.query<{ issue_thread_id: string }>(
+        `SELECT DISTINCT issue_thread_id FROM ca_entries WHERE ca_source_id IN (${ph}) AND issue_thread_id IS NOT NULL`,
+        caSourceIds
       );
-      db.prepare("DELETE FROM ca_sources WHERE material_id = ?").run(id);
+      for (const r of tRows) threadIdSet.add(r.issue_thread_id);
+      await tx.execute(
+        `DELETE FROM ca_entries WHERE ca_source_id IN (${ph})`,
+        caSourceIds
+      );
+      await tx.execute("DELETE FROM ca_sources WHERE material_id = ?", [id]);
     }
     if (chunkIds.length > 0) {
       const phChunks = chunkIds.map(() => "?").join(",");
-      const tRows2 = db
-        .prepare(
-          `SELECT DISTINCT issue_thread_id FROM ca_entries WHERE chunk_id IN (${phChunks}) AND issue_thread_id IS NOT NULL`
-        )
-        .all(...chunkIds) as { issue_thread_id: string }[];
+      const tRows2 = await tx.query<{ issue_thread_id: string }>(
+        `SELECT DISTINCT issue_thread_id FROM ca_entries WHERE chunk_id IN (${phChunks}) AND issue_thread_id IS NOT NULL`,
+        chunkIds
+      );
       for (const r of tRows2) threadIdSet.add(r.issue_thread_id);
-      db.prepare(`DELETE FROM ca_entries WHERE chunk_id IN (${phChunks})`).run(
-        ...chunkIds
+      await tx.execute(
+        `DELETE FROM ca_entries WHERE chunk_id IN (${phChunks})`,
+        chunkIds
       );
     }
     affectedCaThreadIds = Array.from(threadIdSet);
 
-    const mediaRows = db
-      .prepare("SELECT file_path FROM media_assets WHERE material_id = ?")
-      .all(id) as { file_path: string }[];
+    const mediaRows = await tx.query<{ file_path: string }>(
+      "SELECT file_path FROM media_assets WHERE material_id = ?",
+      [id]
+    );
     orphanedMediaPaths = mediaRows.map((r) => r.file_path);
 
-    const annotationRes = handleAnnotationsBeforeChunkDelete(db, {
+    const annotationRes = await handleAnnotationsBeforeChunkDelete(tx, {
       subjectId: existing.subject_id,
       materialId: id,
       materialTitle: existing.title,
@@ -915,62 +928,68 @@ export function deleteMaterial(
     });
     orphanedNoteImages = annotationRes.orphanedNoteImages;
 
-    handleVideoBookmarksBeforeDelete(db, {
+    await handleVideoBookmarksBeforeDelete(tx, {
       subjectId: existing.subject_id,
       materialId: id,
       materialTitle: existing.title,
       keepUserAnnotations,
       ts,
     });
-    db.prepare("DELETE FROM media_assets WHERE material_id = ?").run(id);
-    db.prepare(
-      "DELETE FROM notebook_source_links WHERE entity_type = 'material' AND entity_id = ?"
-    ).run(id);
-    db.prepare("DELETE FROM video_watch_states WHERE material_id = ?").run(id);
-    db.prepare("DELETE FROM objective_items WHERE material_id = ?").run(id);
+    await tx.execute("DELETE FROM media_assets WHERE material_id = ?", [id]);
+    await tx.execute(
+      "DELETE FROM notebook_source_links WHERE entity_type = 'material' AND entity_id = ?",
+      [id]
+    );
+    await tx.execute("DELETE FROM video_watch_states WHERE material_id = ?", [
+      id,
+    ]);
+    await tx.execute("DELETE FROM objective_items WHERE material_id = ?", [id]);
 
-    const subj = db
-      .prepare("SELECT active_chunk_id FROM subjects WHERE id = ?")
-      .get(existing.subject_id) as { active_chunk_id: string | null } | undefined;
+    const subj =
+      (await tx.queryOne<{ active_chunk_id: string | null }>(
+        "SELECT active_chunk_id FROM subjects WHERE id = ?",
+        [existing.subject_id]
+      )) ?? undefined;
 
     // Delete material chunks explicitly (covers chunks linked by material_id or source_id)
-    db.prepare(
+    await tx.execute(
       `DELETE FROM chunks
-       WHERE material_id = ? OR (material_id IS NULL AND source_id = ?)`
-    ).run(id, id);
+       WHERE material_id = ? OR (material_id IS NULL AND source_id = ?)`,
+      [id, id]
+    );
 
     // Delete matching sources row if present
-    db.prepare("DELETE FROM sources WHERE id = ?").run(id);
+    await tx.execute("DELETE FROM sources WHERE id = ?", [id]);
 
     // Delete study_materials row
-    db.prepare("DELETE FROM study_materials WHERE id = ?").run(id);
+    await tx.execute("DELETE FROM study_materials WHERE id = ?", [id]);
 
     // Update subjects.active_chunk_id if it pointed to a deleted chunk
     if (subj?.active_chunk_id && chunkSet.has(subj.active_chunk_id)) {
-      const nextChunk = db
-        .prepare(
-          `SELECT id FROM chunks WHERE subject_id = ? ORDER BY order_index ASC LIMIT 1`
-        )
-        .get(existing.subject_id) as { id: string } | undefined;
-      db.prepare(
-        "UPDATE subjects SET active_chunk_id = ?, updated_at = ? WHERE id = ?"
-      ).run(nextChunk?.id ?? null, ts, existing.subject_id);
-    } else {
-      db.prepare("UPDATE subjects SET updated_at = ? WHERE id = ?").run(
-        ts,
-        existing.subject_id
+      const nextChunk =
+        (await tx.queryOne<{ id: string }>(
+          `SELECT id FROM chunks WHERE subject_id = ? ORDER BY order_index ASC LIMIT 1`,
+          [existing.subject_id]
+        )) ?? undefined;
+      await tx.execute(
+        "UPDATE subjects SET active_chunk_id = ?, updated_at = ? WHERE id = ?",
+        [nextChunk?.id ?? null, ts, existing.subject_id]
       );
+    } else {
+      await tx.execute("UPDATE subjects SET updated_at = ? WHERE id = ?", [
+        ts,
+        existing.subject_id,
+      ]);
     }
   });
 
-  tx();
-
   for (const tid of affectedCaThreadIds) {
     try {
-      recomputeIssueThreadStats(tid);
-      db.prepare(
-        "DELETE FROM ca_issue_threads WHERE id = ? AND entry_count <= 0"
-      ).run(tid);
+      await recomputeIssueThreadStats(tid);
+      await db.execute(
+        "DELETE FROM ca_issue_threads WHERE id = ? AND entry_count <= 0",
+        [tid]
+      );
     } catch {
       // Ignore thread stats cleanup failures
     }
@@ -978,7 +997,7 @@ export function deleteMaterial(
 
   // Post-commit filesystem cleanup
   cleanupAudioFilesForChunks(chunkIds);
-  cleanupUploadFileIfUnused(existingSource?.original_ref);
+  await cleanupUploadFileIfUnused(existingSource?.original_ref);
   if (!keepUserAnnotations) {
     cleanupNoteImages(orphanedNoteImages);
   }

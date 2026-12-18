@@ -1,7 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
 import { errorResponse } from "@/lib/api-helpers";
 import { withSubjectAccess } from "@/lib/auth/guards";
+import { ReconsentRequiredError } from "@/lib/auth/google-tokens";
 import { LOCAL_GUEST_USER_ID } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
+import {
+  deleteLocalPdfQuietly,
+  DRIVE_RECONNECT_URL,
+  StorageError,
+  uploadPdfStream,
+  type CaStorageRef,
+  type StoredPdfFileRecord,
+} from "@/lib/storage";
 import { isValidIsoDate } from "@/lib/current-affairs/calendar";
 import { ingestCurrentAffairs } from "@/lib/current-affairs/extractor";
 import {
@@ -69,14 +79,14 @@ async function tryMapCaChunksToActiveExam(
 ) {
   if (chunkIds.length === 0) return null;
   try {
-    const profile = getActiveOrDefaultExamProfile();
+    const profile = await getActiveOrDefaultExamProfile();
     if (!profile) return null;
     await buildChunkProvenanceLayers(chunkIds, subjectId);
     const mapping = await mapChunksToLearningNodes({
       examProfileId: profile.id,
       chunkIds,
       subjectId,
-      useAi: allowAi && hasConfiguredApiKey(),
+      useAi: allowAi && (await hasConfiguredApiKey()),
     });
     return {
       examProfileId: profile.id,
@@ -186,27 +196,74 @@ export async function POST(
                 ? "image"
                 : "text";
 
-          const result = await ingestCurrentAffairs({
-            subjectId,
-            subjectTitle: subject.title,
-            domain: subject.domain_category,
-            userId: effectiveUserId,
-            sourceFormat,
-            coverageType,
-            publicationName: publicationName || undefined,
-            language: language || "auto",
-            editionDate: editionDate || undefined,
-            editionEndDate: editionEndDate || null,
-            fileName: file.name || "newspaper",
-            buffer,
-            mimeType: uploadInfo.mimeType,
-            text: rawText || undefined,
-            title: title || undefined,
-            ocrFallback,
-            materialLanguageMode,
-            useAi: useAiRaw === null ? undefined : String(useAiRaw) !== "false",
-            customThemes,
-          });
+          // Phase 7.2: ONLY PDF uploads go through the storage adapter
+          let uploadedPdfRecord: StoredPdfFileRecord | null = null;
+          let uploadedPdfStorageRef: CaStorageRef | null = null;
+          if (uploadInfo.kind === "pdf") {
+            const pdfStream = new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new Uint8Array(buffer));
+                controller.close();
+              },
+            });
+            const uploaded = await uploadPdfStream({
+              userId: effectiveUserId,
+              subjectId,
+              fileName: file.name || "newspaper.pdf",
+              contentType: uploadInfo.mimeType,
+              stream: pdfStream,
+            });
+            uploadedPdfRecord = uploaded.record;
+            uploadedPdfStorageRef = uploaded.storageRef;
+          }
+
+          let result: Awaited<ReturnType<typeof ingestCurrentAffairs>>;
+          try {
+            result = await ingestCurrentAffairs({
+              subjectId,
+              subjectTitle: subject.title,
+              domain: subject.domain_category,
+              userId: effectiveUserId,
+              sourceFormat,
+              coverageType,
+              publicationName: publicationName || undefined,
+              language: language || "auto",
+              editionDate: editionDate || undefined,
+              editionEndDate: editionEndDate || null,
+              fileName: file.name || "newspaper",
+              buffer,
+              mimeType: uploadInfo.mimeType,
+              text: rawText || undefined,
+              title: title || undefined,
+              ocrFallback,
+              materialLanguageMode,
+              useAi: useAiRaw === null ? undefined : String(useAiRaw) !== "false",
+              customThemes,
+            });
+          } catch (err) {
+            if (uploadedPdfRecord) {
+              const db = await getDbClient();
+              await db.execute("DELETE FROM stored_pdf_files WHERE id = ?", [
+                uploadedPdfRecord.id,
+              ]);
+              if (uploadedPdfRecord.driver === "local") {
+                deleteLocalPdfQuietly(uploadedPdfRecord.local_rel_path);
+              }
+            }
+            throw err;
+          }
+
+          if (uploadedPdfRecord) {
+            const db = await getDbClient();
+            await db.execute(
+              "UPDATE ca_sources SET storage_file_id = ? WHERE id = ?",
+              [uploadedPdfRecord.id, result.caSource.id]
+            );
+            await db.execute(
+              "UPDATE study_materials SET storage_file_id = ? WHERE id = ?",
+              [uploadedPdfRecord.id, result.materialId]
+            );
+          }
 
           const allowAi = useAiRaw === null ? true : String(useAiRaw) !== "false";
           const examMapping = await tryMapCaChunksToActiveExam(
@@ -214,7 +271,19 @@ export async function POST(
             result.chunks.map((c) => c.id),
             allowAi
           );
-          return NextResponse.json({ ...result, examMapping }, { status: 201 });
+          return NextResponse.json(
+            {
+              ...result,
+              examMapping,
+              ...(uploadedPdfRecord
+                ? {
+                    storageFileId: uploadedPdfRecord.id,
+                    storageRef: uploadedPdfStorageRef,
+                  }
+                : {}),
+            },
+            { status: 201 }
+          );
         }
 
         if (rawUrl) {
@@ -388,6 +457,26 @@ export async function POST(
       );
     });
   } catch (err) {
+    if (err instanceof ReconsentRequiredError) {
+      return NextResponse.json(
+        {
+          error: err.message,
+          code: err.code,
+          reconnectUrl: DRIVE_RECONNECT_URL,
+        },
+        { status: 401 }
+      );
+    }
+    if (err instanceof StorageError) {
+      return NextResponse.json(
+        {
+          error: err.message,
+          code: err.code,
+          ...(err.reconnectUrl ? { reconnectUrl: err.reconnectUrl } : {}),
+        },
+        { status: err.status }
+      );
+    }
     if (err instanceof UploadValidationError) {
       return NextResponse.json({ error: err.message }, { status: err.status });
     }

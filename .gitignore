@@ -40,5 +40,13 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
-# local SQLite database and uploaded files
-/data/
+# local SQLite database and uploaded files (keep tracked exam catalog)
+/data/*
+!/data/exam-catalog/
+/data/*.db
+/data/*.db-wal
+/data/*.db-shm
+/data/**/*.db
+/data/**/*.db-wal
+/data/**/*.db-shm
+/backups/

@@ -9,9 +9,9 @@ export async function DELETE(
 ) {
   try {
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertObjectiveItemOwnership(id, scope);
-      const ok = deleteObjectiveItem(id);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertObjectiveItemOwnership(id, scope);
+      const ok = await deleteObjectiveItem(id);
       if (!ok) {
         return NextResponse.json(
           { error: "Objective item not found." },

@@ -1,6 +1,7 @@
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { completeStructuredJson, hasConfiguredApiKey } from "@/lib/ai/provider";
-import { getDb, getSetting } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
+import { getSetting } from "@/lib/db";
 import type {
   ExamConfig,
   ExamProfile,
@@ -110,26 +111,28 @@ function isBloomLevelValid(val: string): val is BloomLevel {
   );
 }
 
-function loadLinkedSourceContext(nodeId: string, maxChars = 3500): string {
+async function loadLinkedSourceContext(
+  nodeId: string,
+  maxChars = 3500
+): Promise<string> {
   try {
-    const db = getDb();
-    const rows = db
-      .prepare(
-        `SELECT c.chapter_title, c.topic_title,
-                COALESCE(c.cleaned_text, c.content_markdown) AS body,
-                c.source_page_ref
-         FROM node_chunk_links ncl
-         JOIN chunks c ON c.id = ncl.chunk_id
-         WHERE ncl.node_id = ?
-         ORDER BY ncl.relevance_score DESC, ncl.created_at DESC
-         LIMIT 4`
-      )
-      .all(nodeId) as Array<{
+    const db = await getDbClient();
+    const rows = await db.query<{
       chapter_title: string;
       topic_title: string;
       body: string;
       source_page_ref: string | null;
-    }>;
+    }>(
+      `SELECT c.chapter_title, c.topic_title,
+              COALESCE(c.cleaned_text, c.content_markdown) AS body,
+              c.source_page_ref
+       FROM node_chunk_links ncl
+       JOIN chunks c ON c.id = ncl.chunk_id
+       WHERE ncl.node_id = ?
+       ORDER BY ncl.relevance_score DESC, ncl.created_at DESC
+       LIMIT 4`,
+      [nodeId]
+    );
 
     if (rows.length === 0) return "";
     return rows
@@ -302,8 +305,8 @@ export async function runBlindSolverPass(input: {
     options: input.options.map((text, index) => ({ index, text })),
   });
 
-  const geminiKey = (getSetting("gemini_api_key") || "").trim();
-  const configuredProvider = (getSetting("ai_provider") || "gemini").trim();
+  const geminiKey = ((await getSetting("gemini_api_key")) || "").trim();
+  const configuredProvider = ((await getSetting("ai_provider")) || "gemini").trim();
   let rawText = "";
 
   if (
@@ -375,7 +378,7 @@ export async function runBlindSolverPass(input: {
     }
   }
 
-  if (!rawText && hasConfiguredApiKey()) {
+  if (!rawText && (await hasConfiguredApiKey())) {
     try {
       rawText = await completeStructuredJson({
         systemInstruction,
@@ -983,13 +986,14 @@ export async function generateVerifiedMCQs(
   const config = parseConfigSafe(input.examProfile);
   const expectPassage = shouldExpectPassage(input.node, input.requirePassage);
   const sourceContext =
-    (input.sourceContext || "").trim() || loadLinkedSourceContext(input.node.id);
+    (input.sourceContext || "").trim() ||
+    (await loadLinkedSourceContext(input.node.id));
 
   const avoidStems = [...(input.avoidStems || [])];
   const avoidSet = new Set(avoidStems.map(normalizeStemKey));
 
-  const geminiKey = (getSetting("gemini_api_key") || "").trim();
-  const canUseAi = hasConfiguredApiKey() || Boolean(geminiKey);
+  const geminiKey = ((await getSetting("gemini_api_key")) || "").trim();
+  const canUseAi = (await hasConfiguredApiKey()) || Boolean(geminiKey);
   const aiTargetCount = canUseAi
     ? Math.min(count, input.maxAiQuestions ?? count)
     : 0;

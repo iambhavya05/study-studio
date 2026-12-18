@@ -9,9 +9,17 @@ import { parseSyllabusText } from "@/lib/syllabus-parser";
 
 export async function GET(req: NextRequest) {
   try {
-    await connection();
-    return await withUserScope(req, ({ scope }) =>
-      NextResponse.json({ subjects: listSubjects(scope) })
+    try {
+      await connection();
+    } catch (err) {
+      if (
+        !(err instanceof Error && err.message.includes("outside a request scope"))
+      ) {
+        throw err;
+      }
+    }
+    return await withUserScope(req, async ({ scope }) =>
+      NextResponse.json({ subjects: await listSubjects(scope) })
     );
   } catch (err) {
     return errorResponse(err, 401);
@@ -61,7 +69,7 @@ export async function POST(req: NextRequest) {
           })
         : null;
 
-      const subject = createSubject({
+      const subject = await createSubject({
         title: body.title,
         objective: body.objective,
         domain_category: body.domain_category,
@@ -76,13 +84,13 @@ export async function POST(req: NextRequest) {
         blueprint.parts.length > 0 &&
         body.autoBreakdownSyllabus !== false
       ) {
-        const created = seedObjectivesFromSyllabus(subject.id, blueprint, {
+        const created = await seedObjectivesFromSyllabus(subject.id, blueprint, {
           replaceExisting: true,
         });
         objectivesCount = created.length;
       }
 
-      const freshSubject = getSubject(subject.id, scope) ?? subject;
+      const freshSubject = (await getSubject(subject.id, scope)) ?? subject;
       return NextResponse.json(
         {
           subject: freshSubject,

@@ -82,7 +82,7 @@ export async function POST(req: NextRequest) {
       results: outcome.results,
       items: outcome.items,
       createdSubjects: outcome.createdSubjects,
-      subjects: listSubjects(getDbUserScope(user.id)),
+      subjects: await listSubjects(getDbUserScope(user.id)),
     });
   } catch (err) {
     if (err instanceof UnauthorizedError) {

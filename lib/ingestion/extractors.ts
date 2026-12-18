@@ -7,14 +7,23 @@ import mammoth from "mammoth";
 import { JSDOM } from "jsdom";
 import { Readability } from "@mozilla/readability";
 import TurndownService from "turndown";
-import { YoutubeTranscript } from "youtube-transcript";
+import {
+  YoutubeTranscript,
+  YoutubeTranscriptDisabledError,
+  YoutubeTranscriptTooManyRequestError,
+  YoutubeTranscriptVideoUnavailableError,
+} from "youtube-transcript";
 import { UPLOAD_DIR } from "@/lib/db";
 import { aiProvider, hasConfiguredApiKey } from "@/lib/ai/provider";
 import {
   buildYoutubeWatchUrl,
+  DEFAULT_YOUTUBE_PREFERRED_LANGS,
   extractYoutubeVideoId,
   formatTimestamp,
   parseTimestampToSeconds,
+  pickPreferredCaptionLang,
+  type YoutubeAudioTrackMeta,
+  type YoutubeCaptionTrackMeta,
 } from "@/lib/youtube";
 import type { ChunkDraft } from "@/lib/ingestion/chunker";
 import { extractWebMediaAssets } from "@/lib/media/web-extractor";
@@ -761,11 +770,102 @@ export function attachChunkMediaTimestamps(
   });
 }
 
+const YOUTUBE_INNERTUBE_URL =
+  "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const YOUTUBE_INNERTUBE_VERSION = "20.10.38";
+
+async function inspectYoutubeCaptionMeta(videoId: string): Promise<{
+  captionTracks: YoutubeCaptionTrackMeta[];
+  audioTracks: YoutubeAudioTrackMeta[];
+  defaultAudioTrackIndex?: number;
+} | null> {
+  try {
+    const resp = await fetch(YOUTUBE_INNERTUBE_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": `com.google.android.youtube/${YOUTUBE_INNERTUBE_VERSION} (Linux; U; Android 14)`,
+      },
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: "ANDROID",
+            clientVersion: YOUTUBE_INNERTUBE_VERSION,
+          },
+        },
+        videoId,
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      captions?: {
+        playerCaptionsTracklistRenderer?: {
+          captionTracks?: YoutubeCaptionTrackMeta[];
+          audioTracks?: YoutubeAudioTrackMeta[];
+          defaultAudioTrackIndex?: number;
+        };
+      };
+    };
+    const renderer = data?.captions?.playerCaptionsTracklistRenderer;
+    if (!renderer || !Array.isArray(renderer.captionTracks)) {
+      return null;
+    }
+    return {
+      captionTracks: renderer.captionTracks,
+      audioTracks: Array.isArray(renderer.audioTracks)
+        ? renderer.audioTracks
+        : [],
+      defaultAudioTrackIndex: renderer.defaultAudioTrackIndex,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchPreferredYoutubeTranscript(
+  videoId: string,
+  preferredLangs: readonly string[] = DEFAULT_YOUTUBE_PREFERRED_LANGS
+): Promise<Awaited<ReturnType<typeof YoutubeTranscript.fetchTranscript>>> {
+  // Inspect available tracks first so we don't blindly pick captionTracks[0]
+  // (YouTube often orders auto-generated tracks alphabetically, e.g. `ar` before `en`).
+  const meta = await inspectYoutubeCaptionMeta(videoId);
+  const pickedLang = meta
+    ? pickPreferredCaptionLang({ ...meta, preferredLangs })
+    : null;
+
+  const candidateLangs = Array.from(
+    new Set([...(pickedLang ? [pickedLang] : []), ...preferredLangs])
+  );
+
+  for (const lang of candidateLangs) {
+    try {
+      const items = await YoutubeTranscript.fetchTranscript(videoId, { lang });
+      if (items.length > 0) return items;
+    } catch (err) {
+      if (
+        err instanceof YoutubeTranscriptDisabledError ||
+        err instanceof YoutubeTranscriptVideoUnavailableError ||
+        err instanceof YoutubeTranscriptTooManyRequestError
+      ) {
+        return [];
+      }
+    }
+  }
+
+  try {
+    return await YoutubeTranscript.fetchTranscript(videoId);
+  } catch {
+    return [];
+  }
+}
+
 export async function extractYoutubeToMarkdown(params: {
   url: string;
   subjectTitle: string;
   domain: DomainCategory;
   skipTranscript?: boolean;
+  preferredLang?: string;
 }): Promise<{
   title: string;
   markdown: string;
@@ -795,12 +895,10 @@ export async function extractYoutubeToMarkdown(params: {
 
   let items: Awaited<ReturnType<typeof YoutubeTranscript.fetchTranscript>> = [];
   if (!params.skipTranscript) {
-    try {
-      items = await YoutubeTranscript.fetchTranscript(videoId);
-    } catch {
-      // Captionless or transcript-disabled videos remain watchable in-app
-      items = [];
-    }
+    const preferredLangs = params.preferredLang?.trim()
+      ? [params.preferredLang.trim(), ...DEFAULT_YOUTUBE_PREFERRED_LANGS]
+      : DEFAULT_YOUTUBE_PREFERRED_LANGS;
+    items = await fetchPreferredYoutubeTranscript(videoId, preferredLangs);
   }
 
   if (!items || items.length === 0) {
@@ -843,7 +941,7 @@ export async function extractYoutubeToMarkdown(params: {
 
   const rawJoined = paragraphs.join("\n\n");
 
-  if (hasConfiguredApiKey()) {
+  if (await hasConfiguredApiKey()) {
     try {
       const structured = await aiProvider.segmentTranscript({
         rawTranscript: rawJoined,

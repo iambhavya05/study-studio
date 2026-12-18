@@ -15,13 +15,13 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withTrackAccess(req, id, () => {
+    return await withTrackAccess(req, id, async () => {
       const limitParam = Number(req.nextUrl.searchParams.get("limit"));
       const limit =
         Number.isFinite(limitParam) && limitParam > 0 ? limitParam : 50;
 
-      const report = getEffortToYieldReport(id);
-      const events = listEffortLedgerEvents(id, limit);
+      const report = await getEffortToYieldReport(id);
+      const events = await listEffortLedgerEvents(id, limit);
 
       return NextResponse.json({
         ...report,
@@ -59,7 +59,7 @@ export async function POST(
         recordedAt?: string;
       };
 
-      const event = recordEffortLedgerEvent({
+      const event = await recordEffortLedgerEvent({
         trackId: id,
         syllabusNodeId:
           body.syllabusNodeId !== undefined
@@ -84,7 +84,7 @@ export async function POST(
         recordedAt: body.recordedAt,
       });
 
-      const report = getEffortToYieldReport(id);
+      const report = await getEffortToYieldReport(id);
       return NextResponse.json({ event, report }, { status: 201 });
     });
   } catch (err) {

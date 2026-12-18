@@ -23,8 +23,8 @@ export async function PATCH(
   try {
     const { id: evalId } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertEvaluationOwnership(evalId, scope);
-      const evalData = getEvaluationWithQuestions(evalId);
+      await assertEvaluationOwnership(evalId, scope);
+      const evalData = await getEvaluationWithQuestions(evalId);
     if (!evalData) {
       return NextResponse.json(
         { error: "Evaluation not found." },
@@ -60,13 +60,13 @@ export async function PATCH(
       );
     }
 
-    const updated = updateEvaluationQuestionAnswer(body.question_id, {
+    const updated = await updateEvaluationQuestionAnswer(body.question_id, {
       user_answer_text: body.user_answer_text,
       time_spent_sec: body.time_spent_sec,
     });
 
     if (typeof body.actual_duration_sec === "number") {
-      updateEvaluationElapsedTime(evalId, body.actual_duration_sec);
+      await updateEvaluationElapsedTime(evalId, body.actual_duration_sec);
     }
 
     return NextResponse.json({ question: updated });
@@ -83,8 +83,8 @@ export async function POST(
   try {
     const { id: evalId } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertEvaluationOwnership(evalId, scope);
-      const evalData = getEvaluationWithQuestions(evalId);
+      await assertEvaluationOwnership(evalId, scope);
+      const evalData = await getEvaluationWithQuestions(evalId);
     if (!evalData) {
       return NextResponse.json(
         { error: "Evaluation not found." },
@@ -98,7 +98,7 @@ export async function POST(
       );
     }
 
-    const subject = getSubject(evalData.evaluation.subject_id, scope);
+    const subject = await getSubject(evalData.evaluation.subject_id, scope);
     const formData = await req.formData();
     const questionId = String(formData.get("question_id") || "").trim();
     const file = formData.get("file");
@@ -146,7 +146,7 @@ export async function POST(
         ? `${existingQ.user_answer_text.trim()}\n\n${ocrText}`
         : ocrText;
 
-      const updated = updateEvaluationQuestionAnswer(questionId, {
+      const updated = await updateEvaluationQuestionAnswer(questionId, {
         user_answer_text: combinedText,
         user_answer_image_path: relativePath,
       });

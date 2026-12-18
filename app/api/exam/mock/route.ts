@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse, connection } from "next/server";
+import { metric } from "@vercel/functions";
 import { errorResponse } from "@/lib/api-helpers";
-import { getDb, LOCAL_GUEST_USER_ID, newId, nowIso } from "@/lib/db";
+import { withUserScope } from "@/lib/auth/guards";
+import { LOCAL_GUEST_USER_ID, newId, nowIso } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import {
   DEFAULT_NLSAT_PART_B_TEMPLATES,
   ensureExamFkAnchors,
@@ -301,47 +304,48 @@ function buildPartBPromptsFromTemplates(
 export async function GET(req: NextRequest) {
   try {
     await connection();
-    const requestedProfileId = req.nextUrl.searchParams.get("examProfileId");
-    const resolved = resolveExamProfileFromDb(requestedProfileId);
+    return await withUserScope(req, async () => {
+      const requestedProfileId = req.nextUrl.searchParams.get("examProfileId");
+      const resolved = await resolveExamProfileFromDb(requestedProfileId);
 
-    if (!resolved) {
-      if (requestedProfileId) {
-        return NextResponse.json(
-          { error: "Exam profile not found." },
-          { status: 404 }
-        );
+      if (!resolved) {
+        if (requestedProfileId) {
+          return NextResponse.json(
+            { error: "Exam profile not found." },
+            { status: 404 }
+          );
+        }
+        return NextResponse.json({
+          examProfileId: null,
+          profile: null,
+          attempts: [],
+          subjective_templates: DEFAULT_NLSAT_PART_B_TEMPLATES,
+          subjectiveTemplates: DEFAULT_NLSAT_PART_B_TEMPLATES,
+          templates: DEFAULT_NLSAT_PART_B_TEMPLATES,
+        });
       }
-      return NextResponse.json({
-        examProfileId: null,
-        profile: null,
-        attempts: [],
-        subjective_templates: DEFAULT_NLSAT_PART_B_TEMPLATES,
-        subjectiveTemplates: DEFAULT_NLSAT_PART_B_TEMPLATES,
-        templates: DEFAULT_NLSAT_PART_B_TEMPLATES,
-      });
-    }
 
-    const { profile, config } = resolved;
-    const db = getDb();
-    const rows = db
-      .prepare(
+      const { profile, config } = resolved;
+      const db = await getDbClient();
+      const rows = await db.query<RawMockAttemptRow>(
         `SELECT * FROM exam_mock_attempts
          WHERE exam_profile_id = ? OR track_id = ?
-         ORDER BY created_at DESC`
-      )
-      .all(profile.id, profile.id) as RawMockAttemptRow[];
+         ORDER BY created_at DESC`,
+        [profile.id, profile.id]
+      );
 
-    const templates =
-      config.subjective_templates ?? DEFAULT_NLSAT_PART_B_TEMPLATES;
+      const templates =
+        config.subjective_templates ?? DEFAULT_NLSAT_PART_B_TEMPLATES;
 
-    return NextResponse.json({
-      examProfileId: profile.id,
-      profile,
-      attempts: rows.map(mapAttemptRowForApi),
-      subjective_templates: templates,
-      subjectiveTemplates: templates,
-      templates,
-      config,
+      return NextResponse.json({
+        examProfileId: profile.id,
+        profile,
+        attempts: rows.map(mapAttemptRowForApi),
+        subjective_templates: templates,
+        subjectiveTemplates: templates,
+        templates,
+        config,
+      });
     });
   } catch (err) {
     return errorResponse(err, 400);
@@ -349,766 +353,782 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  let isSubmitAction = false;
   try {
-    const contentType = (req.headers.get("content-type") || "").toLowerCase();
-    let body: Record<string, unknown> = {};
+    return await withUserScope(req, async () => {
+      const contentType = (req.headers.get("content-type") || "").toLowerCase();
+      let body: Record<string, unknown> = {};
 
-    if (contentType.includes("multipart/form-data")) {
-      const formData = await req.formData();
-      const action = String(formData.get("action") || "submit_part_b");
-      const examProfileId = String(formData.get("examProfileId") || "").trim();
-      const attemptId = String(formData.get("attemptId") || "").trim() || undefined;
-      const rawSubs = String(formData.get("submissions") || "[]");
-      let submissions = parseJsonSafe<NlsatPartBSubmission[]>(rawSubs, []);
-      const file = formData.get("file");
-      if (file instanceof File) {
-        const buffer = Buffer.from(await file.arrayBuffer());
-        const b64 = buffer.toString("base64");
-        const mime = file.type || "image/jpeg";
-        const qId = String(formData.get("questionId") || newId());
-        const prompt = String(
-          formData.get("prompt") || "Handwritten NLSAT Part B response"
-        );
-        const partKey = String(formData.get("partKey") || "part_b_legal");
-        const typedText = String(formData.get("typedText") || "");
-        if (submissions.length === 0) {
-          submissions = [
-            {
-              questionId: qId,
-              partKey,
-              prompt,
-              typedText,
+      if (contentType.includes("multipart/form-data")) {
+        const formData = await req.formData();
+        const action = String(formData.get("action") || "submit_part_b");
+        const examProfileId = String(formData.get("examProfileId") || "").trim();
+        const attemptId = String(formData.get("attemptId") || "").trim() || undefined;
+        const rawSubs = String(formData.get("submissions") || "[]");
+        let submissions = parseJsonSafe<NlsatPartBSubmission[]>(rawSubs, []);
+        const file = formData.get("file");
+        if (file instanceof File) {
+          const buffer = Buffer.from(await file.arrayBuffer());
+          const b64 = buffer.toString("base64");
+          const mime = file.type || "image/jpeg";
+          const qId = String(formData.get("questionId") || newId());
+          const prompt = String(
+            formData.get("prompt") || "Handwritten NLSAT Part B response"
+          );
+          const partKey = String(formData.get("partKey") || "part_b_legal");
+          const typedText = String(formData.get("typedText") || "");
+          if (submissions.length === 0) {
+            submissions = [
+              {
+                questionId: qId,
+                partKey,
+                prompt,
+                typedText,
+                imageBase64: b64,
+                imageMimeType: mime,
+              },
+            ];
+          } else {
+            submissions[0] = {
+              ...submissions[0],
               imageBase64: b64,
               imageMimeType: mime,
-            },
-          ];
-        } else {
-          submissions[0] = {
-            ...submissions[0],
-            imageBase64: b64,
-            imageMimeType: mime,
-          };
+            };
+          }
         }
-      }
-      body = { action, examProfileId, attemptId, submissions };
-    } else {
-      body = (await req.json()) as Record<string, unknown>;
-    }
-
-    const action = String(body.action || "generate");
-    const db = getDb();
-
-    if (action === "override_part_b") {
-      const attemptId = String(
-        body.attemptId || body.attempt_id || ""
-      ).trim();
-      const questionId = String(
-        body.questionId || body.question_id || ""
-      ).trim();
-      const rawMarks =
-        body.userOverrideMarks !== undefined
-          ? body.userOverrideMarks
-          : body.user_override_marks;
-      const note =
-        typeof body.note === "string"
-          ? body.note.trim()
-          : typeof body.customNote === "string"
-            ? body.customNote.trim()
-            : undefined;
-
-      if (!attemptId || !questionId) {
-        return NextResponse.json(
-          { error: "attemptId and questionId are required." },
-          { status: 400 }
-        );
+        body = { action, examProfileId, attemptId, submissions };
+      } else {
+        body = (await req.json()) as Record<string, unknown>;
       }
 
-      const row = db
-        .prepare("SELECT * FROM exam_mock_attempts WHERE id = ? LIMIT 1")
-        .get(attemptId) as RawMockAttemptRow | undefined;
+      const action = String(body.action || "generate");
+      isSubmitAction =
+        action === "submit_part_a" || action === "submit_part_b";
+      const db = await getDbClient();
 
-      if (!row) {
-        return NextResponse.json(
-          { error: "Mock attempt not found." },
-          { status: 404 }
-        );
-      }
+      if (action === "override_part_b") {
+        const attemptId = String(
+          body.attemptId || body.attempt_id || ""
+        ).trim();
+        const questionId = String(
+          body.questionId || body.question_id || ""
+        ).trim();
+        const rawMarks =
+          body.userOverrideMarks !== undefined
+            ? body.userOverrideMarks
+            : body.user_override_marks;
+        const note =
+          typeof body.note === "string"
+            ? body.note.trim()
+            : typeof body.customNote === "string"
+              ? body.customNote.trim()
+              : undefined;
 
-      const breakdown = parseJsonSafe<StoredMockBreakdown>(
-        row.section_breakdown_json,
-        {}
-      );
-      if (!breakdown.partB || !Array.isArray(breakdown.partB.results)) {
-        return NextResponse.json(
-          { error: "No Part B results exist on this mock attempt." },
-          { status: 400 }
-        );
-      }
-
-      const targetItem = breakdown.partB.results.find(
-        (r) => r.question_id === questionId
-      );
-      if (!targetItem) {
-        return NextResponse.json(
-          { error: "Part B question not found on this mock attempt." },
-          { status: 404 }
-        );
-      }
-
-      let overrideMarks: number | null = null;
-      if (rawMarks !== null && rawMarks !== undefined && rawMarks !== "") {
-        const parsedNum = Number(rawMarks);
-        if (!Number.isFinite(parsedNum)) {
+        if (!attemptId || !questionId) {
           return NextResponse.json(
-            { error: "userOverrideMarks must be a finite number or null." },
+            { error: "attemptId and questionId are required." },
             { status: 400 }
           );
         }
-        overrideMarks =
-          Math.round(
-            Math.min(targetItem.max_marks, Math.max(0, parsedNum)) * 100
-          ) / 100;
-      }
 
-      targetItem.user_override_marks = overrideMarks;
-      if (note !== undefined) {
-        targetItem.user_override_note = note;
-      }
+        const row = await db.queryOne<RawMockAttemptRow>(
+          "SELECT * FROM exam_mock_attempts WHERE id = ? LIMIT 1",
+          [attemptId]
+        );
 
-      const partBTotal =
-        Math.round(
-          breakdown.partB.results.reduce(
-            (acc, r) => acc + (r.user_override_marks ?? r.awarded_marks),
-            0
-          ) * 100
-        ) / 100;
-      breakdown.partB.total_awarded = partBTotal;
-
-      const partANet = breakdown.partA?.net_score ?? 0;
-      const newRawScore = Math.round((partANet + partBTotal) * 100) / 100;
-
-      db.prepare(
-        `UPDATE exam_mock_attempts
-         SET raw_score = ?, scaled_score = ?, section_breakdown_json = ?
-         WHERE id = ?`
-      ).run(newRawScore, newRawScore, JSON.stringify(breakdown), attemptId);
-
-      return NextResponse.json({
-        attemptId,
-        questionId,
-        user_override_marks: overrideMarks,
-        note: targetItem.user_override_note ?? null,
-        results: breakdown.partB.results,
-        totalAwarded: partBTotal,
-        rawScore: newRawScore,
-      });
-    }
-
-    const requestedProfileId =
-      typeof body.examProfileId === "string" ? body.examProfileId : undefined;
-    const resolved = resolveExamProfileFromDb(requestedProfileId);
-    if (!resolved) {
-      return NextResponse.json(
-        { error: "Exam profile not found." },
-        { status: 404 }
-      );
-    }
-    const { profile, config } = resolved;
-
-    if (action === "generate") {
-      const part =
-        body.part === "part_a" || body.part === "part_b" ? body.part : "both";
-      const requestedCount = Number(body.count);
-      const totalCount =
-        Number.isFinite(requestedCount) && requestedCount > 0
-          ? Math.min(75, Math.max(1, Math.round(requestedCount)))
-          : 15;
-      const difficulty =
-        body.difficulty === "easy" || body.difficulty === "hard"
-          ? body.difficulty
-          : "medium";
-      const origin = normalizeOrigin(body.origin);
-      const sectionKeysFilter = Array.isArray(body.sectionKeys)
-        ? new Set(body.sectionKeys.map(String))
-        : null;
-
-      const rawNodeRows = db
-        .prepare(
-          `SELECT * FROM learning_nodes
-           WHERE exam_profile_id = ?
-           ORDER BY sort_order ASC`
-        )
-        .all(profile.id) as DbNodeRow[];
-
-      const nodes: LearningNode[] =
-        rawNodeRows.length > 0
-          ? rawNodeRows.map((r) => ({
-              ...r,
-              exam_weightage: Number(r.exam_weightage ?? 0),
-              estimated_minutes: Number(r.estimated_minutes ?? 30),
-              sort_order: Number(r.sort_order ?? 0),
-            }))
-          : buildFallbackNodesForConfig(profile.id, config);
-
-      const partASectionsRaw = (config.sections || []).filter(
-        (s) => s.modality === "mcq" || s.part === "Part A"
-      );
-      const defaultPartASections =
-        partASectionsRaw.length > 0
-          ? partASectionsRaw
-          : [
-              {
-                section_key: "part-a-rc",
-                label: "Reading Comprehension",
-                part: "Part A",
-                modality: "mcq" as const,
-                question_count: 25,
-                max_marks: 25,
-                weightage_percent: 33,
-                correct_marks: config.correct_marks,
-                wrong_penalty: config.wrong_penalty,
-                unanswered_penalty: config.unanswered_penalty,
-              },
-              {
-                section_key: "part-a-cr",
-                label: "Critical Reasoning",
-                part: "Part A",
-                modality: "mcq" as const,
-                question_count: 25,
-                max_marks: 25,
-                weightage_percent: 33,
-                correct_marks: config.correct_marks,
-                wrong_penalty: config.wrong_penalty,
-                unanswered_penalty: config.unanswered_penalty,
-              },
-              {
-                section_key: "part-a-ca",
-                label: "Current Affairs & GK",
-                part: "Part A",
-                modality: "mcq" as const,
-                question_count: 25,
-                max_marks: 25,
-                weightage_percent: 34,
-                correct_marks: config.correct_marks,
-                wrong_penalty: config.wrong_penalty,
-                unanswered_penalty: config.unanswered_penalty,
-              },
-            ];
-
-      const activePartASections =
-        sectionKeysFilter && sectionKeysFilter.size > 0
-          ? defaultPartASections.filter((s) =>
-              sectionKeysFilter.has(s.section_key)
-            )
-          : defaultPartASections;
-
-      const targetSections =
-        activePartASections.length > 0
-          ? activePartASections
-          : defaultPartASections;
-
-      const partAQuestions: Array<
-        Awaited<ReturnType<typeof generateVerifiedMCQs>>[number] & {
-          id: string;
-          questionId: string;
-          sectionKey: string;
-          sectionLabel: string;
+        if (!row) {
+          return NextResponse.json(
+            { error: "Mock attempt not found." },
+            { status: 404 }
+          );
         }
-      > = [];
 
-      if (part === "part_a" || part === "both") {
-        const basePerSec = Math.floor(totalCount / targetSections.length);
-        let remainder = totalCount % targetSections.length;
-        const avoidStems: string[] = [];
-        let remainingAiBudget = totalCount <= 6 ? totalCount : 6;
-
-        for (let sIdx = 0; sIdx < targetSections.length; sIdx++) {
-          const sec = targetSections[sIdx];
-          const secCount = basePerSec + (remainder > 0 ? 1 : 0);
-          if (remainder > 0) remainder -= 1;
-          if (secCount <= 0) continue;
-
-          const matchingNodes = nodes.filter(
-            (n) => n.section_key === sec.section_key
-          );
-          const secNode =
-            matchingNodes[0] || nodes[sIdx % Math.max(1, nodes.length)];
-
-          const aiForSec = Math.min(secCount, remainingAiBudget);
-          remainingAiBudget = Math.max(0, remainingAiBudget - aiForSec);
-
-          const generated = await generateVerifiedMCQs({
-            examProfile: profile,
-            node: secNode,
-            count: secCount,
-            origin,
-            difficulty,
-            avoidStems,
-            maxAiQuestions: aiForSec,
-          });
-
-          generated.forEach((q, qIdx) => {
-            const assignedNode =
-              matchingNodes.length > 0
-                ? matchingNodes[qIdx % matchingNodes.length]
-                : secNode;
-            const qId = newId();
-            avoidStems.push(q.question_stem);
-            partAQuestions.push({
-              ...q,
-              id: qId,
-              questionId: qId,
-              node_ids: [assignedNode.id],
-              section_key: sec.section_key,
-              sectionKey: sec.section_key,
-              sectionLabel: sec.label,
-            });
-          });
-        }
-      }
-
-      const templates =
-        config.subjective_templates ?? DEFAULT_NLSAT_PART_B_TEMPLATES;
-      const partBPrompts =
-        part === "part_b" || part === "both"
-          ? buildPartBPromptsFromTemplates(templates, nodes)
-          : [];
-
-      return NextResponse.json({
-        examProfileId: profile.id,
-        partAQuestions,
-        partBPrompts,
-        subjective_templates: templates,
-        subjectiveTemplates: templates,
-        templates,
-        config,
-      });
-    }
-
-    if (action === "submit_part_a") {
-      const rawItems = Array.isArray(body.items)
-        ? (body.items as Array<
-            NlsatPartAScoreItem & {
-              stem?: string;
-              passage?: string | null;
-              options?: string[];
-              questionOrigin?: QuestionOrigin;
-              verificationStatus?: QuestionVerificationStatus;
-              bloomLevel?: string;
-            }
-          >)
-        : [];
-
-      if (rawItems.length === 0) {
-        return NextResponse.json(
-          { error: "items array is required for Part A submission." },
-          { status: 400 }
-        );
-      }
-
-      const summary = scoreNlsatPartA(rawItems, config);
-      const allNodeIds = Array.from(
-        new Set(
-          rawItems.flatMap((i) =>
-            Array.isArray(i.nodeIds) ? i.nodeIds.filter(Boolean) : []
-          )
-        )
-      );
-
-      const anchors = ensureExamFkAnchors({
-        examProfile: profile,
-        preferredNodeIds: allNodeIds,
-        db,
-      });
-
-      const ts = nowIso();
-      const attemptId = newId();
-      const evaluationId = newId();
-      const durationUsedSec =
-        typeof body.durationUsedSec === "number" &&
-        Number.isFinite(body.durationUsedSec)
-          ? Math.max(0, Math.round(body.durationUsedSec))
-          : Math.round(
-              rawItems.reduce(
-                (acc, i) => acc + Math.max(0, Number(i.timeSpentMs) || 0),
-                0
-              ) / 1000
-            );
-      const totalTimeMs = rawItems.reduce(
-        (acc, i) => acc + Math.max(0, Number(i.timeSpentMs) || 0),
-        0
-      );
-
-      const mode =
-        body.mode === "sectional" ||
-        body.mode === "adaptive_sim" ||
-        body.mode === "ca_date_range"
-          ? body.mode
-          : "full_stage";
-
-      const attempts: AssessmentAttempt[] = [];
-      const storedResponsesForDb: Array<
-        AssessmentAttempt & { client_question_id?: string }
-      > = [];
-      const dangerousMisconceptions: AssessmentAttempt[] = [];
-
-      const tx = db.transaction(() => {
-        db.prepare(
-          `INSERT INTO evaluations (
-             id, subject_id, title, syllabus_chunk_ids_json, bloom_levels_json,
-             difficulty, planned_duration_sec, actual_duration_sec, status,
-             mastery_score, overall_rating, ai_summary_markdown, started_at, completed_at,
-             exam_profile_id, node_ids_json, time_spent_ms
-           ) VALUES (?, ?, ?, ?, ?, 'medium', ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          evaluationId,
-          anchors.subjectId,
-          `${profile.name} — Part A Mock (${rawItems.length}Q)`,
-          JSON.stringify([anchors.chunkId]),
-          JSON.stringify(["analyze"]),
-          rawItems.length * summary.benchmark_seconds_per_question,
-          durationUsedSec,
-          summary.accuracy_pct,
-          summary.max_score > 0
-            ? Math.max(
-                0,
-                Math.round((summary.net_score / summary.max_score) * 100)
-              )
-            : 0,
-          summary.guessing_roi_note,
-          ts,
-          ts,
-          profile.id,
-          JSON.stringify(allNodeIds),
-          totalTimeMs
-        );
-
-        const insertQ = db.prepare(
-          `INSERT INTO evaluation_questions (
-             id, evaluation_id, chunk_id, order_index, bloom_level, question_type,
-             prompt_markdown, options_json, user_answer_text, time_spent_sec,
-             ai_score, ai_feedback_markdown, ideal_answer_markdown,
-             exam_profile_id, node_ids_json, question_origin, verification_status,
-             confidence_level, error_category, time_spent_ms
-           ) VALUES (?, ?, ?, ?, ?, 'mcq', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        );
-
-        rawItems.forEach((item, idx) => {
-          const rowId = newId();
-          const options = Array.isArray(item.options)
-            ? item.options.map(String)
-            : [];
-          const selectedIndex =
-            typeof item.selectedIndex === "number" &&
-            Number.isInteger(item.selectedIndex) &&
-            item.selectedIndex >= 0
-              ? item.selectedIndex
-              : null;
-          const isUnanswered = selectedIndex === null;
-          const isCorrect =
-            !isUnanswered && selectedIndex === item.correctIndex;
-
-          const confidenceLevel = normalizeConfidence(item.confidenceLevel);
-          const isDangerous = confidenceLevel === "high" && !isCorrect;
-          const errorCategory = isCorrect
-            ? null
-            : normalizeErrorCategory(item.errorCategory);
-          const origin = normalizeOrigin(item.questionOrigin);
-          const verificationStatus = normalizeVerificationStatus(
-            item.verificationStatus
-          );
-          const timeSpentMs =
-            typeof item.timeSpentMs === "number" &&
-            Number.isFinite(item.timeSpentMs) &&
-            item.timeSpentMs >= 0
-              ? Math.round(item.timeSpentMs)
-              : null;
-          const timeSpentSec =
-            timeSpentMs !== null ? Math.round(timeSpentMs / 1000) : 0;
-
-          const selectedOption =
-            !isUnanswered && selectedIndex !== null
-              ? options[selectedIndex] ?? `Option ${selectedIndex + 1}`
-              : null;
-          const correctOption =
-            options[item.correctIndex] ?? `Option ${item.correctIndex + 1}`;
-          const promptMd = item.passage?.trim()
-            ? `${item.passage.trim()}\n\n**Question:** ${(item.stem || item.questionId).trim()}`
-            : (item.stem || `Mock Question ${idx + 1}`).trim();
-
-          const correctMarks = config.correct_marks ?? 1;
-          const wrongPenalty = Math.abs(config.wrong_penalty ?? 0.25);
-          const blankPenalty = Math.abs(config.unanswered_penalty ?? 0.25);
-          const scoreDelta = isUnanswered
-            ? -blankPenalty
-            : isCorrect
-              ? correctMarks
-              : -wrongPenalty;
-
-          const feedback = isDangerous
-            ? `Dangerous Misconception (${item.sectionLabel || item.sectionKey}): high confidence on wrong answer.`
-            : isCorrect
-              ? `Correct (${item.sectionLabel || item.sectionKey}).`
-              : isUnanswered
-                ? `Unanswered (-${blankPenalty} penalty) in ${item.sectionLabel || item.sectionKey}.`
-                : `Incorrect in ${item.sectionLabel || item.sectionKey}.`;
-
-          insertQ.run(
-            rowId,
-            evaluationId,
-            anchors.chunkId,
-            idx,
-            "analyze",
-            promptMd,
-            JSON.stringify(options),
-            selectedOption ?? "",
-            timeSpentSec,
-            isCorrect ? 100 : 0,
-            feedback,
-            correctOption,
-            profile.id,
-            JSON.stringify(item.nodeIds || []),
-            origin,
-            verificationStatus,
-            confidenceLevel,
-            errorCategory,
-            timeSpentMs
-          );
-
-          const attemptObj: AssessmentAttempt = {
-            id: rowId,
-            exam_profile_id: profile.id,
-            node_ids: item.nodeIds || [],
-            question_id: item.questionId || rowId,
-            question_text: item.stem || promptMd,
-            passage_text: item.passage ?? null,
-            options,
-            selected_option: selectedOption,
-            correct_option: correctOption,
-            is_correct: isCorrect,
-            is_unanswered: isUnanswered,
-            score_delta: scoreDelta,
-            question_origin: origin,
-            verification_status: verificationStatus,
-            confidence_level: confidenceLevel,
-            error_category: errorCategory,
-            is_dangerous_misconception: isDangerous,
-            time_spent_ms: timeSpentMs,
-            bloom_level: item.bloomLevel || "analyze",
-            created_at: ts,
-          };
-
-          attempts.push(attemptObj);
-          storedResponsesForDb.push({
-            ...attemptObj,
-            question_id: rowId,
-            client_question_id: item.questionId || rowId,
-          });
-          if (isDangerous) {
-            dangerousMisconceptions.push(attemptObj);
-          }
-
-          for (const nId of item.nodeIds || []) {
-            updateNodeMasteryWithFsrs({
-              nodeId: nId,
-              isCorrect,
-              confidenceLevel,
-              db,
-            });
-          }
-        });
-
-        const breakdown: StoredMockBreakdown = {
-          partA: summary,
-          partB: null,
-          dangerousMisconceptionCount: dangerousMisconceptions.length,
-        };
-
-        db.prepare(
-          `INSERT INTO exam_mock_attempts (
-             id, user_id, track_id, stage_id, mode, raw_score, scaled_score, max_score,
-             qualified, section_breakdown_json, responses_json, duration_used_sec, created_at,
-             exam_profile_id, node_ids_json, time_spent_ms
-           ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          attemptId,
-          LOCAL_GUEST_USER_ID,
-          anchors.trackId,
-          mode,
-          summary.net_score,
-          summary.net_score,
-          summary.max_score,
-          summary.max_score > 0 && summary.net_score >= summary.max_score * 0.5
-            ? 1
-            : 0,
-          JSON.stringify(breakdown),
-          JSON.stringify(storedResponsesForDb),
-          durationUsedSec,
-          ts,
-          profile.id,
-          JSON.stringify(allNodeIds),
-          totalTimeMs
-        );
-      });
-      tx();
-
-      return NextResponse.json({
-        attemptId,
-        evaluationId,
-        examProfileId: profile.id,
-        summary,
-        dangerousMisconceptions,
-        attempts,
-      });
-    }
-
-    if (action === "submit_part_b") {
-      const rawSubmissions = Array.isArray(body.submissions)
-        ? (body.submissions as Array<
-            NlsatPartBSubmission & { answerText?: string }
-          >)
-        : [];
-      if (rawSubmissions.length === 0) {
-        return NextResponse.json(
-          { error: "submissions array is required for Part B grading." },
-          { status: 400 }
-        );
-      }
-
-      const submissions: NlsatPartBSubmission[] = rawSubmissions.map((s) => ({
-        ...s,
-        typedText: s.typedText ?? s.answerText ?? "",
-      }));
-
-      const templates =
-        Array.isArray(body.templates) && body.templates.length > 0
-          ? (body.templates as SubjectiveTemplateDefault[])
-          : (config.subjective_templates ?? DEFAULT_NLSAT_PART_B_TEMPLATES);
-      const results = await gradeNlsatPartB({
-        templates,
-        submissions,
-        examName: profile.name,
-      });
-
-      const totalAwarded =
-        Math.round(results.reduce((acc, r) => acc + r.awarded_marks, 0) * 100) /
-        100;
-      const maxMarks =
-        Math.round(results.reduce((acc, r) => acc + r.max_marks, 0) * 100) /
-        100;
-
-      const requestedAttemptId =
-        typeof body.attemptId === "string" && body.attemptId.trim()
-          ? body.attemptId.trim()
-          : null;
-
-      const durationUsedSec =
-        typeof body.durationUsedSec === "number" &&
-        Number.isFinite(body.durationUsedSec)
-          ? Math.max(0, Math.round(body.durationUsedSec))
-          : null;
-
-      let finalAttemptId = requestedAttemptId || newId();
-      const existingRow = requestedAttemptId
-        ? (db
-            .prepare("SELECT * FROM exam_mock_attempts WHERE id = ? LIMIT 1")
-            .get(requestedAttemptId) as RawMockAttemptRow | undefined)
-        : undefined;
-
-      if (existingRow) {
-        finalAttemptId = existingRow.id;
         const breakdown = parseJsonSafe<StoredMockBreakdown>(
-          existingRow.section_breakdown_json,
+          row.section_breakdown_json,
           {}
         );
-        breakdown.partB = {
-          results,
-          total_awarded: totalAwarded,
-          max_marks: maxMarks,
-        };
+        if (!breakdown.partB || !Array.isArray(breakdown.partB.results)) {
+          return NextResponse.json(
+            { error: "No Part B results exist on this mock attempt." },
+            { status: 400 }
+          );
+        }
+
+        const targetItem = breakdown.partB.results.find(
+          (r) => r.question_id === questionId
+        );
+        if (!targetItem) {
+          return NextResponse.json(
+            { error: "Part B question not found on this mock attempt." },
+            { status: 404 }
+          );
+        }
+
+        let overrideMarks: number | null = null;
+        if (rawMarks !== null && rawMarks !== undefined && rawMarks !== "") {
+          const parsedNum = Number(rawMarks);
+          if (!Number.isFinite(parsedNum)) {
+            return NextResponse.json(
+              { error: "userOverrideMarks must be a finite number or null." },
+              { status: 400 }
+            );
+          }
+          overrideMarks =
+            Math.round(
+              Math.min(targetItem.max_marks, Math.max(0, parsedNum)) * 100
+            ) / 100;
+        }
+
+        targetItem.user_override_marks = overrideMarks;
+        if (note !== undefined) {
+          targetItem.user_override_note = note;
+        }
+
+        const partBTotal =
+          Math.round(
+            breakdown.partB.results.reduce(
+              (acc, r) => acc + (r.user_override_marks ?? r.awarded_marks),
+              0
+            ) * 100
+          ) / 100;
+        breakdown.partB.total_awarded = partBTotal;
+
         const partANet = breakdown.partA?.net_score ?? 0;
-        const partAMax = breakdown.partA?.max_score ?? 0;
-        const combinedRaw = Math.round((partANet + totalAwarded) * 100) / 100;
-        const combinedMax = Math.round((partAMax + maxMarks) * 100) / 100;
+        const newRawScore = Math.round((partANet + partBTotal) * 100) / 100;
 
-        const existingResponses = parseJsonSafe<unknown>(
-          existingRow.responses_json,
-          []
-        );
-        const mergedResponses = Array.isArray(existingResponses)
-          ? { partA: existingResponses, partB: results }
-          : {
-              ...(typeof existingResponses === "object" &&
-              existingResponses !== null
-                ? existingResponses
-                : {}),
-              partB: results,
-            };
-
-        db.prepare(
+        await db.execute(
           `UPDATE exam_mock_attempts
-           SET raw_score = ?, scaled_score = ?, max_score = ?,
-               section_breakdown_json = ?, responses_json = ?,
-               duration_used_sec = COALESCE(?, duration_used_sec)
-           WHERE id = ?`
-        ).run(
-          combinedRaw,
-          combinedRaw,
-          combinedMax,
-          JSON.stringify(breakdown),
-          JSON.stringify(mergedResponses),
-          durationUsedSec,
-          finalAttemptId
+           SET raw_score = ?, scaled_score = ?, section_breakdown_json = ?
+           WHERE id = ?`,
+          [newRawScore, newRawScore, JSON.stringify(breakdown), attemptId]
         );
-      } else {
-        const anchors = ensureExamFkAnchors({
+
+        return NextResponse.json({
+          attemptId,
+          questionId,
+          user_override_marks: overrideMarks,
+          note: targetItem.user_override_note ?? null,
+          results: breakdown.partB.results,
+          totalAwarded: partBTotal,
+          rawScore: newRawScore,
+        });
+      }
+
+      const requestedProfileId =
+        typeof body.examProfileId === "string" ? body.examProfileId : undefined;
+      const resolved = await resolveExamProfileFromDb(requestedProfileId);
+      if (!resolved) {
+        return NextResponse.json(
+          { error: "Exam profile not found." },
+          { status: 404 }
+        );
+      }
+      const { profile, config } = resolved;
+
+      if (action === "generate") {
+        const part =
+          body.part === "part_a" || body.part === "part_b" ? body.part : "both";
+        const requestedCount = Number(body.count);
+        const totalCount =
+          Number.isFinite(requestedCount) && requestedCount > 0
+            ? Math.min(75, Math.max(1, Math.round(requestedCount)))
+            : 15;
+        const difficulty =
+          body.difficulty === "easy" || body.difficulty === "hard"
+            ? body.difficulty
+            : "medium";
+        const origin = normalizeOrigin(body.origin);
+        const sectionKeysFilter = Array.isArray(body.sectionKeys)
+          ? new Set(body.sectionKeys.map(String))
+          : null;
+
+        const rawNodeRows = await db.query<DbNodeRow>(
+          `SELECT * FROM learning_nodes
+           WHERE exam_profile_id = ?
+           ORDER BY sort_order ASC`,
+          [profile.id]
+        );
+
+        const nodes: LearningNode[] =
+          rawNodeRows.length > 0
+            ? rawNodeRows.map((r) => ({
+                ...r,
+                exam_weightage: Number(r.exam_weightage ?? 0),
+                estimated_minutes: Number(r.estimated_minutes ?? 30),
+                sort_order: Number(r.sort_order ?? 0),
+              }))
+            : buildFallbackNodesForConfig(profile.id, config);
+
+        const partASectionsRaw = (config.sections || []).filter(
+          (s) => s.modality === "mcq" || s.part === "Part A"
+        );
+        const defaultPartASections =
+          partASectionsRaw.length > 0
+            ? partASectionsRaw
+            : [
+                {
+                  section_key: "part-a-rc",
+                  label: "Reading Comprehension",
+                  part: "Part A",
+                  modality: "mcq" as const,
+                  question_count: 25,
+                  max_marks: 25,
+                  weightage_percent: 33,
+                  correct_marks: config.correct_marks,
+                  wrong_penalty: config.wrong_penalty,
+                  unanswered_penalty: config.unanswered_penalty,
+                },
+                {
+                  section_key: "part-a-cr",
+                  label: "Critical Reasoning",
+                  part: "Part A",
+                  modality: "mcq" as const,
+                  question_count: 25,
+                  max_marks: 25,
+                  weightage_percent: 33,
+                  correct_marks: config.correct_marks,
+                  wrong_penalty: config.wrong_penalty,
+                  unanswered_penalty: config.unanswered_penalty,
+                },
+                {
+                  section_key: "part-a-ca",
+                  label: "Current Affairs & GK",
+                  part: "Part A",
+                  modality: "mcq" as const,
+                  question_count: 25,
+                  max_marks: 25,
+                  weightage_percent: 34,
+                  correct_marks: config.correct_marks,
+                  wrong_penalty: config.wrong_penalty,
+                  unanswered_penalty: config.unanswered_penalty,
+                },
+              ];
+
+        const activePartASections =
+          sectionKeysFilter && sectionKeysFilter.size > 0
+            ? defaultPartASections.filter((s) =>
+                sectionKeysFilter.has(s.section_key)
+              )
+            : defaultPartASections;
+
+        const targetSections =
+          activePartASections.length > 0
+            ? activePartASections
+            : defaultPartASections;
+
+        const partAQuestions: Array<
+          Awaited<ReturnType<typeof generateVerifiedMCQs>>[number] & {
+            id: string;
+            questionId: string;
+            sectionKey: string;
+            sectionLabel: string;
+          }
+        > = [];
+
+        if (part === "part_a" || part === "both") {
+          const basePerSec = Math.floor(totalCount / targetSections.length);
+          let remainder = totalCount % targetSections.length;
+          const avoidStems: string[] = [];
+          let remainingAiBudget = totalCount <= 6 ? totalCount : 6;
+
+          for (let sIdx = 0; sIdx < targetSections.length; sIdx++) {
+            const sec = targetSections[sIdx];
+            const secCount = basePerSec + (remainder > 0 ? 1 : 0);
+            if (remainder > 0) remainder -= 1;
+            if (secCount <= 0) continue;
+
+            const matchingNodes = nodes.filter(
+              (n) => n.section_key === sec.section_key
+            );
+            const secNode =
+              matchingNodes[0] || nodes[sIdx % Math.max(1, nodes.length)];
+
+            const aiForSec = Math.min(secCount, remainingAiBudget);
+            remainingAiBudget = Math.max(0, remainingAiBudget - aiForSec);
+
+            const generated = await generateVerifiedMCQs({
+              examProfile: profile,
+              node: secNode,
+              count: secCount,
+              origin,
+              difficulty,
+              avoidStems,
+              maxAiQuestions: aiForSec,
+            });
+
+            generated.forEach((q, qIdx) => {
+              const assignedNode =
+                matchingNodes.length > 0
+                  ? matchingNodes[qIdx % matchingNodes.length]
+                  : secNode;
+              const qId = newId();
+              avoidStems.push(q.question_stem);
+              partAQuestions.push({
+                ...q,
+                id: qId,
+                questionId: qId,
+                node_ids: [assignedNode.id],
+                section_key: sec.section_key,
+                sectionKey: sec.section_key,
+                sectionLabel: sec.label,
+              });
+            });
+          }
+        }
+
+        const templates =
+          config.subjective_templates ?? DEFAULT_NLSAT_PART_B_TEMPLATES;
+        const partBPrompts =
+          part === "part_b" || part === "both"
+            ? buildPartBPromptsFromTemplates(templates, nodes)
+            : [];
+
+        return NextResponse.json({
+          examProfileId: profile.id,
+          partAQuestions,
+          partBPrompts,
+          subjective_templates: templates,
+          subjectiveTemplates: templates,
+          templates,
+          config,
+        });
+      }
+
+      if (action === "submit_part_a") {
+        const rawItems = Array.isArray(body.items)
+          ? (body.items as Array<
+              NlsatPartAScoreItem & {
+                stem?: string;
+                passage?: string | null;
+                options?: string[];
+                questionOrigin?: QuestionOrigin;
+                verificationStatus?: QuestionVerificationStatus;
+                bloomLevel?: string;
+              }
+            >)
+          : [];
+
+        if (rawItems.length === 0) {
+          metric("exam.mock.submit", 1, { outcome: "validation_error" });
+          return NextResponse.json(
+            { error: "items array is required for Part A submission." },
+            { status: 400 }
+          );
+        }
+
+        const summary = scoreNlsatPartA(rawItems, config);
+        const allNodeIds = Array.from(
+          new Set(
+            rawItems.flatMap((i) =>
+              Array.isArray(i.nodeIds) ? i.nodeIds.filter(Boolean) : []
+            )
+          )
+        );
+
+        const anchors = await ensureExamFkAnchors({
           examProfile: profile,
+          preferredNodeIds: allNodeIds,
           db,
         });
-        const breakdown: StoredMockBreakdown = {
-          partA: null,
-          partB: {
+
+        const ts = nowIso();
+        const attemptId = newId();
+        const evaluationId = newId();
+        const durationUsedSec =
+          typeof body.durationUsedSec === "number" &&
+          Number.isFinite(body.durationUsedSec)
+            ? Math.max(0, Math.round(body.durationUsedSec))
+            : Math.round(
+                rawItems.reduce(
+                  (acc, i) => acc + Math.max(0, Number(i.timeSpentMs) || 0),
+                  0
+                ) / 1000
+              );
+        const totalTimeMs = rawItems.reduce(
+          (acc, i) => acc + Math.max(0, Number(i.timeSpentMs) || 0),
+          0
+        );
+
+        const mode =
+          body.mode === "sectional" ||
+          body.mode === "adaptive_sim" ||
+          body.mode === "ca_date_range"
+            ? body.mode
+            : "full_stage";
+
+        const attempts: AssessmentAttempt[] = [];
+        const storedResponsesForDb: Array<
+          AssessmentAttempt & { client_question_id?: string }
+        > = [];
+        const dangerousMisconceptions: AssessmentAttempt[] = [];
+
+        await db.transaction(async (tx) => {
+          await tx.execute(
+            `INSERT INTO evaluations (
+               id, subject_id, title, syllabus_chunk_ids_json, bloom_levels_json,
+               difficulty, planned_duration_sec, actual_duration_sec, status,
+               mastery_score, overall_rating, ai_summary_markdown, started_at, completed_at,
+               exam_profile_id, node_ids_json, time_spent_ms
+             ) VALUES (?, ?, ?, ?, ?, 'medium', ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              evaluationId,
+              anchors.subjectId,
+              `${profile.name} — Part A Mock (${rawItems.length}Q)`,
+              JSON.stringify([anchors.chunkId]),
+              JSON.stringify(["analyze"]),
+              rawItems.length * summary.benchmark_seconds_per_question,
+              durationUsedSec,
+              summary.accuracy_pct,
+              summary.max_score > 0
+                ? Math.max(
+                    0,
+                    Math.round((summary.net_score / summary.max_score) * 100)
+                  )
+                : 0,
+              summary.guessing_roi_note,
+              ts,
+              ts,
+              profile.id,
+              JSON.stringify(allNodeIds),
+              totalTimeMs,
+            ]
+          );
+
+          const insertQSql = `INSERT INTO evaluation_questions (
+               id, evaluation_id, chunk_id, order_index, bloom_level, question_type,
+               prompt_markdown, options_json, user_answer_text, time_spent_sec,
+               ai_score, ai_feedback_markdown, ideal_answer_markdown,
+               exam_profile_id, node_ids_json, question_origin, verification_status,
+               confidence_level, error_category, time_spent_ms
+             ) VALUES (?, ?, ?, ?, ?, 'mcq', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+          for (let idx = 0; idx < rawItems.length; idx++) {
+            const item = rawItems[idx];
+            const rowId = newId();
+            const options = Array.isArray(item.options)
+              ? item.options.map(String)
+              : [];
+            const selectedIndex =
+              typeof item.selectedIndex === "number" &&
+              Number.isInteger(item.selectedIndex) &&
+              item.selectedIndex >= 0
+                ? item.selectedIndex
+                : null;
+            const isUnanswered = selectedIndex === null;
+            const isCorrect =
+              !isUnanswered && selectedIndex === item.correctIndex;
+
+            const confidenceLevel = normalizeConfidence(item.confidenceLevel);
+            const isDangerous = confidenceLevel === "high" && !isCorrect;
+            const errorCategory = isCorrect
+              ? null
+              : normalizeErrorCategory(item.errorCategory);
+            const origin = normalizeOrigin(item.questionOrigin);
+            const verificationStatus = normalizeVerificationStatus(
+              item.verificationStatus
+            );
+            const timeSpentMs =
+              typeof item.timeSpentMs === "number" &&
+              Number.isFinite(item.timeSpentMs) &&
+              item.timeSpentMs >= 0
+                ? Math.round(item.timeSpentMs)
+                : null;
+            const timeSpentSec =
+              timeSpentMs !== null ? Math.round(timeSpentMs / 1000) : 0;
+
+            const selectedOption =
+              !isUnanswered && selectedIndex !== null
+                ? options[selectedIndex] ?? `Option ${selectedIndex + 1}`
+                : null;
+            const correctOption =
+              options[item.correctIndex] ?? `Option ${item.correctIndex + 1}`;
+            const promptMd = item.passage?.trim()
+              ? `${item.passage.trim()}\n\n**Question:** ${(item.stem || item.questionId).trim()}`
+              : (item.stem || `Mock Question ${idx + 1}`).trim();
+
+            const correctMarks = config.correct_marks ?? 1;
+            const wrongPenalty = Math.abs(config.wrong_penalty ?? 0.25);
+            const blankPenalty = Math.abs(config.unanswered_penalty ?? 0.25);
+            const scoreDelta = isUnanswered
+              ? -blankPenalty
+              : isCorrect
+                ? correctMarks
+                : -wrongPenalty;
+
+            const feedback = isDangerous
+              ? `Dangerous Misconception (${item.sectionLabel || item.sectionKey}): high confidence on wrong answer.`
+              : isCorrect
+                ? `Correct (${item.sectionLabel || item.sectionKey}).`
+                : isUnanswered
+                  ? `Unanswered (-${blankPenalty} penalty) in ${item.sectionLabel || item.sectionKey}.`
+                  : `Incorrect in ${item.sectionLabel || item.sectionKey}.`;
+
+            await tx.execute(insertQSql, [
+              rowId,
+              evaluationId,
+              anchors.chunkId,
+              idx,
+              "analyze",
+              promptMd,
+              JSON.stringify(options),
+              selectedOption ?? "",
+              timeSpentSec,
+              isCorrect ? 100 : 0,
+              feedback,
+              correctOption,
+              profile.id,
+              JSON.stringify(item.nodeIds || []),
+              origin,
+              verificationStatus,
+              confidenceLevel,
+              errorCategory,
+              timeSpentMs,
+            ]);
+
+            const attemptObj: AssessmentAttempt = {
+              id: rowId,
+              exam_profile_id: profile.id,
+              node_ids: item.nodeIds || [],
+              question_id: item.questionId || rowId,
+              question_text: item.stem || promptMd,
+              passage_text: item.passage ?? null,
+              options,
+              selected_option: selectedOption,
+              correct_option: correctOption,
+              is_correct: isCorrect,
+              is_unanswered: isUnanswered,
+              score_delta: scoreDelta,
+              question_origin: origin,
+              verification_status: verificationStatus,
+              confidence_level: confidenceLevel,
+              error_category: errorCategory,
+              is_dangerous_misconception: isDangerous,
+              time_spent_ms: timeSpentMs,
+              bloom_level: item.bloomLevel || "analyze",
+              created_at: ts,
+            };
+
+            attempts.push(attemptObj);
+            storedResponsesForDb.push({
+              ...attemptObj,
+              question_id: rowId,
+              client_question_id: item.questionId || rowId,
+            });
+            if (isDangerous) {
+              dangerousMisconceptions.push(attemptObj);
+            }
+
+            for (const nId of item.nodeIds || []) {
+              await updateNodeMasteryWithFsrs({
+                nodeId: nId,
+                isCorrect,
+                confidenceLevel,
+                db: tx,
+              });
+            }
+          }
+
+          const breakdown: StoredMockBreakdown = {
+            partA: summary,
+            partB: null,
+            dangerousMisconceptionCount: dangerousMisconceptions.length,
+          };
+
+          await tx.execute(
+            `INSERT INTO exam_mock_attempts (
+               id, user_id, track_id, stage_id, mode, raw_score, scaled_score, max_score,
+               qualified, section_breakdown_json, responses_json, duration_used_sec, created_at,
+               exam_profile_id, node_ids_json, time_spent_ms
+             ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              attemptId,
+              LOCAL_GUEST_USER_ID,
+              anchors.trackId,
+              mode,
+              summary.net_score,
+              summary.net_score,
+              summary.max_score,
+              summary.max_score > 0 && summary.net_score >= summary.max_score * 0.5
+                ? 1
+                : 0,
+              JSON.stringify(breakdown),
+              JSON.stringify(storedResponsesForDb),
+              durationUsedSec,
+              ts,
+              profile.id,
+              JSON.stringify(allNodeIds),
+              totalTimeMs,
+            ]
+          );
+        });
+
+        metric("exam.mock.submit", 1, { outcome: "success" });
+        return NextResponse.json({
+          attemptId,
+          evaluationId,
+          examProfileId: profile.id,
+          summary,
+          dangerousMisconceptions,
+          attempts,
+        });
+      }
+
+      if (action === "submit_part_b") {
+        const rawSubmissions = Array.isArray(body.submissions)
+          ? (body.submissions as Array<
+              NlsatPartBSubmission & { answerText?: string }
+            >)
+          : [];
+        if (rawSubmissions.length === 0) {
+          metric("exam.mock.submit", 1, { outcome: "validation_error" });
+          return NextResponse.json(
+            { error: "submissions array is required for Part B grading." },
+            { status: 400 }
+          );
+        }
+
+        const submissions: NlsatPartBSubmission[] = rawSubmissions.map((s) => ({
+          ...s,
+          typedText: s.typedText ?? s.answerText ?? "",
+        }));
+
+        const templates =
+          Array.isArray(body.templates) && body.templates.length > 0
+            ? (body.templates as SubjectiveTemplateDefault[])
+            : (config.subjective_templates ?? DEFAULT_NLSAT_PART_B_TEMPLATES);
+        const results = await gradeNlsatPartB({
+          templates,
+          submissions,
+          examName: profile.name,
+        });
+
+        const totalAwarded =
+          Math.round(results.reduce((acc, r) => acc + r.awarded_marks, 0) * 100) /
+          100;
+        const maxMarks =
+          Math.round(results.reduce((acc, r) => acc + r.max_marks, 0) * 100) /
+          100;
+
+        const requestedAttemptId =
+          typeof body.attemptId === "string" && body.attemptId.trim()
+            ? body.attemptId.trim()
+            : null;
+
+        const durationUsedSec =
+          typeof body.durationUsedSec === "number" &&
+          Number.isFinite(body.durationUsedSec)
+            ? Math.max(0, Math.round(body.durationUsedSec))
+            : null;
+
+        let finalAttemptId = requestedAttemptId || newId();
+        const existingRow = requestedAttemptId
+          ? ((await db.queryOne<RawMockAttemptRow>(
+              "SELECT * FROM exam_mock_attempts WHERE id = ? LIMIT 1",
+              [requestedAttemptId]
+            )) ?? undefined)
+          : undefined;
+
+        if (existingRow) {
+          finalAttemptId = existingRow.id;
+          const breakdown = parseJsonSafe<StoredMockBreakdown>(
+            existingRow.section_breakdown_json,
+            {}
+          );
+          breakdown.partB = {
             results,
             total_awarded: totalAwarded,
             max_marks: maxMarks,
-          },
-        };
-        db.prepare(
-          `INSERT INTO exam_mock_attempts (
-             id, user_id, track_id, stage_id, mode, raw_score, scaled_score, max_score,
-             qualified, section_breakdown_json, responses_json, duration_used_sec, created_at,
-             exam_profile_id
-           ) VALUES (?, ?, ?, NULL, 'sectional', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          finalAttemptId,
-          LOCAL_GUEST_USER_ID,
-          anchors.trackId,
-          totalAwarded,
+          };
+          const partANet = breakdown.partA?.net_score ?? 0;
+          const partAMax = breakdown.partA?.max_score ?? 0;
+          const combinedRaw = Math.round((partANet + totalAwarded) * 100) / 100;
+          const combinedMax = Math.round((partAMax + maxMarks) * 100) / 100;
+
+          const existingResponses = parseJsonSafe<unknown>(
+            existingRow.responses_json,
+            []
+          );
+          const mergedResponses = Array.isArray(existingResponses)
+            ? { partA: existingResponses, partB: results }
+            : {
+                ...(typeof existingResponses === "object" &&
+                existingResponses !== null
+                  ? existingResponses
+                  : {}),
+                partB: results,
+              };
+
+          await db.execute(
+            `UPDATE exam_mock_attempts
+             SET raw_score = ?, scaled_score = ?, max_score = ?,
+                 section_breakdown_json = ?, responses_json = ?,
+                 duration_used_sec = COALESCE(?, duration_used_sec)
+             WHERE id = ?`,
+            [
+              combinedRaw,
+              combinedRaw,
+              combinedMax,
+              JSON.stringify(breakdown),
+              JSON.stringify(mergedResponses),
+              durationUsedSec,
+              finalAttemptId,
+            ]
+          );
+        } else {
+          const anchors = await ensureExamFkAnchors({
+            examProfile: profile,
+            db,
+          });
+          const breakdown: StoredMockBreakdown = {
+            partA: null,
+            partB: {
+              results,
+              total_awarded: totalAwarded,
+              max_marks: maxMarks,
+            },
+          };
+          await db.execute(
+            `INSERT INTO exam_mock_attempts (
+               id, user_id, track_id, stage_id, mode, raw_score, scaled_score, max_score,
+               qualified, section_breakdown_json, responses_json, duration_used_sec, created_at,
+               exam_profile_id
+             ) VALUES (?, ?, ?, NULL, 'sectional', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              finalAttemptId,
+              LOCAL_GUEST_USER_ID,
+              anchors.trackId,
+              totalAwarded,
+              totalAwarded,
+              maxMarks,
+              maxMarks > 0 && totalAwarded >= maxMarks * 0.5 ? 1 : 0,
+              JSON.stringify(breakdown),
+              JSON.stringify({ partB: results }),
+              durationUsedSec,
+              nowIso(),
+              profile.id,
+            ]
+          );
+        }
+
+        metric("exam.mock.submit", 1, { outcome: "success" });
+        return NextResponse.json({
+          attemptId: finalAttemptId,
+          examProfileId: profile.id,
+          results,
           totalAwarded,
           maxMarks,
-          maxMarks > 0 && totalAwarded >= maxMarks * 0.5 ? 1 : 0,
-          JSON.stringify(breakdown),
-          JSON.stringify({ partB: results }),
-          durationUsedSec,
-          nowIso(),
-          profile.id
-        );
+        });
       }
 
-      return NextResponse.json({
-        attemptId: finalAttemptId,
-        examProfileId: profile.id,
-        results,
-        totalAwarded,
-        maxMarks,
-      });
-    }
-
-    return NextResponse.json(
-      { error: `Unsupported action "${action}".` },
-      { status: 400 }
-    );
+      return NextResponse.json(
+        { error: `Unsupported action "${action}".` },
+        { status: 400 }
+      );
+    });
   } catch (err) {
+    if (isSubmitAction) {
+      metric("exam.mock.submit", 1, { outcome: "error" });
+    }
     return errorResponse(err, 400);
   }
 }

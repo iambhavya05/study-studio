@@ -4,7 +4,6 @@ import { GoogleGenAI } from "@google/genai";
 import {
   createSourceWithChunks,
   createSubject,
-  getDb,
   getProviderKeySettingName,
   getSetting,
   getSubject,
@@ -13,6 +12,7 @@ import {
   newId,
   nowIso,
 } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import { getDbUserScope } from "@/lib/auth/session";
 import {
   AI_PROVIDERS,
@@ -1420,16 +1420,20 @@ interface UserAIConfig {
   baseUrl: string;
 }
 
-function getUserScopedAIConfig(userId: string): UserAIConfig | null {
+async function getUserScopedAIConfig(
+  userId: string
+): Promise<UserAIConfig | null> {
   const userScope = getDbUserScope(userId);
-  const rawProv = getSetting("ai_provider", userScope) || "gemini";
+  const rawProv = (await getSetting("ai_provider", userScope)) || "gemini";
   const provider: AIProviderId = isValidAIProvider(rawProv)
     ? rawProv
     : "gemini";
 
   const keySettingName = getProviderKeySettingName(provider);
-  const apiKey = (getSetting(keySettingName, userScope) || "").trim();
-  const baseUrlRaw = (getSetting("local_base_url", userScope) || "").trim();
+  const apiKey = ((await getSetting(keySettingName, userScope)) || "").trim();
+  const baseUrlRaw = (
+    (await getSetting("local_base_url", userScope)) || ""
+  ).trim();
 
   if (provider === "openai_compatible") {
     if (!baseUrlRaw) return null;
@@ -1439,9 +1443,9 @@ function getUserScopedAIConfig(userId: string): UserAIConfig | null {
 
   const providerMeta = AI_PROVIDERS.find((p) => p.id === provider);
   const rawModel = (
-    getSetting("ai_model", userScope) ||
+    (await getSetting("ai_model", userScope)) ||
     providerMeta?.defaultModel ||
-    "gemini-4-hydrogen"
+    "gemini-helium"
   ).trim();
   const model =
     provider === "gemini"
@@ -1662,67 +1666,68 @@ async function classifyBatchWithUserAI(params: {
   return out;
 }
 
-export function listBulkLinksForUser(userId: string): BulkLinkItem[] {
+export async function listBulkLinksForUser(
+  userId: string
+): Promise<BulkLinkItem[]> {
+  const db = await getDbClient();
   const queueUserId = normalizeQueueUserId(userId);
-  const rows = getDb()
-    .prepare(
-      `SELECT * FROM bulk_link_queue
+  const orderTieBreak = db.dialect === "postgres" ? "id DESC" : "rowid DESC";
+  const rows = await db.query<BulkLinkQueueRow>(
+    `SELECT * FROM bulk_link_queue
        WHERE user_id = ?
-       ORDER BY created_at DESC, rowid DESC`
-    )
-    .all(queueUserId) as BulkLinkQueueRow[];
+       ORDER BY created_at DESC, ${orderTieBreak}`,
+    [queueUserId]
+  );
   return rows.map(mapQueueRow);
 }
 
-export function enqueueBulkLinksFromText(
+export async function enqueueBulkLinksFromText(
   userId: string,
   rawText: string
-): BulkLinkItem[] {
+): Promise<BulkLinkItem[]> {
   const queueUserId = normalizeQueueUserId(userId);
   const extracted = extractAndDedupeUrls(rawText);
   if (extracted.length === 0) return [];
 
-  const db = getDb();
+  const db = await getDbClient();
   const ts = nowIso();
   const insertedIds: string[] = [];
 
-  const tx = db.transaction(() => {
-    const activeRows = db
-      .prepare(
-        `SELECT id, normalized_url, fetched_title
-         FROM bulk_link_queue
-         WHERE user_id = ?
-           AND status IN ('pending', 'classifying', 'ready_for_review')`
-      )
-      .all(queueUserId) as Array<{
+  await db.transaction(async (tx) => {
+    const activeRows = await tx.query<{
       id: string;
       normalized_url: string;
       fetched_title: string | null;
-    }>;
+    }>(
+      `SELECT id, normalized_url, fetched_title
+         FROM bulk_link_queue
+         WHERE user_id = ?
+           AND status IN ('pending', 'classifying', 'ready_for_review')`,
+      [queueUserId]
+    );
 
     const activeByNorm = new Map(activeRows.map((r) => [r.normalized_url, r]));
-    const insertStmt = db.prepare(
-      `INSERT INTO bulk_link_queue (
+    const insertSql = `INSERT INTO bulk_link_queue (
          id, user_id, url, normalized_url, fetched_title, fetched_description,
          source_type, suggested_subject_id, suggested_objective_id,
          proposed_new_subject_title, confidence, reasoning, status,
          error_message, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, 0, '', 'pending', NULL, ?, ?)`
-    );
+       ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, 0, '', 'pending', NULL, ?, ?)`;
 
     for (const item of extracted) {
       const existing = activeByNorm.get(item.normalizedUrl);
       if (existing) {
         if (!existing.fetched_title && item.hintTitle) {
-          db.prepare(
-            "UPDATE bulk_link_queue SET fetched_title = ?, updated_at = ? WHERE id = ?"
-          ).run(item.hintTitle, ts, existing.id);
+          await tx.execute(
+            "UPDATE bulk_link_queue SET fetched_title = ?, updated_at = ? WHERE id = ?",
+            [item.hintTitle, ts, existing.id]
+          );
         }
         continue;
       }
 
       const id = newId();
-      insertStmt.run(
+      await tx.execute(insertSql, [
         id,
         queueUserId,
         item.url,
@@ -1730,67 +1735,74 @@ export function enqueueBulkLinksFromText(
         item.hintTitle ?? null,
         item.sourceType,
         ts,
-        ts
-      );
+        ts,
+      ]);
       insertedIds.push(id);
     }
   });
 
-  tx();
   if (insertedIds.length === 0) return [];
 
   const placeholders = insertedIds.map(() => "?").join(", ");
-  const rows = db
-    .prepare(
-      `SELECT * FROM bulk_link_queue
+  const orderTieBreak = db.dialect === "postgres" ? "id DESC" : "rowid DESC";
+  const rows = await db.query<BulkLinkQueueRow>(
+    `SELECT * FROM bulk_link_queue
        WHERE user_id = ? AND id IN (${placeholders})
-       ORDER BY created_at DESC, rowid DESC`
-    )
-    .all(queueUserId, ...insertedIds) as BulkLinkQueueRow[];
+       ORDER BY created_at DESC, ${orderTieBreak}`,
+    [queueUserId, ...insertedIds]
+  );
 
   return rows.map(mapQueueRow);
 }
 
-export function deleteBulkLinkItem(id: string, userId: string): boolean {
+export async function deleteBulkLinkItem(
+  id: string,
+  userId: string
+): Promise<boolean> {
   const trimmedId = typeof id === "string" ? id.trim() : "";
   if (!trimmedId) return false;
+  const db = await getDbClient();
   const queueUserId = normalizeQueueUserId(userId);
-  const res = getDb()
-    .prepare("DELETE FROM bulk_link_queue WHERE id = ? AND user_id = ?")
-    .run(trimmedId, queueUserId);
+  const res = await db.execute(
+    "DELETE FROM bulk_link_queue WHERE id = ? AND user_id = ?",
+    [trimmedId, queueUserId]
+  );
   return res.changes > 0;
 }
 
-export function clearCompletedBulkLinks(userId: string): number {
+export async function clearCompletedBulkLinks(
+  userId: string
+): Promise<number> {
+  const db = await getDbClient();
   const queueUserId = normalizeQueueUserId(userId);
-  const res = getDb()
-    .prepare(
-      `DELETE FROM bulk_link_queue
-       WHERE user_id = ? AND status IN ('ingested', 'dismissed')`
-    )
-    .run(queueUserId);
+  const res = await db.execute(
+    `DELETE FROM bulk_link_queue
+       WHERE user_id = ? AND status IN ('ingested', 'dismissed')`,
+    [queueUserId]
+  );
   return res.changes;
 }
 
-function loadUserObjectives(
+async function loadUserObjectives(
   subjects: Subject[]
-): Array<{ id: string; subject_id: string; title: string; description: string }> {
+): Promise<
+  Array<{ id: string; subject_id: string; title: string; description: string }>
+> {
   if (subjects.length === 0) return [];
-  const db = getDb();
+  const db = await getDbClient();
   const placeholders = subjects.map(() => "?").join(", ");
-  return db
-    .prepare(
-      `SELECT id, subject_id, title, description
-       FROM subject_objectives
-       WHERE subject_id IN (${placeholders})
-       ORDER BY order_index ASC, created_at ASC`
-    )
-    .all(...subjects.map((s) => s.id)) as Array<{
+  return db.query<{
     id: string;
     subject_id: string;
     title: string;
     description: string;
-  }>;
+  }>(
+    `SELECT id, subject_id, title, description
+       FROM subject_objectives
+       WHERE subject_id IN (${placeholders})
+       ORDER BY order_index ASC, created_at ASC`,
+    subjects.map((s) => s.id)
+  );
 }
 
 export async function classifyQueuedBulkLinks(params: {
@@ -1799,7 +1811,8 @@ export async function classifyQueuedBulkLinks(params: {
 }): Promise<BulkLinkItem[]> {
   const queueUserId = normalizeQueueUserId(params.userId);
   const userScope = getDbUserScope(params.userId);
-  const db = getDb();
+  const db = await getDbClient();
+  const orderTieBreak = db.dialect === "postgres" ? "id DESC" : "rowid DESC";
 
   const cleanedIds = Array.isArray(params.itemIds)
     ? Array.from(
@@ -1812,34 +1825,34 @@ export async function classifyQueuedBulkLinks(params: {
       )
     : [];
 
-  const targetRows = (
+  const targetRows =
     cleanedIds.length > 0
-      ? db
-          .prepare(
-            `SELECT * FROM bulk_link_queue
+      ? await db.query<BulkLinkQueueRow>(
+          `SELECT * FROM bulk_link_queue
              WHERE user_id = ?
                AND id IN (${cleanedIds.map(() => "?").join(", ")})
-               AND status != 'ingested'`
-          )
-          .all(queueUserId, ...cleanedIds)
-      : db
-          .prepare(
-            `SELECT * FROM bulk_link_queue
+               AND status != 'ingested'`,
+          [queueUserId, ...cleanedIds]
+        )
+      : await db.query<BulkLinkQueueRow>(
+          `SELECT * FROM bulk_link_queue
              WHERE user_id = ? AND status = 'pending'
-             ORDER BY created_at DESC, rowid DESC`
-          )
-          .all(queueUserId)
-  ) as BulkLinkQueueRow[];
+             ORDER BY created_at DESC, ${orderTieBreak}`,
+          [queueUserId]
+        );
 
   if (targetRows.length === 0) return [];
 
   const targetItems = targetRows.map(mapQueueRow);
   const markClassifyingTs = nowIso();
-  const markClassifyingStmt = db.prepare(
-    "UPDATE bulk_link_queue SET status = 'classifying', error_message = NULL, updated_at = ? WHERE id = ? AND user_id = ?"
-  );
+  const markClassifyingSql =
+    "UPDATE bulk_link_queue SET status = 'classifying', error_message = NULL, updated_at = ? WHERE id = ? AND user_id = ?";
   for (const item of targetItems) {
-    markClassifyingStmt.run(markClassifyingTs, item.id, queueUserId);
+    await db.execute(markClassifyingSql, [
+      markClassifyingTs,
+      item.id,
+      queueUserId,
+    ]);
   }
 
   // Step 1: SSRF-safe metadata fetching with concurrency <= 4
@@ -1887,9 +1900,9 @@ export async function classifyQueuedBulkLinks(params: {
   }
 
   // Step 2: Classify against user's subjects + objectives (BYOK AI with deterministic fallback)
-  const subjects = listSubjects(userScope);
-  const objectives = loadUserObjectives(subjects);
-  const aiConfig = getUserScopedAIConfig(params.userId);
+  const subjects = await listSubjects(userScope);
+  const objectives = await loadUserObjectives(subjects);
+  const aiConfig = await getUserScopedAIConfig(params.userId);
   let aiResults = new Map<string, AiClassificationEntry>();
 
   if (okForClassification.length > 0 && aiConfig) {
@@ -1912,34 +1925,30 @@ export async function classifyQueuedBulkLinks(params: {
     }
   }
 
-  const updateFailedStmt = db.prepare(
-    `UPDATE bulk_link_queue
+  const updateFailedSql = `UPDATE bulk_link_queue
      SET fetched_title = ?, fetched_description = ?, source_type = ?,
          status = 'failed', error_message = ?, updated_at = ?
-     WHERE id = ? AND user_id = ?`
-  );
+     WHERE id = ? AND user_id = ?`;
 
-  const updateReadyStmt = db.prepare(
-    `UPDATE bulk_link_queue
+  const updateReadySql = `UPDATE bulk_link_queue
      SET fetched_title = ?, fetched_description = ?, source_type = ?,
          suggested_subject_id = ?, suggested_objective_id = ?,
          proposed_new_subject_title = ?, confidence = ?, reasoning = ?,
          status = 'ready_for_review', error_message = NULL, updated_at = ?
-     WHERE id = ? AND user_id = ?`
-  );
+     WHERE id = ? AND user_id = ?`;
 
   const finishTs = nowIso();
-  const tx = db.transaction(() => {
+  await db.transaction(async (tx) => {
     for (const f of failedUpdates) {
-      updateFailedStmt.run(
+      await tx.execute(updateFailedSql, [
         f.title,
         f.description,
         f.sourceType,
         f.errorMessage,
         finishTs,
         f.id,
-        queueUserId
-      );
+        queueUserId,
+      ]);
     }
 
     for (const entry of okForClassification) {
@@ -1968,7 +1977,7 @@ export async function classifyQueuedBulkLinks(params: {
             objectives,
           });
 
-      updateReadyStmt.run(
+      await tx.execute(updateReadySql, [
         entry.title,
         entry.description,
         entry.sourceType,
@@ -1979,21 +1988,18 @@ export async function classifyQueuedBulkLinks(params: {
         suggestion.reasoning,
         finishTs,
         entry.item.id,
-        queueUserId
-      );
+        queueUserId,
+      ]);
     }
   });
 
-  tx();
-
   const updatedPlaceholders = targetItems.map(() => "?").join(", ");
-  const refreshed = db
-    .prepare(
-      `SELECT * FROM bulk_link_queue
+  const refreshed = await db.query<BulkLinkQueueRow>(
+    `SELECT * FROM bulk_link_queue
        WHERE user_id = ? AND id IN (${updatedPlaceholders})
-       ORDER BY created_at DESC, rowid DESC`
-    )
-    .all(queueUserId, ...targetItems.map((i) => i.id)) as BulkLinkQueueRow[];
+       ORDER BY created_at DESC, ${orderTieBreak}`,
+    [queueUserId, ...targetItems.map((i) => i.id)]
+  );
 
   return refreshed.map(mapQueueRow);
 }
@@ -2147,7 +2153,7 @@ async function ingestPdfUrl(params: {
   );
 
   try {
-    const created = createSourceWithChunks({
+    const created = await createSourceWithChunks({
       id: preMaterialId,
       subject_id: params.subject.id,
       title: sourceTitle,
@@ -2164,7 +2170,7 @@ async function ingestPdfUrl(params: {
       const idx = pdfAssetChunkIndices.get(asset.id);
       const chunkId = idx !== undefined ? created.chunks[idx]?.id ?? null : null;
       if (chunkId) {
-        updateMediaAsset(asset.id, { chunk_id: chunkId });
+        await updateMediaAsset(asset.id, { chunk_id: chunkId });
       }
     }
 
@@ -2173,7 +2179,7 @@ async function ingestPdfUrl(params: {
       chunkCount: created.chunks.length,
     };
   } catch (err) {
-    deleteMediaAssetsByMaterial(preMaterialId);
+    await deleteMediaAssetsByMaterial(preMaterialId);
     if (fs.existsSync(absolutePath)) {
       try {
         fs.unlinkSync(absolutePath);
@@ -2202,7 +2208,7 @@ async function ingestSingleBulkItem(params: {
       chunkMarkdown(yt.markdown, title),
       yt.durationSec
     );
-    const created = createSourceWithChunks({
+    const created = await createSourceWithChunks({
       subject_id: subject.id,
       title,
       source_type: "youtube",
@@ -2211,7 +2217,7 @@ async function ingestSingleBulkItem(params: {
       chunks: drafts,
     });
     if (yt.durationSec > 0) {
-      upsertVideoWatchProgress({
+      await upsertVideoWatchProgress({
         materialId: created.source.id,
         durationSec: yt.durationSec,
       });
@@ -2240,7 +2246,7 @@ async function ingestSingleBulkItem(params: {
     const title =
       page.title?.trim() || item.fetched_title?.trim() || item.url;
     const drafts = chunkMarkdown(page.markdown, title);
-    const created = createSourceWithChunks({
+    const created = await createSourceWithChunks({
       id: preMaterialId,
       subject_id: subject.id,
       title,
@@ -2256,7 +2262,7 @@ async function ingestSingleBulkItem(params: {
         created.chunks.find((c) => c.content_markdown.includes(mediaUrl)) ||
         created.chunks[0];
       if (matchedChunk) {
-        updateMediaAsset(asset.id, { chunk_id: matchedChunk.id });
+        await updateMediaAsset(asset.id, { chunk_id: matchedChunk.id });
       }
     }
 
@@ -2265,7 +2271,7 @@ async function ingestSingleBulkItem(params: {
       chunkCount: created.chunks.length,
     };
   } catch (err) {
-    deleteMediaAssetsByMaterial(preMaterialId);
+    await deleteMediaAssetsByMaterial(preMaterialId);
     throw err;
   }
 }
@@ -2280,9 +2286,9 @@ export async function commitBulkLinks(params: {
 }> {
   const queueUserId = normalizeQueueUserId(params.userId);
   const userScope = getDbUserScope(params.userId);
-  const db = getDb();
+  const db = await getDbClient();
 
-  const existingSubjects = listSubjects(userScope);
+  const existingSubjects = await listSubjects(userScope);
   const subjectById = new Map(existingSubjects.map((s) => [s.id, s]));
   const batchCreatedByLowerTitle = new Map<string, Subject>();
   const createdSubjects: Subject[] = [];
@@ -2292,11 +2298,11 @@ export async function commitBulkLinks(params: {
     const itemId = typeof decision.id === "string" ? decision.id.trim() : "";
     if (!itemId) continue;
 
-    const row = db
-      .prepare(
-        "SELECT * FROM bulk_link_queue WHERE id = ? AND user_id = ? LIMIT 1"
-      )
-      .get(itemId, queueUserId) as BulkLinkQueueRow | undefined;
+    const row =
+      (await db.queryOne<BulkLinkQueueRow>(
+        "SELECT * FROM bulk_link_queue WHERE id = ? AND user_id = ? LIMIT 1",
+        [itemId, queueUserId]
+      )) ?? undefined;
 
     if (!row) {
       results.push({
@@ -2312,11 +2318,12 @@ export async function commitBulkLinks(params: {
     const ts = nowIso();
 
     if (decision.action === "dismiss") {
-      db.prepare(
+      await db.execute(
         `UPDATE bulk_link_queue
          SET status = 'dismissed', error_message = NULL, updated_at = ?
-         WHERE id = ? AND user_id = ?`
-      ).run(ts, item.id, queueUserId);
+         WHERE id = ? AND user_id = ?`,
+        [ts, item.id, queueUserId]
+      );
       results.push({
         id: item.id,
         action: "dismiss",
@@ -2348,7 +2355,7 @@ export async function commitBulkLinks(params: {
             : inferDomainCategoryFromText(
                 `${createTitle} ${item.fetched_title || ""} ${item.fetched_description || ""}`
               );
-          const createdSubj = createSubject({
+          const createdSubj = await createSubject({
             title: createTitle.slice(0, 120),
             objective: `Study and master curated resources for ${createTitle.slice(0, 120)}.`,
             domain_category: domain,
@@ -2368,7 +2375,7 @@ export async function commitBulkLinks(params: {
         if (requestedSubjectId) {
           targetSubject =
             subjectById.get(requestedSubjectId) ??
-            getSubject(requestedSubjectId, userScope);
+            (await getSubject(requestedSubjectId, userScope));
           if (targetSubject) {
             subjectById.set(targetSubject.id, targetSubject);
           }
@@ -2391,11 +2398,11 @@ export async function commitBulkLinks(params: {
             : null;
 
       if (explicitObjectiveId) {
-        const objRow = db
-          .prepare(
-            "SELECT id FROM subject_objectives WHERE id = ? AND subject_id = ? LIMIT 1"
-          )
-          .get(explicitObjectiveId, targetSubject.id) as { id: string } | undefined;
+        const objRow =
+          (await db.queryOne<{ id: string }>(
+            "SELECT id FROM subject_objectives WHERE id = ? AND subject_id = ? LIMIT 1",
+            [explicitObjectiveId, targetSubject.id]
+          )) ?? undefined;
         if (objRow) {
           targetObjectiveId = objRow.id;
         }
@@ -2408,14 +2415,15 @@ export async function commitBulkLinks(params: {
 
       if (targetSubject.subject_mode === "current_affairs") {
         try {
-          const matChunks = db
-            .prepare(
-              "SELECT * FROM chunks WHERE material_id = ? OR source_id = ? ORDER BY order_index ASC"
-            )
-            .all(ingested.materialId, ingested.materialId) as Chunk[];
-          const matRow = db
-            .prepare("SELECT title FROM study_materials WHERE id = ?")
-            .get(ingested.materialId) as { title: string } | undefined;
+          const matChunks = await db.query<Chunk>(
+            "SELECT * FROM chunks WHERE material_id = ? OR source_id = ? ORDER BY order_index ASC",
+            [ingested.materialId, ingested.materialId]
+          );
+          const matRow =
+            (await db.queryOne<{ title: string }>(
+              "SELECT title FROM study_materials WHERE id = ?",
+              [ingested.materialId]
+            )) ?? undefined;
           const fullSample = `${matRow?.title || item.fetched_title || ""} ${matChunks[0]?.content_markdown?.slice(0, 600) || ""}`;
           const eventDate = extractDateFromText(fullSample) || todayIsoDate();
           const pubName =
@@ -2435,25 +2443,26 @@ export async function commitBulkLinks(params: {
             : `Imported resource from ${item.url}`;
           const theme = classifyCaTheme(`${headline}\n${summaryMd}`);
 
-          db.prepare(
+          await db.execute(
             `INSERT INTO ca_sources (
               id, user_id, subject_id, material_id, publication_name, language,
               coverage_type, edition_date, edition_end_date, source_format,
               file_name, entry_count, created_at
-            ) VALUES (?, ?, ?, ?, ?, 'en', 'daily', ?, NULL, ?, ?, 1, ?)`
-          ).run(
-            caSourceId,
-            queueUserId,
-            targetSubject.id,
-            ingested.materialId,
-            pubName,
-            eventDate,
-            item.source_type === "pdf" ? "pdf" : "url",
-            item.url,
-            caTs
+            ) VALUES (?, ?, ?, ?, ?, 'en', 'daily', ?, NULL, ?, ?, 1, ?)`,
+            [
+              caSourceId,
+              queueUserId,
+              targetSubject.id,
+              ingested.materialId,
+              pubName,
+              eventDate,
+              item.source_type === "pdf" ? "pdf" : "url",
+              item.url,
+              caTs,
+            ]
           );
 
-          const thread = linkEntryToIssueThread({
+          const thread = await linkEntryToIssueThread({
             subjectId: targetSubject.id,
             userId: queueUserId,
             headline,
@@ -2463,26 +2472,27 @@ export async function commitBulkLinks(params: {
             summaryMarkdown: summaryMd,
           });
 
-          db.prepare(
+          await db.execute(
             `INSERT INTO ca_entries (
               id, user_id, subject_id, ca_source_id, chunk_id, issue_thread_id,
               event_date, publication_name, headline, theme, summary_markdown,
               key_facts_json, relevance, status, last_tested_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'medium', 'unread', NULL, ?, ?)`
-          ).run(
-            newId(),
-            queueUserId,
-            targetSubject.id,
-            caSourceId,
-            entryChunk?.id ?? null,
-            thread.id,
-            eventDate,
-            pubName,
-            headline,
-            theme,
-            summaryMd,
-            caTs,
-            caTs
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'medium', 'unread', NULL, ?, ?)`,
+            [
+              newId(),
+              queueUserId,
+              targetSubject.id,
+              caSourceId,
+              entryChunk?.id ?? null,
+              thread.id,
+              eventDate,
+              pubName,
+              headline,
+              theme,
+              summaryMd,
+              caTs,
+              caTs,
+            ]
           );
         } catch {
           // Non-fatal: material itself already ingested into chunks
@@ -2491,7 +2501,7 @@ export async function commitBulkLinks(params: {
 
       if (targetObjectiveId) {
         try {
-          addObjectiveItem(targetObjectiveId, {
+          await addObjectiveItem(targetObjectiveId, {
             item_type: "material",
             material_id: ingested.materialId,
           });
@@ -2500,18 +2510,19 @@ export async function commitBulkLinks(params: {
         }
       }
 
-      db.prepare(
+      await db.execute(
         `UPDATE bulk_link_queue
          SET suggested_subject_id = ?, suggested_objective_id = ?,
              proposed_new_subject_title = NULL, status = 'ingested',
              error_message = NULL, updated_at = ?
-         WHERE id = ? AND user_id = ?`
-      ).run(
-        targetSubject.id,
-        targetObjectiveId,
-        nowIso(),
-        item.id,
-        queueUserId
+         WHERE id = ? AND user_id = ?`,
+        [
+          targetSubject.id,
+          targetObjectiveId,
+          nowIso(),
+          item.id,
+          queueUserId,
+        ]
       );
 
       results.push({
@@ -2528,11 +2539,12 @@ export async function commitBulkLinks(params: {
         err instanceof Error && err.message
           ? err.message
           : "Failed to ingest link.";
-      db.prepare(
+      await db.execute(
         `UPDATE bulk_link_queue
          SET status = 'failed', error_message = ?, updated_at = ?
-         WHERE id = ? AND user_id = ?`
-      ).run(errorMessage.slice(0, 500), nowIso(), item.id, queueUserId);
+         WHERE id = ? AND user_id = ?`,
+        [errorMessage.slice(0, 500), nowIso(), item.id, queueUserId]
+      );
 
       results.push({
         id: item.id,
@@ -2545,7 +2557,7 @@ export async function commitBulkLinks(params: {
 
   return {
     results,
-    items: listBulkLinksForUser(params.userId),
+    items: await listBulkLinksForUser(params.userId),
     createdSubjects,
   };
 }

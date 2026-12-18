@@ -1,4 +1,5 @@
-import { getDb, newId, nowIso } from "@/lib/db";
+import { newId, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
 import { hasConfiguredApiKey } from "@/lib/ai/provider";
 import {
   callTieredGeminiJson,
@@ -606,7 +607,7 @@ async function detectContradiction(params: {
 
   if (
     !params.useAi ||
-    !hasConfiguredApiKey() ||
+    !(await hasConfiguredApiKey()) ||
     !hasOverlapAndSpecificClaims(params.newText, params.existingText)
   ) {
     return { contradicts: false, reason: "" };
@@ -639,13 +640,13 @@ async function detectContradiction(params: {
   return { contradicts: false, reason: "" };
 }
 
-function loadCandidateSourceItems(params: {
+async function loadCandidateSourceItems(params: {
   trackId: string;
   subjectIds?: string[];
   chunkIds?: string[];
   caEntryIds?: string[];
-}): { items: CandidateSourceItem[]; chunkIdsForProvenance: string[] } {
-  const db = getDb();
+}): Promise<{ items: CandidateSourceItem[]; chunkIdsForProvenance: string[] }> {
+  const db = await getDbClient();
   const explicitSubjectIds = Array.isArray(params.subjectIds)
     ? Array.from(new Set(params.subjectIds.map((s) => s.trim()).filter(Boolean)))
     : undefined;
@@ -658,17 +659,14 @@ function loadCandidateSourceItems(params: {
 
   let targetSubjectIds: string[] = explicitSubjectIds ?? [];
   if (!explicitSubjectIds) {
-    const linkedRows = db
-      .prepare(
-        `SELECT subject_id FROM track_subjects WHERE track_id = ?
+    const linkedRows = await db.query<{ subject_id: string }>(
+      `SELECT subject_id FROM track_subjects WHERE track_id = ?
          UNION
          SELECT DISTINCT subject_id FROM exam_sections WHERE track_id = ? AND subject_id IS NOT NULL
          UNION
-         SELECT DISTINCT subject_id FROM syllabus_nodes WHERE track_id = ? AND subject_id IS NOT NULL`
-      )
-      .all(params.trackId, params.trackId, params.trackId) as Array<{
-      subject_id: string;
-    }>;
+         SELECT DISTINCT subject_id FROM syllabus_nodes WHERE track_id = ? AND subject_id IS NOT NULL`,
+      [params.trackId, params.trackId, params.trackId]
+    );
     targetSubjectIds = Array.from(
       new Set(linkedRows.map((r) => r.subject_id).filter(Boolean))
     );
@@ -691,9 +689,8 @@ function loadCandidateSourceItems(params: {
 
   if (explicitCaIds !== undefined) {
     if (explicitCaIds.length > 0) {
-      const rows = db
-        .prepare(
-          `SELECT ce.id, ce.subject_id, ce.chunk_id, ce.event_date,
+      const rows = await db.query<(typeof caRows)[number]>(
+        `SELECT ce.id, ce.subject_id, ce.chunk_id, ce.event_date,
                   ce.publication_name, ce.headline, ce.theme, ce.summary_markdown,
                   ce.key_facts_json,
                   c.raw_text AS chunk_raw_text,
@@ -702,15 +699,14 @@ function loadCandidateSourceItems(params: {
            FROM ca_entries ce
            LEFT JOIN chunks c ON c.id = ce.chunk_id
            WHERE ce.id IN (${sqlIn(explicitCaIds)})
-           ORDER BY ce.event_date DESC`
-        )
-        .all(...explicitCaIds) as typeof caRows;
+           ORDER BY ce.event_date DESC`,
+        explicitCaIds
+      );
       caRows.push(...rows);
     }
   } else if (explicitChunkIds === undefined && targetSubjectIds.length > 0) {
-    const rows = db
-      .prepare(
-        `SELECT ce.id, ce.subject_id, ce.chunk_id, ce.event_date,
+    const rows = await db.query<(typeof caRows)[number]>(
+      `SELECT ce.id, ce.subject_id, ce.chunk_id, ce.event_date,
                 ce.publication_name, ce.headline, ce.theme, ce.summary_markdown,
                 ce.key_facts_json,
                 c.raw_text AS chunk_raw_text,
@@ -719,9 +715,9 @@ function loadCandidateSourceItems(params: {
          FROM ca_entries ce
          LEFT JOIN chunks c ON c.id = ce.chunk_id
          WHERE ce.subject_id IN (${sqlIn(targetSubjectIds)})
-         ORDER BY ce.event_date DESC`
-      )
-      .all(...targetSubjectIds) as typeof caRows;
+         ORDER BY ce.event_date DESC`,
+      targetSubjectIds
+    );
     caRows.push(...rows);
   }
 
@@ -753,9 +749,8 @@ function loadCandidateSourceItems(params: {
         explicitSubjectIds && explicitSubjectIds.length > 0
           ? `AND c.subject_id IN (${sqlIn(explicitSubjectIds)})`
           : "";
-      const rows = db
-        .prepare(
-          `SELECT c.id, c.subject_id, c.source_id, c.material_id, c.chapter_title,
+      const rows = await db.query<(typeof chunkRows)[number]>(
+        `SELECT c.id, c.subject_id, c.source_id, c.material_id, c.chapter_title,
                   c.topic_title, c.content_markdown, c.raw_text, c.cleaned_text,
                   c.provenance_type, c.source_page_ref, c.media_start_sec, c.media_end_sec,
                   COALESCE(s.source_type, sm.source_type, 'manual') AS source_type,
@@ -765,20 +760,19 @@ function loadCandidateSourceItems(params: {
            LEFT JOIN study_materials sm ON sm.id = COALESCE(c.material_id, c.source_id)
            LEFT JOIN subjects subj ON subj.id = c.subject_id
            WHERE c.id IN (${sqlIn(explicitChunkIds)}) ${subjectFilter}
-           ORDER BY c.order_index ASC`
-        )
-        .all(
+           ORDER BY c.order_index ASC`,
+        [
           ...explicitChunkIds,
           ...(explicitSubjectIds && explicitSubjectIds.length > 0
             ? explicitSubjectIds
-            : [])
-        ) as typeof chunkRows;
+            : []),
+        ]
+      );
       chunkRows.push(...rows);
     }
   } else if (explicitCaIds === undefined && targetSubjectIds.length > 0) {
-    const rows = db
-      .prepare(
-        `SELECT c.id, c.subject_id, c.source_id, c.material_id, c.chapter_title,
+    const rows = await db.query<(typeof chunkRows)[number]>(
+      `SELECT c.id, c.subject_id, c.source_id, c.material_id, c.chapter_title,
                 c.topic_title, c.content_markdown, c.raw_text, c.cleaned_text,
                 c.provenance_type, c.source_page_ref, c.media_start_sec, c.media_end_sec,
                 COALESCE(s.source_type, sm.source_type, 'manual') AS source_type,
@@ -789,9 +783,9 @@ function loadCandidateSourceItems(params: {
          LEFT JOIN subjects subj ON subj.id = c.subject_id
          WHERE c.subject_id IN (${sqlIn(targetSubjectIds)})
            AND COALESCE(sm.is_active, 1) = 1
-         ORDER BY c.order_index ASC`
-      )
-      .all(...targetSubjectIds) as typeof chunkRows;
+         ORDER BY c.order_index ASC`,
+      targetSubjectIds
+    );
     for (const r of rows) {
       if (!caOwnedChunkIds.has(r.id)) {
         chunkRows.push(r);
@@ -815,9 +809,8 @@ function loadCandidateSourceItems(params: {
     explicitCaIds === undefined &&
     targetSubjectIds.length > 0
   ) {
-    const rows = db
-      .prepare(
-        `SELECT sm.id, sm.subject_id, sm.title, sm.source_type, sm.file_name,
+    const rows = await db.query<(typeof materialRows)[number]>(
+      `SELECT sm.id, sm.subject_id, sm.title, sm.source_type, sm.file_name,
                 s.raw_text, s.original_ref
          FROM study_materials sm
          LEFT JOIN sources s ON s.id = sm.id
@@ -826,9 +819,9 @@ function loadCandidateSourceItems(params: {
            AND NOT EXISTS (
              SELECT 1 FROM chunks c
              WHERE c.material_id = sm.id OR c.source_id = sm.id
-           )`
-      )
-      .all(...targetSubjectIds) as typeof materialRows;
+           )`,
+      targetSubjectIds
+    );
     materialRows.push(...rows);
   }
 
@@ -1091,7 +1084,7 @@ async function mapAmbiguousItemsWithTier2Ai(params: {
   nodes: SyllabusNode[];
 }): Promise<Map<string, NodeMatchCandidate[]>> {
   const result = new Map<string, NodeMatchCandidate[]>();
-  if (params.items.length === 0 || !hasConfiguredApiKey()) {
+  if (params.items.length === 0 || !(await hasConfiguredApiKey())) {
     return result;
   }
 
@@ -1167,20 +1160,11 @@ async function mapAmbiguousItemsWithTier2Ai(params: {
   return result;
 }
 
-function hydrateLinksForSyllabusNode(
+async function hydrateLinksForSyllabusNode(
   syllabusNodeId: string
-): ExistingNodeLinkHydrated[] {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT id, syllabus_node_id, link_type, target_id, provenance_layer,
-              relevance_score, dedup_hash, conflict_flag, conflict_note,
-              conflict_resolved_at, created_at
-       FROM syllabus_node_links
-       WHERE syllabus_node_id = ?
-       ORDER BY created_at DESC`
-    )
-    .all(syllabusNodeId) as Array<{
+): Promise<ExistingNodeLinkHydrated[]> {
+  const db = await getDbClient();
+  const rows = await db.query<{
     id: string;
     syllabus_node_id: string;
     link_type: SyllabusLinkType;
@@ -1192,7 +1176,15 @@ function hydrateLinksForSyllabusNode(
     conflict_note: string | null;
     conflict_resolved_at: string | null;
     created_at: string;
-  }>;
+  }>(
+    `SELECT id, syllabus_node_id, link_type, target_id, provenance_layer,
+              relevance_score, dedup_hash, conflict_flag, conflict_note,
+              conflict_resolved_at, created_at
+       FROM syllabus_node_links
+       WHERE syllabus_node_id = ?
+       ORDER BY created_at DESC`,
+    [syllabusNodeId]
+  );
 
   if (rows.length === 0) return [];
 
@@ -1222,13 +1214,7 @@ function hydrateLinksForSyllabusNode(
     }
   >();
   if (chunkIds.length > 0) {
-    const cRows = db
-      .prepare(
-        `SELECT id, topic_title, chapter_title, content_markdown, raw_text,
-                cleaned_text, source_page_ref, media_start_sec
-         FROM chunks WHERE id IN (${sqlIn(chunkIds)})`
-      )
-      .all(...chunkIds) as Array<{
+    const cRows = await db.query<{
       id: string;
       topic_title: string;
       chapter_title: string;
@@ -1237,7 +1223,12 @@ function hydrateLinksForSyllabusNode(
       cleaned_text: string | null;
       source_page_ref: string | null;
       media_start_sec: number | null;
-    }>;
+    }>(
+      `SELECT id, topic_title, chapter_title, content_markdown, raw_text,
+                cleaned_text, source_page_ref, media_start_sec
+         FROM chunks WHERE id IN (${sqlIn(chunkIds)})`,
+      chunkIds
+    );
     for (const c of cRows) chunkMap.set(c.id, c);
   }
 
@@ -1255,18 +1246,7 @@ function hydrateLinksForSyllabusNode(
     }
   >();
   if (caIds.length > 0) {
-    const rowsCa = db
-      .prepare(
-        `SELECT ce.id, ce.headline, ce.publication_name, ce.theme, ce.event_date,
-                ce.summary_markdown,
-                c.raw_text AS chunk_raw_text,
-                c.cleaned_text AS chunk_cleaned_text,
-                c.source_page_ref AS chunk_source_page_ref
-         FROM ca_entries ce
-         LEFT JOIN chunks c ON c.id = ce.chunk_id
-         WHERE ce.id IN (${sqlIn(caIds)})`
-      )
-      .all(...caIds) as Array<{
+    const rowsCa = await db.query<{
       id: string;
       headline: string;
       publication_name: string;
@@ -1276,7 +1256,17 @@ function hydrateLinksForSyllabusNode(
       chunk_raw_text: string | null;
       chunk_cleaned_text: string | null;
       chunk_source_page_ref: string | null;
-    }>;
+    }>(
+      `SELECT ce.id, ce.headline, ce.publication_name, ce.theme, ce.event_date,
+                ce.summary_markdown,
+                c.raw_text AS chunk_raw_text,
+                c.cleaned_text AS chunk_cleaned_text,
+                c.source_page_ref AS chunk_source_page_ref
+         FROM ca_entries ce
+         LEFT JOIN chunks c ON c.id = ce.chunk_id
+         WHERE ce.id IN (${sqlIn(caIds)})`,
+      caIds
+    );
     for (const ce of rowsCa) caMap.set(ce.id, ce);
   }
 
@@ -1285,19 +1275,18 @@ function hydrateLinksForSyllabusNode(
     { title: string; raw_text: string | null; original_ref: string | null }
   >();
   if (matIds.length > 0) {
-    const rowsMat = db
-      .prepare(
-        `SELECT sm.id, sm.title, s.raw_text, s.original_ref
-         FROM study_materials sm
-         LEFT JOIN sources s ON s.id = sm.id
-         WHERE sm.id IN (${sqlIn(matIds)})`
-      )
-      .all(...matIds) as Array<{
+    const rowsMat = await db.query<{
       id: string;
       title: string;
       raw_text: string | null;
       original_ref: string | null;
-    }>;
+    }>(
+      `SELECT sm.id, sm.title, s.raw_text, s.original_ref
+         FROM study_materials sm
+         LEFT JOIN sources s ON s.id = sm.id
+         WHERE sm.id IN (${sqlIn(matIds)})`,
+      matIds
+    );
     for (const m of rowsMat) matMap.set(m.id, m);
   }
 
@@ -1361,26 +1350,29 @@ function hydrateLinksForSyllabusNode(
   });
 }
 
-function recomputeTrackNodeSourceCounts(trackId: string): void {
+async function recomputeTrackNodeSourceCounts(
+  trackId: string,
+  db?: DbClient
+): Promise<void> {
   const ts = nowIso();
-  getDb()
-    .prepare(
-      `UPDATE syllabus_nodes
+  const client = db ?? (await getDbClient());
+  await client.execute(
+    `UPDATE syllabus_nodes
        SET source_count = (
          SELECT COUNT(DISTINCT id)
          FROM syllabus_node_links
          WHERE syllabus_node_links.syllabus_node_id = syllabus_nodes.id
        ),
        updated_at = ?
-       WHERE track_id = ?`
-    )
-    .run(ts, trackId);
+       WHERE track_id = ?`,
+    [ts, trackId]
+  );
 }
 
 /**
  * Runtime Agent 2: Syllabus Mapper + Smart Deduplicator + Source Conflict Detector.
  * Ensures 3-layer provenance first, maps chunks/materials/CA entries/YouTube segments
- * via 2-tier deterministic + optional Gemini 4 Hydrogen routing, deduplicates via SHA-256
+ * via 2-tier deterministic + optional Gemini Helium routing, deduplicates via SHA-256
  * fingerprint & 4-word shingle similarity >= 0.85 (unless contradictory), flags conflicts,
  * and atomically recomputes `syllabus_nodes.source_count` without inflating maturity.
  */
@@ -1393,14 +1385,15 @@ export async function mapTrackSourcesToSyllabus(
   }
 
   const useAi = params.useAi !== false;
-  const db = getDb();
+  const db = await getDbClient();
 
-  const { items: initialItems, chunkIdsForProvenance } = loadCandidateSourceItems({
-    trackId,
-    subjectIds: params.subjectIds,
-    chunkIds: params.chunkIds,
-    caEntryIds: params.caEntryIds,
-  });
+  const { items: initialItems, chunkIdsForProvenance } =
+    await loadCandidateSourceItems({
+      trackId,
+      subjectIds: params.subjectIds,
+      chunkIds: params.chunkIds,
+      caEntryIds: params.caEntryIds,
+    });
 
   if (chunkIdsForProvenance.length > 0) {
     await ensureChunkThreeLayerProvenance({
@@ -1409,17 +1402,16 @@ export async function mapTrackSourcesToSyllabus(
     });
   }
 
-  const nodes = db
-    .prepare(
-      `SELECT id, track_id, subject_id, parent_id, title, description,
+  const nodes = await db.query<SyllabusNode>(
+    `SELECT id, track_id, subject_id, parent_id, title, description,
               node_kind, weight, estimated_minutes, order_index, source_count,
               maturity_level, study_percent, drill_reps, accuracy_percent,
               avg_sec_per_q, updated_at
        FROM syllabus_nodes
        WHERE track_id = ?
-       ORDER BY order_index ASC`
-    )
-    .all(trackId) as SyllabusNode[];
+       ORDER BY order_index ASC`,
+    [trackId]
+  );
 
   if (nodes.length === 0 || initialItems.length === 0) {
     return {
@@ -1431,7 +1423,7 @@ export async function mapTrackSourcesToSyllabus(
   }
 
   // Reload items after 3-layer provenance ensures freshly cleaned_text & source_page_ref
-  const { items } = loadCandidateSourceItems({
+  const { items } = await loadCandidateSourceItems({
     trackId,
     subjectIds: params.subjectIds,
     chunkIds: params.chunkIds,
@@ -1456,22 +1448,22 @@ export async function mapTrackSourcesToSyllabus(
       : new Map<string, NodeMatchCandidate[]>();
 
   const existingByNodeCache = new Map<string, ExistingNodeLinkHydrated[]>();
-  const getExistingLinks = (nodeId: string): ExistingNodeLinkHydrated[] => {
+  const getExistingLinks = async (
+    nodeId: string
+  ): Promise<ExistingNodeLinkHydrated[]> => {
     let list = existingByNodeCache.get(nodeId);
     if (!list) {
-      list = hydrateLinksForSyllabusNode(nodeId);
+      list = await hydrateLinksForSyllabusNode(nodeId);
       existingByNodeCache.set(nodeId, list);
     }
     return list;
   };
 
-  const insertStmt = db.prepare(
-    `INSERT INTO syllabus_node_links (
+  const insertSql = `INSERT INTO syllabus_node_links (
       id, syllabus_node_id, link_type, target_id, provenance_layer,
       relevance_score, dedup_hash, conflict_flag, conflict_note,
       conflict_resolved_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`
-  );
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`;
 
   let mappedLinks = 0;
   let skippedDuplicates = 0;
@@ -1491,7 +1483,7 @@ export async function mapTrackSourcesToSyllabus(
       : item.title;
 
     for (const candidate of candidates) {
-      const existingList = getExistingLinks(candidate.nodeId);
+      const existingList = await getExistingLinks(candidate.nodeId);
 
       // Exact (syllabus_node_id, link_type, target_id) already mapped
       if (
@@ -1566,7 +1558,7 @@ export async function mapTrackSourcesToSyllabus(
         ? `Conflict between "${newLabel}" and "${peerLabel}": ${conflictFound.reason}`
         : null;
 
-      insertStmt.run(
+      await db.execute(insertSql, [
         id,
         candidate.nodeId,
         item.linkType,
@@ -1576,8 +1568,8 @@ export async function mapTrackSourcesToSyllabus(
         dedupHash,
         conflictFlag,
         conflictNote,
-        ts
-      );
+        ts,
+      ]);
 
       mappedLinks += 1;
       if (conflictFlag === 1) flaggedConflicts += 1;
@@ -1622,9 +1614,9 @@ export async function mapTrackSourcesToSyllabus(
     }
   }
 
-  db.transaction(() => {
-    recomputeTrackNodeSourceCounts(trackId);
-  })();
+  await db.transaction(async (tx) => {
+    await recomputeTrackNodeSourceCounts(trackId, tx);
+  });
 
   return {
     mappedLinks,
@@ -1667,41 +1659,40 @@ function rankPeerSourcesForConflict(
 /**
  * Lists flagged (or optionally resolved) source conflicts for a GoalTrack.
  */
-export function listTrackSourceConflicts(
+export async function listTrackSourceConflicts(
   trackId: string,
   includeResolved = false
-): SourceConflictItem[] {
+): Promise<SourceConflictItem[]> {
   const cleanTrackId = (trackId || "").trim();
   if (!cleanTrackId) return [];
 
-  const db = getDb();
+  const db = await getDbClient();
   const filterSql = includeResolved
     ? "(snl.conflict_flag = 1 OR snl.conflict_resolved_at IS NOT NULL)"
     : "snl.conflict_flag = 1";
 
-  const rows = db
-    .prepare(
-      `SELECT snl.id AS link_id,
+  const rows = await db.query<{
+    link_id: string;
+    syllabus_node_id: string;
+    syllabus_node_title: string;
+  }>(
+    `SELECT snl.id AS link_id,
               snl.syllabus_node_id,
               sn.title AS syllabus_node_title
        FROM syllabus_node_links snl
        JOIN syllabus_nodes sn ON sn.id = snl.syllabus_node_id
        WHERE sn.track_id = ? AND ${filterSql}
-       ORDER BY snl.conflict_flag DESC, snl.created_at DESC`
-    )
-    .all(cleanTrackId) as Array<{
-    link_id: string;
-    syllabus_node_id: string;
-    syllabus_node_title: string;
-  }>;
+       ORDER BY snl.conflict_flag DESC, snl.created_at DESC`,
+    [cleanTrackId]
+  );
 
   if (rows.length === 0) return [];
 
   const hydratedCache = new Map<string, ExistingNodeLinkHydrated[]>();
-  const getNodeLinks = (nodeId: string) => {
+  const getNodeLinks = async (nodeId: string) => {
     let list = hydratedCache.get(nodeId);
     if (!list) {
-      list = hydrateLinksForSyllabusNode(nodeId);
+      list = await hydrateLinksForSyllabusNode(nodeId);
       hydratedCache.set(nodeId, list);
     }
     return list;
@@ -1710,7 +1701,7 @@ export function listTrackSourceConflicts(
   const out: SourceConflictItem[] = [];
 
   for (const r of rows) {
-    const nodeLinks = getNodeLinks(r.syllabus_node_id);
+    const nodeLinks = await getNodeLinks(r.syllabus_node_id);
     const current = nodeLinks.find((l) => l.id === r.link_id);
     if (!current) continue;
 
@@ -1758,32 +1749,32 @@ export function listTrackSourceConflicts(
  * clears `conflict_flag`, stamps `conflict_resolved_at`, cleans up superseded/rejected
  * links as requested, and atomically updates `syllabus_nodes.source_count`.
  */
-export function resolveSyllabusSourceConflict(
+export async function resolveSyllabusSourceConflict(
   params: ResolveSyllabusConflictParams
-): { resolved: boolean; updatedCount: number } {
+): Promise<{ resolved: boolean; updatedCount: number }> {
   const trackId = (params.trackId || "").trim();
   const linkId = (params.linkId || "").trim();
   if (!trackId || !linkId) {
     return { resolved: false, updatedCount: 0 };
   }
 
-  const db = getDb();
-  const targetRow = db
-    .prepare(
-      `SELECT snl.id, snl.syllabus_node_id
+  const db = await getDbClient();
+  const targetRow = await db.queryOne<{
+    id: string;
+    syllabus_node_id: string;
+  }>(
+    `SELECT snl.id, snl.syllabus_node_id
        FROM syllabus_node_links snl
        JOIN syllabus_nodes sn ON sn.id = snl.syllabus_node_id
-       WHERE snl.id = ? AND sn.track_id = ?`
-    )
-    .get(linkId, trackId) as
-    | { id: string; syllabus_node_id: string }
-    | undefined;
+       WHERE snl.id = ? AND sn.track_id = ?`,
+    [linkId, trackId]
+  );
 
   if (!targetRow) {
     return { resolved: false, updatedCount: 0 };
   }
 
-  const nodeLinks = hydrateLinksForSyllabusNode(targetRow.syllabus_node_id);
+  const nodeLinks = await hydrateLinksForSyllabusNode(targetRow.syllabus_node_id);
   const current = nodeLinks.find((l) => l.id === linkId);
   const rankedPeers = current
     ? rankPeerSourcesForConflict(
@@ -1814,60 +1805,63 @@ export function resolveSyllabusSourceConflict(
   }
 
   const ts = nowIso();
-  let updatedCount = 0;
 
-  const tx = db.transaction(() => {
+  const updatedCount = await db.transaction(async (tx) => {
+    let count = 0;
+
     if (params.resolution === "dismiss_this") {
-      const del = db
-        .prepare("DELETE FROM syllabus_node_links WHERE id = ?")
-        .run(linkId);
-      updatedCount += del.changes;
-
-      const clearPeer = db.prepare(
-        `UPDATE syllabus_node_links
-         SET conflict_flag = 0, conflict_resolved_at = ?
-         WHERE id = ? AND conflict_flag = 1`
+      const del = await tx.execute(
+        "DELETE FROM syllabus_node_links WHERE id = ?",
+        [linkId]
       );
+      count += del.changes;
+
+      const clearPeerSql = `UPDATE syllabus_node_links
+         SET conflict_flag = 0, conflict_resolved_at = ?
+         WHERE id = ? AND conflict_flag = 1`;
       for (const peerId of conflictingPeerIds) {
-        updatedCount += clearPeer.run(ts, peerId).changes;
+        count += (await tx.execute(clearPeerSql, [ts, peerId])).changes;
       }
     } else if (params.resolution === "keep_this") {
-      const upd = db
-        .prepare(
-          `UPDATE syllabus_node_links
+      const upd = await tx.execute(
+        `UPDATE syllabus_node_links
            SET conflict_flag = 0, conflict_resolved_at = ?
-           WHERE id = ?`
-        )
-        .run(ts, linkId);
-      updatedCount += upd.changes;
-
-      const delPeer = db.prepare(
-        "DELETE FROM syllabus_node_links WHERE id = ? AND syllabus_node_id = ?"
+           WHERE id = ?`,
+        [ts, linkId]
       );
+      count += upd.changes;
+
+      const delPeerSql =
+        "DELETE FROM syllabus_node_links WHERE id = ? AND syllabus_node_id = ?";
       for (const peerId of conflictingPeerIds) {
-        updatedCount += delPeer.run(peerId, targetRow.syllabus_node_id).changes;
+        count += (
+          await tx.execute(delPeerSql, [peerId, targetRow.syllabus_node_id])
+        ).changes;
       }
     } else if (params.resolution === "keep_both") {
-      const upd = db
-        .prepare(
-          `UPDATE syllabus_node_links
-           SET conflict_flag = 0, conflict_resolved_at = ?
-           WHERE id = ?`
-        )
-        .run(ts, linkId);
-      updatedCount += upd.changes;
-
-      const updPeer = db.prepare(
+      const upd = await tx.execute(
         `UPDATE syllabus_node_links
-         SET conflict_flag = 0, conflict_resolved_at = ?
-         WHERE id = ? AND syllabus_node_id = ? AND conflict_flag = 1`
+           SET conflict_flag = 0, conflict_resolved_at = ?
+           WHERE id = ?`,
+        [ts, linkId]
       );
+      count += upd.changes;
+
+      const updPeerSql = `UPDATE syllabus_node_links
+         SET conflict_flag = 0, conflict_resolved_at = ?
+         WHERE id = ? AND syllabus_node_id = ? AND conflict_flag = 1`;
       for (const peerId of conflictingPeerIds) {
-        updatedCount += updPeer.run(ts, peerId, targetRow.syllabus_node_id).changes;
+        count += (
+          await tx.execute(updPeerSql, [
+            ts,
+            peerId,
+            targetRow.syllabus_node_id,
+          ])
+        ).changes;
       }
     }
 
-    db.prepare(
+    await tx.execute(
       `UPDATE syllabus_nodes
        SET source_count = (
          SELECT COUNT(DISTINCT id)
@@ -1875,11 +1869,12 @@ export function resolveSyllabusSourceConflict(
          WHERE syllabus_node_links.syllabus_node_id = syllabus_nodes.id
        ),
        updated_at = ?
-       WHERE id = ? AND track_id = ?`
-    ).run(ts, targetRow.syllabus_node_id, trackId);
-  });
+       WHERE id = ? AND track_id = ?`,
+      [ts, targetRow.syllabus_node_id, trackId]
+    );
 
-  tx();
+    return count;
+  });
 
   return {
     resolved: updatedCount > 0,

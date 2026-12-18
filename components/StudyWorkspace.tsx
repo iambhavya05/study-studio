@@ -18,6 +18,7 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Compass,
@@ -30,8 +31,10 @@ import {
   Layers,
   Lightbulb,
   Loader2,
+  Maximize2,
   MessageCircleQuestion,
   Mic,
+  Minimize2,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
@@ -86,6 +89,7 @@ import { NlsatMockRunner } from "./exam/NlsatMockRunner";
 import { ExamAnalyticsDashboard } from "./exam/ExamAnalyticsDashboard";
 import { BlueprintSetupModal } from "./exam/BlueprintSetupModal";
 import { useActiveTimeTracker } from "@/hooks/useActiveTimeTracker";
+import { useLayoutPrefs } from "@/hooks/useLayoutPrefs";
 import type {
   ConfidenceLevel,
   ErrorCategory,
@@ -351,6 +355,7 @@ export function StudyWorkspace({
   const [nextBestPlan, setNextBestPlan] = useState<NextBestAction | null>(null);
   const [timeByNode, setTimeByNode] = useState<Record<string, number>>({});
   const [blueprintSetupOpen, setBlueprintSetupOpen] = useState(false);
+  const [layoutPrefs, updateLayoutPrefs] = useLayoutPrefs();
   const [showNodeProvenance, setShowNodeProvenance] = useState(false);
   const [voicePreset, setVoicePreset] = useState<"standard" | "teach_to_master">(
     "standard"
@@ -678,10 +683,43 @@ export function StudyWorkspace({
       setSelectionState(null);
       setSelectedHighlightPopover(null);
       setMainView(nextView);
+      if (nextView === "mock_simulator") {
+        updateLayoutPrefs({ studyPulseOpen: false });
+      }
       if (nextPane) setMobilePane(nextPane);
     },
-    []
+    [updateLayoutPrefs]
   );
+
+  const handleToggleFocusMode = useCallback(() => {
+    updateLayoutPrefs((prev) => ({ focusMode: !prev.focusMode }));
+  }, [updateLayoutPrefs]);
+
+  const handleMockRunningChange = useCallback(
+    (running: boolean) => {
+      if (running) {
+        updateLayoutPrefs({ studyPulseOpen: false });
+      }
+    },
+    [updateLayoutPrefs]
+  );
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "f"
+      ) {
+        e.preventDefault();
+        handleToggleFocusMode();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleToggleFocusMode]);
 
   const refreshSubjectWorkspace = useCallback(async () => {
     const [res, dashRes] = await Promise.all([
@@ -1524,6 +1562,7 @@ export function StudyWorkspace({
 
   async function handleStartTestOut(node: LearningNode) {
     if (!examProfile) return;
+    updateLayoutPrefs({ studyPulseOpen: false });
     setActiveNodeId(node.id);
     setTestOutSession(null);
     setTestOutLoadingNode(node);
@@ -1993,6 +2032,8 @@ export function StudyWorkspace({
         settings={settings}
         initialUser={initialUser}
         userCount={userCount}
+        collapsed={layoutPrefs.focusMode}
+        compact
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenSearch={() => setSearchOpen(true)}
         onBulkLinksCommitted={() => {
@@ -2005,92 +2046,135 @@ export function StudyWorkspace({
         }}
       />
 
-      {/* Primary Exam OS Mode Switcher & Next-Best-Action Bar */}
-      <div className="border-b border-[#e5dfd5] bg-white px-4 py-2 sm:px-6">
-        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2">
-          <nav
-            aria-label="Exam OS primary navigation"
-            className="flex flex-wrap items-center gap-1.5"
-          >
-            <button
-              type="button"
-              onClick={() => switchMainView("reader", "reader")}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                mainView === "reader"
-                  ? "border-[#1c1917] bg-[#1c1917] text-white"
-                  : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
-              }`}
-            >
-              <BookOpen className="h-3.5 w-3.5" />
-              Workspace (3-Pane)
-            </button>
-            <button
-              type="button"
-              onClick={() => switchMainView("mock_simulator", "reader")}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                mainView === "mock_simulator"
-                  ? "border-[#9a3412] bg-[#9a3412] text-white"
-                  : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
-              }`}
-            >
-              <GraduationCap className="h-3.5 w-3.5" />
-              Mock Simulator
-            </button>
-            <button
-              type="button"
-              onClick={() => switchMainView("mistake_notebook", "reader")}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                mainView === "mistake_notebook"
-                  ? "border-[#9a3412] bg-[#9a3412] text-white"
-                  : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
-              }`}
-            >
-              <AlertTriangle className="h-3.5 w-3.5" />
-              Mistake Notebook
-            </button>
-            <button
-              type="button"
-              onClick={() => switchMainView("analytics_time", "reader")}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                mainView === "analytics_time"
-                  ? "border-[#0f766e] bg-[#0f766e] text-white"
-                  : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
-              }`}
-            >
-              <BarChart3 className="h-3.5 w-3.5" />
-              Analytics &amp; Time
-            </button>
-          </nav>
-
+      {layoutPrefs.focusMode && !(mainView === "mock_simulator" && examProfile) && (
+        <div className="pointer-events-none fixed inset-x-0 top-0 z-40 flex justify-center">
           <button
             type="button"
-            onClick={() => setBlueprintSetupOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#d6cbbd] bg-[#faf8f5] px-2.5 py-1.5 text-xs font-medium text-[#1c1917] transition-colors hover:bg-[#f3efe9]"
+            onClick={() => updateLayoutPrefs({ focusMode: false })}
+            title="Show Navigation (Alt+F)"
+            aria-label="Show Navigation"
+            className="pointer-events-auto inline-flex items-center gap-1 rounded-b-lg border border-t-0 border-[#d6cbbd] bg-white/95 px-3 py-0.5 text-[11px] font-medium text-[#57534e] shadow-sm backdrop-blur transition-colors hover:bg-[#faf8f5] hover:text-[#1c1917]"
           >
-            <Settings2 className="h-3.5 w-3.5 text-[#9a3412]" />
-            Exam Blueprint Setup
+            <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span>Show Navigation</span>
           </button>
         </div>
-      </div>
+      )}
 
-      {examProfile && (
-        <NextBestActionBar
-          plan={nextBestPlan}
-          activeSessionSeconds={activeTime.activeSeconds}
-          isPaused={activeTime.isPaused}
-          pauseReason={activeTime.pauseReason}
-          onExecuteAction={(item) => void handleExecuteNextBestAction(item)}
-          onLaunchLeisureChallenge={(challenge) => {
-            const targetNode =
-              examNodes.find((n) => n.id === challenge.recommended_node_id) ||
-              activeExamNode ||
-              examNodes[0];
-            if (targetNode) {
-              void handleStartTestOut(targetNode);
-            }
-          }}
-          onRefresh={() => void refreshExamData()}
-        />
+      {/* Primary Exam OS Mode Switcher & Collapsible Study Pulse Pill */}
+      {!layoutPrefs.focusMode && (
+        <div className="relative z-30 border-b border-[#e5dfd5] bg-white px-3 py-1 sm:px-5">
+          <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-2">
+            <nav
+              aria-label="Exam OS primary navigation"
+              className="flex min-w-0 items-center gap-1.5 overflow-x-auto"
+            >
+              <button
+                type="button"
+                onClick={() => switchMainView("reader", "reader")}
+                className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                  mainView === "reader"
+                    ? "border-[#1c1917] bg-[#1c1917] text-white"
+                    : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+                }`}
+              >
+                <BookOpen className="h-3.5 w-3.5 shrink-0" />
+                <span>Workspace (3-Pane)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => switchMainView("mock_simulator", "reader")}
+                className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                  mainView === "mock_simulator"
+                    ? "border-[#9a3412] bg-[#9a3412] text-white"
+                    : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+                }`}
+              >
+                <GraduationCap className="h-3.5 w-3.5 shrink-0" />
+                <span>Mock Simulator</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => switchMainView("mistake_notebook", "reader")}
+                className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                  mainView === "mistake_notebook"
+                    ? "border-[#9a3412] bg-[#9a3412] text-white"
+                    : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+                }`}
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>Mistake Notebook</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => switchMainView("analytics_time", "reader")}
+                className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                  mainView === "analytics_time"
+                    ? "border-[#0f766e] bg-[#0f766e] text-white"
+                    : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+                }`}
+              >
+                <BarChart3 className="h-3.5 w-3.5 shrink-0" />
+                <span>Analytics &amp; Time</span>
+              </button>
+            </nav>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              {examProfile && (
+                <NextBestActionBar
+                  variant="pill"
+                  drawerOpen={layoutPrefs.studyPulseOpen}
+                  onDrawerOpenChange={(open) =>
+                    updateLayoutPrefs({ studyPulseOpen: open })
+                  }
+                  plan={nextBestPlan}
+                  activeSessionSeconds={activeTime.activeSeconds}
+                  isPaused={activeTime.isPaused}
+                  pauseReason={activeTime.pauseReason}
+                  onExecuteAction={(item) =>
+                    void handleExecuteNextBestAction(item)
+                  }
+                  onLaunchLeisureChallenge={(challenge) => {
+                    const targetNode =
+                      examNodes.find(
+                        (n) => n.id === challenge.recommended_node_id
+                      ) ||
+                      activeExamNode ||
+                      examNodes[0];
+                    if (targetNode) {
+                      void handleStartTestOut(targetNode);
+                    }
+                  }}
+                  onRefresh={() => void refreshExamData()}
+                />
+              )}
+
+              <button
+                type="button"
+                onClick={() => setBlueprintSetupOpen(true)}
+                className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#d6cbbd] bg-[#faf8f5] px-2.5 text-xs font-medium text-[#1c1917] transition-colors hover:bg-[#f3efe9]"
+              >
+                <Settings2 className="h-3.5 w-3.5 shrink-0 text-[#9a3412]" />
+                <span>Exam Blueprint Setup</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleFocusMode}
+                aria-pressed={layoutPrefs.focusMode}
+                title="Focus Mode (Alt+F)"
+                className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[#d6cbbd] bg-[#faf8f5] px-2 text-xs font-medium text-[#57534e] transition-colors hover:bg-[#f3efe9] hover:text-[#1c1917]"
+              >
+                {layoutPrefs.focusMode ? (
+                  <Minimize2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Maximize2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>Focus</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {toastError && (
@@ -2357,26 +2441,22 @@ export function StudyWorkspace({
             mobilePane === "reader" ? "flex" : "hidden"
           } min-w-0 flex-1 flex-col bg-white xl:flex`}
         >
-          {/* Reader Sub-Header */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5dfd5] bg-[#faf8f5]/70 px-4 py-2.5 sm:px-6">
-            <div className="flex min-w-0 flex-1 items-center gap-2">
-              {!sidebarOpen && (
-                <button
-                  type="button"
-                  onClick={() => setSidebarOpen(true)}
-                  aria-label="Expand outline sidebar"
-                  className="hidden rounded p-1.5 text-[#57534e] hover:bg-[#e5dfd5]/60 hover:text-[#1c1917] xl:inline-flex"
-                >
-                  <PanelLeftOpen className="h-4 w-4" />
-                </button>
-              )}
+          {/* Reader Sub-Header (omitted in mock_simulator, which renders its own merged <=44px toolbar) */}
+          {mainView !== "mock_simulator" && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5dfd5] bg-[#faf8f5]/70 px-4 py-2 sm:px-5">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                {!sidebarOpen && (
+                  <button
+                    type="button"
+                    onClick={() => setSidebarOpen(true)}
+                    aria-label="Expand outline sidebar"
+                    className="hidden rounded p-1.5 text-[#57534e] hover:bg-[#e5dfd5]/60 hover:text-[#1c1917] xl:inline-flex"
+                  >
+                    <PanelLeftOpen className="h-4 w-4" />
+                  </button>
+                )}
 
-              {mainView === "mock_simulator" ? (
-                <div className="flex items-center gap-2 text-sm font-semibold text-[#1c1917]">
-                  <GraduationCap className="h-4 w-4 text-[#9a3412]" />
-                  {examProfile?.name || "NLSAT-LLB"} Mock Simulator (Part A &amp; B)
-                </div>
-              ) : mainView === "mistake_notebook" ? (
+                {mainView === "mistake_notebook" ? (
                 <div className="flex items-center gap-2 text-sm font-semibold text-[#1c1917]">
                   <AlertTriangle className="h-4 w-4 text-[#9a3412]" />
                   Mistake Notebook &amp; Confidence Matrix
@@ -2615,13 +2695,21 @@ export function StudyWorkspace({
                 Back to Reader
               </button>
             )}
-          </div>
+            </div>
+          )}
 
           {/* Center Body */}
           <div
             ref={readerContainerRef}
             onScroll={handleReaderScroll}
-            className="flex-1 overflow-y-auto px-5 py-8 sm:px-10"
+            className={`flex-1 overflow-y-auto ${
+              mainView === "mock_simulator"
+                ? "p-0"
+                : mainView === "mistake_notebook" ||
+                    mainView === "analytics_time"
+                  ? "px-3 py-3 sm:px-5 sm:py-4"
+                  : "px-5 py-6 sm:px-8"
+            }`}
           >
             {mainView === "mock_simulator" ? (
               examProfile ? (
@@ -2629,6 +2717,18 @@ export function StudyWorkspace({
                   profile={examProfile}
                   nodes={examNodes}
                   subjectId={subject.id}
+                  linkedTracks={linkedTracks}
+                  onBackToReader={() => switchMainView("reader")}
+                  onOpenBlueprintSetup={() => setBlueprintSetupOpen(true)}
+                  paletteOpen={layoutPrefs.paletteOpen}
+                  onPaletteOpenChange={(open) =>
+                    updateLayoutPrefs({ paletteOpen: open })
+                  }
+                  focusMode={layoutPrefs.focusMode}
+                  onToggleFocusMode={handleToggleFocusMode}
+                  onMockRunningChange={handleMockRunningChange}
+                  sidebarOpen={sidebarOpen}
+                  onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
                   onAttemptCompleted={() => void refreshExamData()}
                   onOpenSettings={() => setSettingsOpen(true)}
                 />

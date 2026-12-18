@@ -3,12 +3,12 @@ import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { hasConfiguredApiKey } from "@/lib/ai/provider";
 import { EntityNotFoundError } from "@/lib/auth/guards";
 import {
-  getDb,
   getSetting,
   LOCAL_GUEST_USER_ID,
   newId,
   nowIso,
 } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import { getExamCatalogEntryBySlug } from "@/lib/exam/catalog";
 import {
   extractCleanUrlDocument,
@@ -91,7 +91,7 @@ interface RawSectionRow {
 }
 
 const MAX_URLS_PER_RUN = 5;
-const FAST_GEMINI_MODEL = "gemini-4-hydrogen";
+const FAST_GEMINI_MODEL = "gemini-helium";
 const FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite";
 const SCOUT_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
@@ -813,9 +813,13 @@ async function extractAiCandidateUpdates(params: {
   track: GoalTrack;
   stages: ExamStage[];
 }): Promise<CandidateNoticeUpdate[]> {
-  if (!hasConfiguredApiKey()) return [];
-  const geminiKey = (getSetting("gemini_api_key") || "").trim();
-  const activeProvider = (getSetting("ai_provider") || "gemini").trim();
+  if (!(await hasConfiguredApiKey())) return [];
+  const [rawGeminiKey, rawActiveProvider] = await Promise.all([
+    getSetting("gemini_api_key"),
+    getSetting("ai_provider"),
+  ]);
+  const geminiKey = (rawGeminiKey || "").trim();
+  const activeProvider = (rawActiveProvider || "gemini").trim();
   if (!geminiKey || activeProvider !== "gemini") return [];
 
   const truncated = params.combinedText.trim().slice(0, 12_000);
@@ -1053,26 +1057,25 @@ function normalizeDedupValueKey(detectedField: string, value: string): string {
 export async function runOfficialExamScout(
   params: RunOfficialExamScoutParams
 ): Promise<RunOfficialExamScoutResult> {
-  const db = getDb();
-  const track = db
-    .prepare("SELECT * FROM goal_tracks WHERE id = ?")
-    .get(params.trackId) as GoalTrack | undefined;
+  const db = await getDbClient();
+  const track = await db.queryOne<GoalTrack>(
+    "SELECT * FROM goal_tracks WHERE id = ?",
+    [params.trackId]
+  );
 
   if (!track) {
     throw new EntityNotFoundError("Goal track not found.");
   }
 
-  const stages = db
-    .prepare(
-      "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC, rowid ASC"
-    )
-    .all(track.id) as ExamStage[];
+  const stages = await db.query<ExamStage>(
+    "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC, rowid ASC",
+    [track.id]
+  );
 
-  const sections = db
-    .prepare(
-      "SELECT id, track_id, stage_id, title, modalities_json, scoring_rules_json, is_exempt, order_index FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(track.id) as RawSectionRow[];
+  const sections = await db.query<RawSectionRow>(
+    "SELECT id, track_id, stage_id, title, modalities_json, scoring_rules_json, is_exempt, order_index FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC",
+    [track.id]
+  );
 
   const existingConfig = safeParseObject(track.config_json);
   const fallbackCorrectMarks =
@@ -1185,17 +1188,16 @@ export async function runOfficialExamScout(
   }
 
   // Load existing pending or applied diffs to deduplicate idempotently
-  const existingRows = db
-    .prepare(
-      `SELECT detected_field, new_value, status
-       FROM official_notice_diffs
-       WHERE track_id = ? AND status IN ('pending', 'applied')`
-    )
-    .all(track.id) as Array<{
+  const existingRows = await db.query<{
     detected_field: string;
     new_value: string;
     status: string;
-  }>;
+  }>(
+    `SELECT detected_field, new_value, status
+       FROM official_notice_diffs
+       WHERE track_id = ? AND status IN ('pending', 'applied')`,
+    [track.id]
+  );
 
   const existingKeys = new Set(
     existingRows.map(
@@ -1208,14 +1210,12 @@ export async function runOfficialExamScout(
   let skippedIdenticalCount = 0;
   const ts = nowIso();
 
-  const insertStmt = db.prepare(
-    `INSERT INTO official_notice_diffs (
+  const insertSql = `INSERT INTO official_notice_diffs (
       id, track_id, source_url, detected_field, old_value, new_value,
       confidence, status, detected_at, resolved_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)`
-  );
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)`;
 
-  const persistDiffs = db.transaction(() => {
+  await db.transaction(async (tx) => {
     for (const candidate of mergedCandidates.values()) {
       const oldValue = getCurrentFieldValue({
         track,
@@ -1259,7 +1259,7 @@ export async function runOfficialExamScout(
       };
 
       if (!params.dryRun) {
-        insertStmt.run(
+        await tx.execute(insertSql, [
           diff.id,
           diff.track_id,
           diff.source_url,
@@ -1267,15 +1267,13 @@ export async function runOfficialExamScout(
           diff.old_value,
           diff.new_value,
           diff.confidence,
-          diff.detected_at
-        );
+          diff.detected_at,
+        ]);
       }
 
       detectedDiffs.push(diff);
     }
   });
-
-  persistDiffs();
 
   return {
     portalStatus,
@@ -1289,28 +1287,24 @@ export async function runOfficialExamScout(
 /**
  * Lists notice diffs for a goal track, optionally filtered by status.
  */
-export function listTrackNoticeDiffs(
+export async function listTrackNoticeDiffs(
   trackId: string,
   status?: NoticeDiffStatus
-): OfficialNoticeDiff[] {
-  const db = getDb();
-  const rows = (
-    status
-      ? db
-          .prepare(
-            `SELECT * FROM official_notice_diffs
+): Promise<OfficialNoticeDiff[]> {
+  const db = await getDbClient();
+  const rows = status
+    ? await db.query<RawNoticeDiffRow>(
+        `SELECT * FROM official_notice_diffs
              WHERE track_id = ? AND status = ?
-             ORDER BY detected_at DESC, rowid DESC`
-          )
-          .all(trackId, status)
-      : db
-          .prepare(
-            `SELECT * FROM official_notice_diffs
+             ORDER BY detected_at DESC, rowid DESC`,
+        [trackId, status]
+      )
+    : await db.query<RawNoticeDiffRow>(
+        `SELECT * FROM official_notice_diffs
              WHERE track_id = ?
-             ORDER BY detected_at DESC, rowid DESC`
-          )
-          .all(trackId)
-  ) as RawNoticeDiffRow[];
+             ORDER BY detected_at DESC, rowid DESC`,
+        [trackId]
+      );
 
   return rows.map(mapNoticeDiffRow);
 }
@@ -1318,27 +1312,30 @@ export function listTrackNoticeDiffs(
 /**
  * Retrieves a single official notice diff by ID.
  */
-export function getOfficialNoticeDiffById(
+export async function getOfficialNoticeDiffById(
   diffId: string
-): OfficialNoticeDiff | null {
-  const row = getDb()
-    .prepare("SELECT * FROM official_notice_diffs WHERE id = ?")
-    .get(diffId) as RawNoticeDiffRow | undefined;
+): Promise<OfficialNoticeDiff | null> {
+  const db = await getDbClient();
+  const row = await db.queryOne<RawNoticeDiffRow>(
+    "SELECT * FROM official_notice_diffs WHERE id = ?",
+    [diffId]
+  );
   return row ? mapNoticeDiffRow(row) : null;
 }
 
 /**
- * Applies or dismisses an official notice diff inside an atomic SQLite transaction.
+ * Applies or dismisses an official notice diff inside an atomic database transaction.
  */
-export function resolveNoticeDiff(params: {
+export async function resolveNoticeDiff(params: {
   diffId: string;
   action: "apply" | "dismiss";
   userId: string;
-}): { diff: OfficialNoticeDiff; updatedTrack: GoalTrack | null } {
-  const db = getDb();
-  const existingRow = db
-    .prepare("SELECT * FROM official_notice_diffs WHERE id = ?")
-    .get(params.diffId) as RawNoticeDiffRow | undefined;
+}): Promise<{ diff: OfficialNoticeDiff; updatedTrack: GoalTrack | null }> {
+  const db = await getDbClient();
+  const existingRow = await db.queryOne<RawNoticeDiffRow>(
+    "SELECT * FROM official_notice_diffs WHERE id = ?",
+    [params.diffId]
+  );
 
   if (!existingRow) {
     throw new EntityNotFoundError("Official notice diff not found.");
@@ -1347,15 +1344,15 @@ export function resolveNoticeDiff(params: {
   const isGuestScope =
     !params.userId || params.userId === LOCAL_GUEST_USER_ID;
 
-  const track = (
-    isGuestScope
-      ? db
-          .prepare("SELECT * FROM goal_tracks WHERE id = ?")
-          .get(existingRow.track_id)
-      : db
-          .prepare("SELECT * FROM goal_tracks WHERE id = ? AND user_id = ?")
-          .get(existingRow.track_id, params.userId)
-  ) as GoalTrack | undefined;
+  const track = isGuestScope
+    ? await db.queryOne<GoalTrack>(
+        "SELECT * FROM goal_tracks WHERE id = ?",
+        [existingRow.track_id]
+      )
+    : await db.queryOne<GoalTrack>(
+        "SELECT * FROM goal_tracks WHERE id = ? AND user_id = ?",
+        [existingRow.track_id, params.userId]
+      );
 
   if (!track) {
     throw new EntityNotFoundError("Goal track not found.");
@@ -1364,36 +1361,40 @@ export function resolveNoticeDiff(params: {
   const ts = nowIso();
 
   if (params.action === "dismiss") {
-    db.prepare(
+    await db.execute(
       `UPDATE official_notice_diffs
        SET status = 'dismissed', resolved_at = ?
-       WHERE id = ?`
-    ).run(ts, existingRow.id);
+       WHERE id = ?`,
+      [ts, existingRow.id]
+    );
 
-    const updatedRow = db
-      .prepare("SELECT * FROM official_notice_diffs WHERE id = ?")
-      .get(existingRow.id) as RawNoticeDiffRow;
+    const updatedRow = await db.queryOne<RawNoticeDiffRow>(
+      "SELECT * FROM official_notice_diffs WHERE id = ?",
+      [existingRow.id]
+    );
     return {
-      diff: mapNoticeDiffRow(updatedRow),
+      diff: mapNoticeDiffRow(updatedRow!),
       updatedTrack: null,
     };
   }
 
-  const tx = db.transaction(() => {
+  await db.transaction(async (tx) => {
     const field = existingRow.detected_field;
     const newValue = existingRow.new_value;
 
     if (field === "target_date") {
-      db.prepare(
-        "UPDATE goal_tracks SET target_date = ?, updated_at = ? WHERE id = ?"
-      ).run(newValue, ts, track.id);
+      await tx.execute(
+        "UPDATE goal_tracks SET target_date = ?, updated_at = ? WHERE id = ?",
+        [newValue, ts, track.id]
+      );
 
       if (existingRow.old_value) {
-        db.prepare(
+        await tx.execute(
           `UPDATE track_milestones
            SET event_date = ?
-           WHERE track_id = ? AND badge_type = 'official' AND title = 'Official Exam Date' AND event_date = ?`
-        ).run(newValue, track.id, existingRow.old_value);
+           WHERE track_id = ? AND badge_type = 'official' AND title = 'Official Exam Date' AND event_date = ?`,
+          [newValue, track.id, existingRow.old_value]
+        );
       }
     } else if (field === "daily_minutes") {
       const parsed = toFiniteNumber(newValue);
@@ -1401,31 +1402,34 @@ export function resolveNoticeDiff(params: {
         throw new Error(`Invalid daily_minutes value: ${newValue}`);
       }
       const clamped = Math.min(1440, Math.max(5, Math.round(parsed)));
-      db.prepare(
-        "UPDATE goal_tracks SET daily_minutes = ?, updated_at = ? WHERE id = ?"
-      ).run(clamped, ts, track.id);
+      await tx.execute(
+        "UPDATE goal_tracks SET daily_minutes = ?, updated_at = ? WHERE id = ?",
+        [clamped, ts, track.id]
+      );
     } else if (/^stage_(\d+)_date$/.test(field)) {
       const idx = Number(field.match(/^stage_(\d+)_date$/)![1]);
-      const stages = db
-        .prepare(
-          "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC, rowid ASC"
-        )
-        .all(track.id) as ExamStage[];
+      const stages = await tx.query<ExamStage>(
+        "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC, rowid ASC",
+        [track.id]
+      );
       const targetStage =
         stages.find((s) => s.order_index === idx) ?? stages[idx] ?? null;
       if (targetStage) {
-        db.prepare(
-          "UPDATE exam_stages SET stage_date = ? WHERE id = ? AND track_id = ?"
-        ).run(newValue, targetStage.id, track.id);
-        db.prepare(
-          "UPDATE goal_tracks SET updated_at = ? WHERE id = ?"
-        ).run(ts, track.id);
+        await tx.execute(
+          "UPDATE exam_stages SET stage_date = ? WHERE id = ? AND track_id = ?",
+          [newValue, targetStage.id, track.id]
+        );
+        await tx.execute(
+          "UPDATE goal_tracks SET updated_at = ? WHERE id = ?",
+          [ts, track.id]
+        );
       } else {
         const cfg = safeParseObject(track.config_json);
         cfg[field] = newValue;
-        db.prepare(
-          "UPDATE goal_tracks SET config_json = ?, updated_at = ? WHERE id = ?"
-        ).run(JSON.stringify(cfg), ts, track.id);
+        await tx.execute(
+          "UPDATE goal_tracks SET config_json = ?, updated_at = ? WHERE id = ?",
+          [JSON.stringify(cfg), ts, track.id]
+        );
       }
     } else if (
       field === "correct_marks" ||
@@ -1456,21 +1460,20 @@ export function resolveNoticeDiff(params: {
         }
       }
 
-      db.prepare(
-        "UPDATE goal_tracks SET config_json = ?, updated_at = ? WHERE id = ?"
-      ).run(JSON.stringify(cfg), ts, track.id);
+      await tx.execute(
+        "UPDATE goal_tracks SET config_json = ?, updated_at = ? WHERE id = ?",
+        [JSON.stringify(cfg), ts, track.id]
+      );
 
       const sectionKey =
         field === "unanswered_penalty" ? "blank_penalty" : field;
-      const sections = db
-        .prepare(
-          "SELECT id, modalities_json, scoring_rules_json, is_exempt FROM exam_sections WHERE track_id = ?"
-        )
-        .all(track.id) as RawSectionRow[];
-
-      const updateSecStmt = db.prepare(
-        "UPDATE exam_sections SET scoring_rules_json = ? WHERE id = ? AND track_id = ?"
+      const sections = await tx.query<RawSectionRow>(
+        "SELECT id, modalities_json, scoring_rules_json, is_exempt FROM exam_sections WHERE track_id = ?",
+        [track.id]
       );
+
+      const updateSecSql =
+        "UPDATE exam_sections SET scoring_rules_json = ? WHERE id = ? AND track_id = ?";
       for (const sec of sections) {
         if (sec.is_exempt) continue;
         let isObjective = false;
@@ -1484,44 +1487,51 @@ export function resolveNoticeDiff(params: {
         if (!isObjective) continue;
         const secScoring = safeParseObject(sec.scoring_rules_json);
         secScoring[sectionKey] = numVal;
-        updateSecStmt.run(JSON.stringify(secScoring), sec.id, track.id);
+        await tx.execute(updateSecSql, [
+          JSON.stringify(secScoring),
+          sec.id,
+          track.id,
+        ]);
       }
     } else {
       // application_deadline or additional config fields
       const cfg = safeParseObject(track.config_json);
       cfg[field] = newValue;
-      db.prepare(
-        "UPDATE goal_tracks SET config_json = ?, updated_at = ? WHERE id = ?"
-      ).run(JSON.stringify(cfg), ts, track.id);
+      await tx.execute(
+        "UPDATE goal_tracks SET config_json = ?, updated_at = ? WHERE id = ?",
+        [JSON.stringify(cfg), ts, track.id]
+      );
 
       if (field === "application_deadline" && existingRow.old_value) {
-        db.prepare(
+        await tx.execute(
           `UPDATE track_milestones
            SET event_date = ?
-           WHERE track_id = ? AND title = 'Application Window Closes' AND event_date = ?`
-        ).run(newValue, track.id, existingRow.old_value);
+           WHERE track_id = ? AND title = 'Application Window Closes' AND event_date = ?`,
+          [newValue, track.id, existingRow.old_value]
+        );
       }
     }
 
-    db.prepare(
+    await tx.execute(
       `UPDATE official_notice_diffs
        SET status = 'applied', resolved_at = ?
-       WHERE id = ?`
-    ).run(ts, existingRow.id);
+       WHERE id = ?`,
+      [ts, existingRow.id]
+    );
   });
 
-  tx();
-
-  const updatedDiffRow = db
-    .prepare("SELECT * FROM official_notice_diffs WHERE id = ?")
-    .get(existingRow.id) as RawNoticeDiffRow;
-  const updatedTrack = db
-    .prepare("SELECT * FROM goal_tracks WHERE id = ?")
-    .get(track.id) as GoalTrack;
+  const updatedDiffRow = await db.queryOne<RawNoticeDiffRow>(
+    "SELECT * FROM official_notice_diffs WHERE id = ?",
+    [existingRow.id]
+  );
+  const updatedTrack = await db.queryOne<GoalTrack>(
+    "SELECT * FROM goal_tracks WHERE id = ?",
+    [track.id]
+  );
 
   return {
-    diff: mapNoticeDiffRow(updatedDiffRow),
-    updatedTrack,
+    diff: mapNoticeDiffRow(updatedDiffRow!),
+    updatedTrack: updatedTrack!,
   };
 }
 
@@ -2606,16 +2616,18 @@ export async function scoutExamBlueprintBundle(
   }
 
   const cacheKey = buildScoutCacheKey(cleanSlug || examName, urlsToCheck);
-  const db = getDb();
+  const db = await getDbClient();
 
   if (!params.forceRefresh) {
-    const cachedRow = db
-      .prepare(
-        `SELECT payload_json, expires_at
+    const cachedRow = await db.queryOne<{
+      payload_json: string;
+      expires_at: string;
+    }>(
+      `SELECT payload_json, expires_at
          FROM exam_scout_cache
-         WHERE cache_key = ?`
-      )
-      .get(cacheKey) as { payload_json: string; expires_at: string } | undefined;
+         WHERE cache_key = ?`,
+      [cacheKey]
+    );
 
     if (cachedRow && cachedRow.expires_at > scoutedAt) {
       try {
@@ -2727,12 +2739,18 @@ export async function scoutExamBlueprintBundle(
   });
   let bundle: ExamScoutBundle = baseline;
 
-  const geminiKey = (getSetting("gemini_api_key") || "").trim();
-  const activeProvider = (getSetting("ai_provider") || "gemini").trim();
+  const [rawGeminiKey, rawActiveProvider] = await Promise.all([
+    getSetting("gemini_api_key"),
+    getSetting("ai_provider"),
+  ]);
+  const geminiKey = (rawGeminiKey || "").trim();
+  const activeProvider = (rawActiveProvider || "gemini").trim();
   const canRunAi =
     params.useAi !== false &&
     (Boolean(params.aiClientFactory) ||
-      (hasConfiguredApiKey() && Boolean(geminiKey) && activeProvider === "gemini"));
+      ((await hasConfiguredApiKey()) &&
+        Boolean(geminiKey) &&
+        activeProvider === "gemini"));
 
   let aiFailed = false;
 
@@ -2878,17 +2896,24 @@ export async function scoutExamBlueprintBundle(
         bundle.stages.length > 0));
 
   if (isUsefulResult && !aiFailed) {
-    db.prepare(
-      `INSERT OR REPLACE INTO exam_scout_cache (
+    await db.execute(
+      `INSERT INTO exam_scout_cache (
         cache_key, exam_name, payload_json, sources_json, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(
-      cacheKey,
-      examName,
-      JSON.stringify(bundle),
-      JSON.stringify(bundle.groundingSources),
-      scoutedAt,
-      expiresAt
+      ) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(cache_key) DO UPDATE SET
+        exam_name = excluded.exam_name,
+        payload_json = excluded.payload_json,
+        sources_json = excluded.sources_json,
+        created_at = excluded.created_at,
+        expires_at = excluded.expires_at`,
+      [
+        cacheKey,
+        examName,
+        JSON.stringify(bundle),
+        JSON.stringify(bundle.groundingSources),
+        scoutedAt,
+        expiresAt,
+      ]
     );
   }
 

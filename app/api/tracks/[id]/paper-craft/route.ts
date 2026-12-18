@@ -15,8 +15,8 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withTrackAccess(req, id, () => {
-      const payload = listTrackPaperCraftSessions(id);
+    return await withTrackAccess(req, id, async () => {
+      const payload = await listTrackPaperCraftSessions(id);
       return NextResponse.json(payload);
     });
   } catch (err) {
@@ -54,11 +54,11 @@ export async function POST(
         RecordPaperCraftSessionParams,
         "trackId"
       >;
-      const session = recordPaperCraftSession({
+      const session = await recordPaperCraftSession({
         ...payload,
         trackId: id,
       });
-      const { sessions, summary } = listTrackPaperCraftSessions(id);
+      const { sessions, summary } = await listTrackPaperCraftSessions(id);
 
       return NextResponse.json(
         {

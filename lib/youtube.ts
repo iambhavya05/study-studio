@@ -64,6 +64,129 @@ export function buildYoutubeWatchUrl(videoId: string): string {
   return `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
 }
 
+export interface YoutubeCaptionTrackMeta {
+  languageCode?: string | null;
+  kind?: string | null;
+  vssId?: string | null;
+}
+
+export interface YoutubeAudioTrackMeta {
+  captionTrackIndices?: number[] | null;
+}
+
+export const DEFAULT_YOUTUBE_PREFERRED_LANGS = [
+  "en",
+  "en-in",
+  "en-us",
+  "en-gb",
+  "hi",
+] as const;
+
+function normalizeLangTag(lang: string | null | undefined): string {
+  return typeof lang === "string" ? lang.trim().toLowerCase() : "";
+}
+
+function findTrackByLangPreference(
+  tracks: YoutubeCaptionTrackMeta[],
+  preferredLangs: readonly string[],
+  requireNonAsr: boolean
+): YoutubeCaptionTrackMeta | undefined {
+  const candidates = tracks.filter((t) => {
+    const code = normalizeLangTag(t.languageCode);
+    if (!code) return false;
+    return !requireNonAsr || normalizeLangTag(t.kind) !== "asr";
+  });
+
+  for (const rawPref of preferredLangs) {
+    const pref = normalizeLangTag(rawPref);
+    if (!pref) continue;
+    const exact = candidates.find(
+      (t) => normalizeLangTag(t.languageCode) === pref
+    );
+    if (exact) return exact;
+    if (!pref.includes("-")) {
+      const prefix = candidates.find((t) =>
+        normalizeLangTag(t.languageCode).startsWith(`${pref}-`)
+      );
+      if (prefix) return prefix;
+    }
+  }
+  return undefined;
+}
+
+function matchesPreferredLang(
+  languageCode: string | null | undefined,
+  preferredLangs: readonly string[]
+): boolean {
+  return Boolean(
+    findTrackByLangPreference([{ languageCode }], preferredLangs, false)
+  );
+}
+
+/**
+ * Select the best YouTube caption language from InnerTube metadata instead of
+ * blindly picking `captionTracks[0]` (which YouTube often sorts alphabetically,
+ * e.g. `ar` before `en`).
+ */
+export function pickPreferredCaptionLang(params: {
+  captionTracks?: YoutubeCaptionTrackMeta[] | null;
+  audioTracks?: YoutubeAudioTrackMeta[] | null;
+  defaultAudioTrackIndex?: number | null;
+  preferredLangs?: readonly string[];
+}): string | null {
+  const tracks = Array.isArray(params.captionTracks) ? params.captionTracks : [];
+  if (tracks.length === 0) return null;
+
+  const preferredLangs =
+    params.preferredLangs && params.preferredLangs.length > 0
+      ? params.preferredLangs
+      : DEFAULT_YOUTUBE_PREFERRED_LANGS;
+
+  // 1. Prefer human-authored (non-ASR) captions in a preferred language.
+  const manualPreferred = findTrackByLangPreference(tracks, preferredLangs, true);
+  if (manualPreferred?.languageCode) {
+    return manualPreferred.languageCode;
+  }
+
+  // 2. Respect the video's primary audio track caption when it's in a preferred language.
+  const audioTracks = Array.isArray(params.audioTracks) ? params.audioTracks : [];
+  const rawAudioIdx = params.defaultAudioTrackIndex;
+  const audioIdx =
+    typeof rawAudioIdx === "number" &&
+    Number.isInteger(rawAudioIdx) &&
+    rawAudioIdx >= 0 &&
+    rawAudioIdx < audioTracks.length
+      ? rawAudioIdx
+      : 0;
+  const primaryTrackIdx = audioTracks[audioIdx]?.captionTrackIndices?.[0];
+  const defaultTrack =
+    typeof primaryTrackIdx === "number" &&
+    primaryTrackIdx >= 0 &&
+    primaryTrackIdx < tracks.length
+      ? tracks[primaryTrackIdx]
+      : undefined;
+
+  if (
+    defaultTrack?.languageCode &&
+    matchesPreferredLang(defaultTrack.languageCode, preferredLangs)
+  ) {
+    return defaultTrack.languageCode;
+  }
+
+  // 3. Otherwise pick the highest-priority preferred language track (including ASR).
+  const anyPreferred = findTrackByLangPreference(tracks, preferredLangs, false);
+  if (anyPreferred?.languageCode) {
+    return anyPreferred.languageCode;
+  }
+
+  // 4. Fall back to the video's primary track over alphabetical captionTracks[0].
+  if (defaultTrack?.languageCode) {
+    return defaultTrack.languageCode;
+  }
+
+  return tracks[0]?.languageCode?.trim() || null;
+}
+
 /**
  * Format seconds as `m:ss` or `h:mm:ss` for durations >= 1 hour.
  */

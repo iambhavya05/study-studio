@@ -1,7 +1,8 @@
 import { connection, NextRequest, NextResponse } from "next/server";
 import { errorResponse } from "@/lib/api-helpers";
 import { withTrackAccess } from "@/lib/auth/guards";
-import { getDb, nowIso } from "@/lib/db";
+import { nowIso } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import {
   getTrackPrepOverview,
   normalizeIsoDate,
@@ -16,7 +17,7 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withTrackAccess(req, id, () => {
+    return await withTrackAccess(req, id, async () => {
       const rawAsOf = req.nextUrl.searchParams.get("asOfDate")?.trim();
       let asOfDate: string | undefined;
       if (rawAsOf) {
@@ -31,7 +32,7 @@ export async function GET(
         asOfDate = normalized;
       }
 
-      const overview = getTrackPrepOverview(id, {
+      const overview = await getTrackPrepOverview(id, {
         asOfDate,
         autoSeed: true,
       });
@@ -108,12 +109,13 @@ export async function POST(
         }
       }
 
-      const db = getDb();
-      const tx = db.transaction(() => {
+      const db = await getDbClient();
+      await db.transaction(async (tx) => {
         if (hasTargetDateField) {
-          db.prepare(
-            "UPDATE goal_tracks SET target_date = ?, updated_at = ? WHERE id = ?"
-          ).run(targetDate ?? null, nowIso(), id);
+          await tx.execute(
+            "UPDATE goal_tracks SET target_date = ?, updated_at = ? WHERE id = ?",
+            [targetDate ?? null, nowIso(), id]
+          );
         }
 
         if (
@@ -121,14 +123,13 @@ export async function POST(
           typeof body.stageDates === "object" &&
           !Array.isArray(body.stageDates)
         ) {
-          const updateStageDate = db.prepare(
-            "UPDATE exam_stages SET stage_date = ? WHERE id = ? AND track_id = ?"
-          );
+          const updateStageSql =
+            "UPDATE exam_stages SET stage_date = ? WHERE id = ? AND track_id = ?";
           for (const [stageId, rawDate] of Object.entries(
             body.stageDates as Record<string, unknown>
           )) {
             if (rawDate === null || String(rawDate ?? "").trim() === "") {
-              updateStageDate.run(null, stageId, id);
+              await tx.execute(updateStageSql, [null, stageId, id]);
             } else {
               const norm = normalizeIsoDate(String(rawDate));
               if (!norm) {
@@ -138,24 +139,23 @@ export async function POST(
                   "INVALID_DATE"
                 );
               }
-              updateStageDate.run(norm, stageId, id);
+              await tx.execute(updateStageSql, [norm, stageId, id]);
             }
           }
         }
 
-        persistTrackPrepPhases(
+        await persistTrackPrepPhases(
           {
             trackId: id,
             startDate,
             targetDate,
             asOfDate,
           },
-          db
+          tx
         );
       });
-      tx();
 
-      const overview = getTrackPrepOverview(id, {
+      const overview = await getTrackPrepOverview(id, {
         asOfDate,
         autoSeed: false,
       });

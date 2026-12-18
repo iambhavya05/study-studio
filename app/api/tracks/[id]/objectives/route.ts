@@ -1,7 +1,7 @@
 import { connection, NextRequest, NextResponse } from "next/server";
 import { errorResponse } from "@/lib/api-helpers";
 import { EntityNotFoundError, withTrackAccess } from "@/lib/auth/guards";
-import { getDb } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import { getExamCatalogEntryBySlug } from "@/lib/exam/catalog";
 import {
   createChildObjective,
@@ -122,34 +122,32 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withTrackAccess(req, id, ({ track }) => {
-      const db = getDb();
-      let objectives = listTrackObjectiveHierarchy(track.id, db);
+    return await withTrackAccess(req, id, async ({ track }) => {
+      const db = await getDbClient();
+      let objectives = await listTrackObjectiveHierarchy(track.id, db);
 
       if (objectives.length === 0) {
-        const stages = db
-          .prepare(
-            `SELECT id, title, stage_kind, stage_date, duration_minutes, gate_rules_json, order_index
-             FROM exam_stages
-             WHERE track_id = ?
-             ORDER BY order_index ASC`
-          )
-          .all(track.id) as SeedTrackObjectiveStageInput[];
+        const stages = await db.query<SeedTrackObjectiveStageInput>(
+          `SELECT id, title, stage_kind, stage_date, duration_minutes, gate_rules_json, order_index
+           FROM exam_stages
+           WHERE track_id = ?
+           ORDER BY order_index ASC`,
+          [track.id]
+        );
 
-        const sections = db
-          .prepare(
-            `SELECT id, stage_id, marks_weight, scoring_rules_json
-             FROM exam_sections
-             WHERE track_id = ?
-             ORDER BY order_index ASC`
-          )
-          .all(track.id) as SeedTrackObjectiveSectionInput[];
+        const sections = await db.query<SeedTrackObjectiveSectionInput>(
+          `SELECT id, stage_id, marks_weight, scoring_rules_json
+           FROM exam_sections
+           WHERE track_id = ?
+           ORDER BY order_index ASC`,
+          [track.id]
+        );
 
         const catalogEntry = resolveCatalogEntryFromTrackConfig(
           track.config_json
         );
 
-        objectives = seedTrackObjectiveHierarchy(
+        objectives = await seedTrackObjectiveHierarchy(
           {
             trackId: track.id,
             trackTitle: track.title,
@@ -201,7 +199,7 @@ export async function POST(
         lifecycleState?: unknown;
       };
 
-      const db = getDb();
+      const db = await getDbClient();
 
       if (body.action === "transition") {
         const objectiveId =
@@ -212,19 +210,21 @@ export async function POST(
             { status: 400 }
           );
         }
-        const existing = db
-          .prepare("SELECT id, track_id FROM objectives WHERE id = ?")
-          .get(objectiveId) as { id: string; track_id: string } | undefined;
+        const existing =
+          (await db.queryOne<{ id: string; track_id: string }>(
+            "SELECT id, track_id FROM objectives WHERE id = ?",
+            [objectiveId]
+          )) ?? undefined;
         if (!existing || existing.track_id !== track.id) {
           throw new EntityNotFoundError("Objective not found for this track.");
         }
 
-        const objective = transitionObjectiveState(
+        const objective = await transitionObjectiveState(
           objectiveId,
           body.nextState as ObjectiveLifecycleState,
           db
         );
-        const objectives = listTrackObjectiveHierarchy(track.id, db);
+        const objectives = await listTrackObjectiveHierarchy(track.id, db);
         return NextResponse.json({
           objective,
           objectives,
@@ -232,7 +232,7 @@ export async function POST(
         });
       }
 
-      const created = createChildObjective(
+      const created = await createChildObjective(
         {
           trackId: track.id,
           parentObjectiveId:
@@ -276,7 +276,7 @@ export async function POST(
         db
       );
 
-      const objectives = listTrackObjectiveHierarchy(track.id, db);
+      const objectives = await listTrackObjectiveHierarchy(track.id, db);
       return NextResponse.json(
         {
           objective: created,

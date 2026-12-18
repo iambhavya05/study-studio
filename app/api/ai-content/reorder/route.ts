@@ -29,7 +29,7 @@ export async function PATCH(req: NextRequest) {
     }
     const subjectId = rawSubjectId.trim();
 
-    return await withSubjectAccess(req, subjectId, () => {
+    return await withSubjectAccess(req, subjectId, async () => {
 
     if (!Array.isArray(body.items)) {
       return NextResponse.json(
@@ -74,7 +74,7 @@ export async function PATCH(req: NextRequest) {
       });
     }
 
-    const ok = reorderAiContentItems(subjectId, parsedItems);
+    const ok = await reorderAiContentItems(subjectId, parsedItems);
     if (!ok) {
       return NextResponse.json(
         { error: "One or more items do not belong to this subject." },

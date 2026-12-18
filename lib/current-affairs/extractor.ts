@@ -2,11 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   createSourceWithChunks,
-  getDb,
   LOCAL_GUEST_USER_ID,
   newId,
   nowIso,
 } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import {
   aiProvider,
   completeStructuredJson,
@@ -900,7 +900,7 @@ async function segmentCurrentAffairsWithAi(
     customThemes?: string[];
   }
 ): Promise<SegmentedCaArticle[] | null> {
-  if (!hasConfiguredApiKey() || rawText.trim().length < 80) {
+  if (!(await hasConfiguredApiKey()) || rawText.trim().length < 80) {
     return null;
   }
 
@@ -1150,7 +1150,7 @@ export async function ingestCurrentAffairs(
 
       const ocrFallback: OcrFallbackMode = input.ocrFallback ?? "off";
       const geminiOcrFn =
-        ocrFallback === "gemini_vision" && hasConfiguredApiKey()
+        ocrFallback === "gemini_vision" && (await hasConfiguredApiKey())
           ? async (pageImageBase64: string, mimeType: string) =>
               aiProvider.ocrImageToMarkdown({
                 base64Data: pageImageBase64,
@@ -1207,7 +1207,7 @@ export async function ingestCurrentAffairs(
 
       if (input.text?.trim()) {
         rawText = input.text.trim();
-      } else if (hasConfiguredApiKey()) {
+      } else if (await hasConfiguredApiKey()) {
         rawText = (
           await aiProvider.ocrImageToMarkdown({
             base64Data: input.buffer.toString("base64"),
@@ -1234,7 +1234,7 @@ export async function ingestCurrentAffairs(
         encodingStatus = "ocr_fallback";
       }
 
-      const imgAsset = saveMediaAssetBuffer({
+      const imgAsset = await saveMediaAssetBuffer({
         subjectId: input.subjectId,
         materialId: preMaterialId,
         originType: "user_upload",
@@ -1310,7 +1310,7 @@ export async function ingestCurrentAffairs(
       "General Current Affairs";
 
     const aiArticles =
-      input.useAi !== false && hasConfiguredApiKey()
+      input.useAi !== false && (await hasConfiguredApiKey())
         ? await segmentCurrentAffairsWithAi(rawText, {
             defaultDate,
             defaultPublication: defaultPub,
@@ -1384,7 +1384,7 @@ export async function ingestCurrentAffairs(
       totalPages
     );
 
-    const createdMaterial = createSourceWithChunks({
+    const createdMaterial = await createSourceWithChunks({
       id: preMaterialId,
       subject_id: input.subjectId,
       title: materialTitle,
@@ -1408,52 +1408,51 @@ export async function ingestCurrentAffairs(
       const chunkId =
         idx !== undefined ? createdMaterial.chunks[idx]?.id ?? null : null;
       if (chunkId) {
-        updateMediaAsset(asset.id, { chunk_id: chunkId });
+        await updateMediaAsset(asset.id, { chunk_id: chunkId });
       }
     }
 
-    const db = getDb();
+    const db = await getDbClient();
     const ts = nowIso();
     const caSourceId = newId();
 
     const createdEntries: CaEntry[] = [];
     const touchedThreads = new Map<string, CaIssueThread>();
 
-    const persistCa = db.transaction(() => {
-      db.prepare(
+    await db.transaction(async (tx) => {
+      await tx.execute(
         `INSERT INTO ca_sources (
           id, user_id, subject_id, material_id, publication_name, language,
           coverage_type, edition_date, edition_end_date, source_format,
           file_name, entry_count, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        caSourceId,
-        effectiveUserId,
-        input.subjectId,
-        preMaterialId,
-        sourcePublication,
-        resolvedLanguage,
-        coverageType,
-        effectiveEditionDate,
-        effectiveEditionEndDate,
-        input.sourceFormat,
-        input.fileName || null,
-        articles.length,
-        ts
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          caSourceId,
+          effectiveUserId,
+          input.subjectId,
+          preMaterialId,
+          sourcePublication,
+          resolvedLanguage,
+          coverageType,
+          effectiveEditionDate,
+          effectiveEditionEndDate,
+          input.sourceFormat,
+          input.fileName || null,
+          articles.length,
+          ts,
+        ]
       );
 
-      const insertEntry = db.prepare(
-        `INSERT INTO ca_entries (
+      const insertEntrySql = `INSERT INTO ca_entries (
           id, user_id, subject_id, ca_source_id, chunk_id, issue_thread_id,
           event_date, publication_name, headline, theme, summary_markdown,
           key_facts_json, relevance, status, last_tested_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', NULL, ?, ?)`
-      );
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', NULL, ?, ?)`;
 
       for (let i = 0; i < articles.length; i++) {
         const article = articles[i];
         const chunk = createdMaterial.chunks[i];
-        const thread = linkEntryToIssueThread({
+        const thread = await linkEntryToIssueThread({
           subjectId: input.subjectId,
           userId: effectiveUserId,
           headline: article.headline,
@@ -1465,7 +1464,7 @@ export async function ingestCurrentAffairs(
         touchedThreads.set(thread.id, thread);
 
         const entryId = newId();
-        insertEntry.run(
+        await tx.execute(insertEntrySql, [
           entryId,
           effectiveUserId,
           input.subjectId,
@@ -1480,20 +1479,21 @@ export async function ingestCurrentAffairs(
           JSON.stringify(article.key_facts),
           article.relevance,
           ts,
-          ts
-        );
+          ts,
+        ]);
 
-        const row = db
-          .prepare("SELECT * FROM ca_entries WHERE id = ?")
-          .get(entryId) as CaEntry;
+        const row = (await tx.queryOne<CaEntry>(
+          "SELECT * FROM ca_entries WHERE id = ?",
+          [entryId]
+        ))!;
         createdEntries.push(row);
       }
     });
-    persistCa();
 
-    const caSource = db
-      .prepare("SELECT * FROM ca_sources WHERE id = ?")
-      .get(caSourceId) as CaSource;
+    const caSource = (await db.queryOne<CaSource>(
+      "SELECT * FROM ca_sources WHERE id = ?",
+      [caSourceId]
+    ))!;
 
     return {
       caSource,
@@ -1506,7 +1506,7 @@ export async function ingestCurrentAffairs(
       detectedFonts,
     };
   } catch (err) {
-    deleteMediaAssetsByMaterial(preMaterialId);
+    await deleteMediaAssetsByMaterial(preMaterialId);
     if (uploadedAbsPath && fs.existsSync(uploadedAbsPath)) {
       try {
         fs.unlinkSync(uploadedAbsPath);

@@ -27,6 +27,12 @@ export interface CaUploadModalProps {
     entries: CaEntry[];
     extractedMediaCount?: number;
   }) => void;
+  onStartEpaperJob?: (params: {
+    file: File;
+    includeSportPages: boolean;
+    editionDate?: string;
+    publicationName?: string;
+  }) => Promise<void>;
   onMissingApiKey?: () => void;
   onError?: (msg: string) => void;
 }
@@ -59,6 +65,7 @@ function CaUploadForm({
   subjectId,
   initialDate,
   onUploaded,
+  onStartEpaperJob,
   onMissingApiKey,
   onError,
 }: Omit<CaUploadModalProps, "open">) {
@@ -79,8 +86,40 @@ function CaUploadForm({
   const [editionEndDate, setEditionEndDate] = useState("");
   const [ocrFallback, setOcrFallback] = useState<OcrFallbackMode>("off");
   const [useAi, setUseAi] = useState(true);
+  const [includeSportPages, setIncludeSportPages] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [startingEpaperJob, setStartingEpaperJob] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+
+  const isPdfFileSelected =
+    tab === "pdf" &&
+    Boolean(file) &&
+    (file!.name.toLowerCase().endsWith(".pdf") ||
+      file!.type === "application/pdf");
+
+  async function handleStartEpaperJob() {
+    if (!isPdfFileSelected || !file || !onStartEpaperJob) return;
+    setLocalError(null);
+    setStartingEpaperJob(true);
+    try {
+      await onStartEpaperJob({
+        file,
+        includeSportPages,
+        editionDate: editionDate || undefined,
+        publicationName: publicationName.trim() || undefined,
+      });
+      onClose();
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Failed to start E-Paper Stage A Gate job.";
+      setLocalError(msg);
+      onError?.(msg);
+    } finally {
+      setStartingEpaperJob(false);
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -491,6 +530,24 @@ function CaUploadForm({
             configured (falls back cleanly offline)
           </label>
         </div>
+
+        {tab === "pdf" && (
+          <div className="sm:col-span-2 flex items-center gap-2">
+            <input
+              id={`${uid}-include-sport`}
+              type="checkbox"
+              checked={includeSportPages}
+              onChange={(e) => setIncludeSportPages(e.target.checked)}
+              className="h-4 w-4 rounded border-[#d6cbbd] accent-[#9a3412]"
+            />
+            <label
+              htmlFor={`${uid}-include-sport`}
+              className="text-xs text-[#1c1917]"
+            >
+              Include Sport pages
+            </label>
+          </div>
+        )}
       </div>
 
       {localError && (
@@ -502,20 +559,36 @@ function CaUploadForm({
         </div>
       )}
 
-      <div className="flex justify-end gap-2 border-t border-[#e5dfd5] pt-3">
+      <div className="flex flex-wrap justify-end gap-2 border-t border-[#e5dfd5] pt-3">
         <button
           type="button"
           onClick={onClose}
-          className="rounded-lg px-3.5 py-2 text-xs font-medium text-[#57534e] hover:bg-[#f3efe9]"
+          disabled={submitting || startingEpaperJob}
+          className="rounded-lg px-3.5 py-2 text-xs font-medium text-[#57534e] hover:bg-[#f3efe9] disabled:opacity-50"
         >
           Cancel
         </button>
+        {isPdfFileSelected && onStartEpaperJob && (
+          <button
+            type="button"
+            onClick={handleStartEpaperJob}
+            disabled={submitting || startingEpaperJob}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#9a3412]/40 bg-[#fff7ed] px-3.5 py-2 text-xs font-semibold text-[#9a3412] hover:bg-[#ffedd5] disabled:opacity-50"
+          >
+            {startingEpaperJob && (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            )}
+            Dissect E-Paper (Stage A Gate)
+          </button>
+        )}
         <button
           type="submit"
-          disabled={submitting}
+          disabled={submitting || startingEpaperJob}
           className="inline-flex items-center gap-1.5 rounded-lg bg-[#1c1917] px-4 py-2 text-xs font-semibold text-white hover:bg-[#292524] disabled:opacity-50"
         >
-          {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+          {submitting && (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          )}
           Extract &amp; Add to Calendar
         </button>
       </div>
@@ -529,6 +602,7 @@ export function CaUploadModal({
   subjectId,
   initialDate,
   onUploaded,
+  onStartEpaperJob,
   onMissingApiKey,
   onError,
 }: CaUploadModalProps) {
@@ -546,6 +620,7 @@ export function CaUploadModal({
           subjectId={subjectId}
           initialDate={initialDate}
           onUploaded={onUploaded}
+          onStartEpaperJob={onStartEpaperJob}
           onMissingApiKey={onMissingApiKey}
           onError={onError}
         />

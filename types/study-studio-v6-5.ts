@@ -509,7 +509,7 @@ export interface MultimodalIntakeResult {
     blankPenalty?: number | null;
   } | null;
   warnings: string[];
-  modelUsed: "gemini-4-hydrogen" | "deterministic";
+  modelUsed: "gemini-helium" | "deterministic";
 }
 
 export type HorizonTier =

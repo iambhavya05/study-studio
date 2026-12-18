@@ -1,5 +1,5 @@
-import type Database from "better-sqlite3";
-import { getDb, newId, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
+import { newId, nowIso } from "@/lib/db";
 import type { MaturityLevel } from "@/types/study-studio-v6-5";
 import type {
   CadenceBlock,
@@ -278,23 +278,23 @@ function parseCutoffBaselineScore(raw: unknown, maxScore: number): number | null
   return null;
 }
 
-function assertTrackRow(db: Database.Database, trackId: string): GoalTrackRow {
+async function assertTrackRow(db: DbClient, trackId: string): Promise<GoalTrackRow> {
   const clean = (trackId || "").trim();
   if (!clean) {
     throw new CutoffRoiError("trackId is required.", 400, "MISSING_TRACK_ID");
   }
-  const row = db
-    .prepare("SELECT * FROM goal_tracks WHERE id = ? LIMIT 1")
-    .get(clean) as GoalTrackRow | undefined;
+  const row = await db.queryOne<GoalTrackRow>(
+    "SELECT * FROM goal_tracks WHERE id = ? LIMIT 1",
+    [clean]
+  );
   if (!row) {
     throw new CutoffRoiError("Goal track not found.", 404, "TRACK_NOT_FOUND");
   }
   return row;
 }
 
-function runInTx<T>(db: Database.Database, fn: () => T): T {
-  if (db.inTransaction) return fn();
-  return db.transaction(fn)();
+function runInTx<T>(db: DbClient, fn: (tx: DbClient) => Promise<T>): Promise<T> {
+  return db.transaction(fn);
 }
 
 function weightedAverage(
@@ -318,76 +318,68 @@ function weightedAverage(
  * Computes deterministic Cut-Off Trajectory Projections and ROI-ranked leaf nodes
  * with automatic prerequisite promotion.
  */
-export function computeCutoffRoiSummary(
+export async function computeCutoffRoiSummary(
   trackId: string,
   opts?: { focusStageId?: string | null; asOfDate?: string },
-  dbOverride?: Database.Database
-): CutoffTrajectorySummary {
-  const db = dbOverride ?? getDb();
-  const track = assertTrackRow(db, trackId);
+  dbOverride?: DbClient
+): Promise<CutoffTrajectorySummary> {
+  const db = dbOverride ?? (await getDbClient());
+  const track = await assertTrackRow(db, trackId);
   const asOfIso = normalizeIsoDate(opts?.asOfDate);
   const asOfDay = toUtcDayNumber(asOfIso)!;
   const focusStageId = opts?.focusStageId?.trim() || null;
 
-  const stages = db
-    .prepare(
-      "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(track.id) as ExamStageRow[];
+  const stages = await db.query<ExamStageRow>(
+    "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC",
+    [track.id]
+  );
 
-  const sections = db
-    .prepare(
-      "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(track.id) as ExamSectionRow[];
+  const sections = await db.query<ExamSectionRow>(
+    "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC",
+    [track.id]
+  );
 
-  const objectives = db
-    .prepare(
-      "SELECT * FROM objectives WHERE track_id = ? ORDER BY created_at ASC"
-    )
-    .all(track.id) as ObjectiveRow[];
+  const objectives = await db.query<ObjectiveRow>(
+    "SELECT * FROM objectives WHERE track_id = ? ORDER BY created_at ASC",
+    [track.id]
+  );
 
-  const allNodes = db
-    .prepare(
-      "SELECT * FROM syllabus_nodes WHERE track_id = ? ORDER BY order_index ASC, title ASC"
-    )
-    .all(track.id) as SyllabusNodeRow[];
+  const allNodes = await db.query<SyllabusNodeRow>(
+    "SELECT * FROM syllabus_nodes WHERE track_id = ? ORDER BY order_index ASC, title ASC",
+    [track.id]
+  );
 
-  const stageNodeTargets = db
-    .prepare(
-      `SELECT snt.*
-       FROM stage_node_targets snt
-       JOIN syllabus_nodes sn ON sn.id = snt.syllabus_node_id
-       WHERE sn.track_id = ?`
-    )
-    .all(track.id) as StageNodeTargetRow[];
+  const stageNodeTargets = await db.query<StageNodeTargetRow>(
+    `SELECT snt.*
+     FROM stage_node_targets snt
+     JOIN syllabus_nodes sn ON sn.id = snt.syllabus_node_id
+     WHERE sn.track_id = ?`,
+    [track.id]
+  );
 
-  const prereqEdges = db
-    .prepare(
-      `SELECT id, from_node_id, to_node_id, relation_type
-       FROM syllabus_node_edges
-       WHERE track_id = ? AND relation_type = 'prerequisite'`
-    )
-    .all(track.id) as SyllabusEdgeRow[];
+  const prereqEdges = await db.query<SyllabusEdgeRow>(
+    `SELECT id, from_node_id, to_node_id, relation_type
+     FROM syllabus_node_edges
+     WHERE track_id = ? AND relation_type = 'prerequisite'`,
+    [track.id]
+  );
 
-  const mockAttempts = db
-    .prepare(
-      `SELECT id, stage_id, raw_score, scaled_score, max_score, qualified, created_at
-       FROM exam_mock_attempts
-       WHERE track_id = ?
-       ORDER BY created_at DESC`
-    )
-    .all(track.id) as MockAttemptRow[];
+  const mockAttempts = await db.query<MockAttemptRow>(
+    `SELECT id, stage_id, raw_score, scaled_score, max_score, qualified, created_at
+     FROM exam_mock_attempts
+     WHERE track_id = ?
+     ORDER BY created_at DESC`,
+    [track.id]
+  );
 
-  const attemptWindows = db
-    .prepare(
-      `SELECT aw.stage_id, aw.exam_date
-       FROM attempt_windows aw
-       JOIN exam_stages es ON es.id = aw.stage_id
-       WHERE es.track_id = ? AND aw.exam_date IS NOT NULL
-       ORDER BY aw.order_index ASC`
-    )
-    .all(track.id) as Array<{ stage_id: string; exam_date: string }>;
+  const attemptWindows = await db.query<{ stage_id: string; exam_date: string }>(
+    `SELECT aw.stage_id, aw.exam_date
+     FROM attempt_windows aw
+     JOIN exam_stages es ON es.id = aw.stage_id
+     WHERE es.track_id = ? AND aw.exam_date IS NOT NULL
+     ORDER BY aw.order_index ASC`,
+    [track.id]
+  );
 
   const earliestWindowDateByStage = new Map<string, string>();
   for (const w of attemptWindows) {
@@ -842,10 +834,10 @@ export function computeCutoffRoiSummary(
   };
 }
 
-function hydrateCadenceBlockRows(
-  db: Database.Database,
+async function hydrateCadenceBlockRows(
+  db: DbClient,
   rows: CadenceBlockRow[]
-): CadenceBlock[] {
+): Promise<CadenceBlock[]> {
   const nodeIds = new Set<string>();
   const parsedIdsPerRow = rows.map((r) => {
     const arr = safeParseJson<unknown[]>(r.syllabus_node_ids_json, []);
@@ -858,9 +850,10 @@ function hydrateCadenceBlockRows(
   if (nodeIds.size > 0) {
     const ids = Array.from(nodeIds);
     const ph = ids.map(() => "?").join(",");
-    const nodeRows = db
-      .prepare(`SELECT id, title FROM syllabus_nodes WHERE id IN (${ph})`)
-      .all(...ids) as Array<{ id: string; title: string }>;
+    const nodeRows = await db.query<{ id: string; title: string }>(
+      `SELECT id, title FROM syllabus_nodes WHERE id IN (${ph})`,
+      ids
+    );
     for (const nr of nodeRows) {
       titleById.set(nr.id, nr.title);
     }
@@ -942,17 +935,17 @@ function isGrowingSyllabusNode(
  * daily, weekly, monthly, quarterly, and final_weeks horizons based on
  * weekday/weekend bandwidth and Cut-Off ROI ranking.
  */
-export function generateCadenceBlocks(
+export async function generateCadenceBlocks(
   params: {
     trackId: string;
     horizon?: CadenceHorizon | "all";
     baseDate?: string;
     replacePending?: boolean;
   },
-  dbOverride?: Database.Database
-): CadenceBlock[] {
-  const db = dbOverride ?? getDb();
-  const track = assertTrackRow(db, params.trackId);
+  dbOverride?: DbClient
+): Promise<CadenceBlock[]> {
+  const db = dbOverride ?? (await getDbClient());
+  const track = await assertTrackRow(db, params.trackId);
   const baseDate = normalizeIsoDate(params.baseDate);
   const requestedHorizon = params.horizon ?? "all";
   if (requestedHorizon !== "all" && !VALID_HORIZONS.has(requestedHorizon)) {
@@ -965,36 +958,33 @@ export function generateCadenceBlocks(
   const replacePending = params.replacePending !== false;
 
   // Read weekday/weekend budget from root objective_versions, fallback goal_tracks.daily_minutes
-  const rootObj = db
-    .prepare(
-      `SELECT id, active_version_id
-       FROM objectives
-       WHERE track_id = ? AND parent_objective_id IS NULL
-       ORDER BY created_at ASC
-       LIMIT 1`
-    )
-    .get(track.id) as { id: string; active_version_id: string | null } | undefined;
+  const rootObj = await db.queryOne<{ id: string; active_version_id: string | null }>(
+    `SELECT id, active_version_id
+     FROM objectives
+     WHERE track_id = ? AND parent_objective_id IS NULL
+     ORDER BY created_at ASC
+     LIMIT 1`,
+    [track.id]
+  );
 
-  let bandwidthRow: ObjectiveVersionBandwidthRow | undefined;
+  let bandwidthRow: ObjectiveVersionBandwidthRow | null = null;
   if (rootObj?.active_version_id) {
-    bandwidthRow = db
-      .prepare(
-        `SELECT daily_minutes_weekday, daily_minutes_weekend
-         FROM objective_versions
-         WHERE id = ? LIMIT 1`
-      )
-      .get(rootObj.active_version_id) as ObjectiveVersionBandwidthRow | undefined;
+    bandwidthRow = await db.queryOne<ObjectiveVersionBandwidthRow>(
+      `SELECT daily_minutes_weekday, daily_minutes_weekend
+       FROM objective_versions
+       WHERE id = ? LIMIT 1`,
+      [rootObj.active_version_id]
+    );
   }
   if (!bandwidthRow && rootObj?.id) {
-    bandwidthRow = db
-      .prepare(
-        `SELECT daily_minutes_weekday, daily_minutes_weekend
-         FROM objective_versions
-         WHERE objective_id = ?
-         ORDER BY version_number DESC
-         LIMIT 1`
-      )
-      .get(rootObj.id) as ObjectiveVersionBandwidthRow | undefined;
+    bandwidthRow = await db.queryOne<ObjectiveVersionBandwidthRow>(
+      `SELECT daily_minutes_weekday, daily_minutes_weekend
+       FROM objective_versions
+       WHERE objective_id = ?
+       ORDER BY version_number DESC
+       LIMIT 1`,
+      [rootObj.id]
+    );
   }
 
   const fallbackDaily = Math.max(15, Number(track.daily_minutes) || 120);
@@ -1013,21 +1003,20 @@ export function generateCadenceBlocks(
   const avgDailyBudget = weeklyBudget / 7;
 
   // Determine current_affairs subjects attached to this track
-  const caSubjRows = db
-    .prepare(
-      `SELECT DISTINCT s.id
-       FROM subjects s
-       WHERE s.subject_mode = 'current_affairs'
-         AND (
-           s.id IN (SELECT subject_id FROM track_subjects WHERE track_id = ?)
-           OR s.id IN (SELECT subject_id FROM exam_sections WHERE track_id = ? AND subject_id IS NOT NULL)
-           OR s.id IN (SELECT subject_id FROM syllabus_nodes WHERE track_id = ? AND subject_id IS NOT NULL)
-         )`
-    )
-    .all(track.id, track.id, track.id) as Array<{ id: string }>;
+  const caSubjRows = await db.query<{ id: string }>(
+    `SELECT DISTINCT s.id
+     FROM subjects s
+     WHERE s.subject_mode = 'current_affairs'
+       AND (
+         s.id IN (SELECT subject_id FROM track_subjects WHERE track_id = ?)
+         OR s.id IN (SELECT subject_id FROM exam_sections WHERE track_id = ? AND subject_id IS NOT NULL)
+         OR s.id IN (SELECT subject_id FROM syllabus_nodes WHERE track_id = ? AND subject_id IS NOT NULL)
+       )`,
+    [track.id, track.id, track.id]
+  );
   const caSubjectIds = new Set(caSubjRows.map((r) => r.id));
 
-  const roiSummary = computeCutoffRoiSummary(track.id, { asOfDate: baseDate }, db);
+  const roiSummary = await computeCutoffRoiSummary(track.id, { asOfDate: baseDate }, db);
   const ranked = roiSummary.topRoiNodes;
 
   const growingNodes = ranked.filter((n) => isGrowingSyllabusNode(n, caSubjectIds));
@@ -1059,17 +1048,16 @@ export function generateCadenceBlocks(
   const mockIds = ranked.slice(0, 5).map((n) => n.nodeId);
 
   // Red-sheet / sharpen pool: nodes with existing practice/accuracy metrics or lowest maturity
-  const nodeMetaRows = db
-    .prepare(
-      `SELECT id, accuracy_percent, avg_sec_per_q, maturity_level
-       FROM syllabus_nodes WHERE track_id = ?`
-    )
-    .all(track.id) as Array<{
+  const nodeMetaRows = await db.query<{
     id: string;
     accuracy_percent: number;
     avg_sec_per_q: number;
     maturity_level: number;
-  }>;
+  }>(
+    `SELECT id, accuracy_percent, avg_sec_per_q, maturity_level
+     FROM syllabus_nodes WHERE track_id = ?`,
+    [track.id]
+  );
   const metaMap = new Map(nodeMetaRows.map((r) => [r.id, r]));
   const sharpenCandidates = [...ranked].sort((a, b) => {
     const ma = metaMap.get(a.nodeId);
@@ -1303,26 +1291,26 @@ export function generateCadenceBlocks(
   }
 
   const insertedIds: string[] = [];
-  runInTx(db, () => {
+  await runInTx(db, async (tx) => {
     if (replacePending) {
       if (requestedHorizon === "all") {
-        db.prepare(
-          "DELETE FROM cadence_blocks WHERE track_id = ? AND status = 'pending'"
-        ).run(track.id);
+        await tx.execute(
+          "DELETE FROM cadence_blocks WHERE track_id = ? AND status = 'pending'",
+          [track.id]
+        );
       } else {
-        db.prepare(
-          "DELETE FROM cadence_blocks WHERE track_id = ? AND horizon = ? AND status = 'pending'"
-        ).run(track.id, requestedHorizon);
+        await tx.execute(
+          "DELETE FROM cadence_blocks WHERE track_id = ? AND horizon = ? AND status = 'pending'",
+          [track.id, requestedHorizon]
+        );
       }
     }
 
-    const insertStmt = db.prepare(
-      `INSERT INTO cadence_blocks (
+    const insertSql = `INSERT INTO cadence_blocks (
         id, track_id, objective_id, horizon, block_kind, effort_bucket,
         scheduled_date, planned_minutes, actual_minutes,
         syllabus_node_ids_json, status, yield_delta_json, completed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'pending', ?, NULL)`
-    );
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'pending', ?, NULL)`;
 
     for (const bp of blueprints) {
       const id = newId();
@@ -1334,7 +1322,7 @@ export function generateCadenceBlocks(
         dailyWeekday,
         dailyWeekend,
       };
-      insertStmt.run(
+      await tx.execute(insertSql, [
         id,
         track.id,
         rootObj?.id ?? null,
@@ -1344,8 +1332,8 @@ export function generateCadenceBlocks(
         bp.scheduledDate,
         bp.plannedMinutes,
         JSON.stringify(bp.nodeIds),
-        JSON.stringify(yieldMeta)
-      );
+        JSON.stringify(yieldMeta),
+      ]);
     }
   });
 
@@ -1359,13 +1347,13 @@ export function generateCadenceBlocks(
 /**
  * Lists cadence blocks for a track, optionally auto-generating them if empty.
  */
-export function listTrackCadenceBlocks(
+export async function listTrackCadenceBlocks(
   trackId: string,
   opts?: { horizon?: CadenceHorizon | "all"; autoGenerateIfEmpty?: boolean },
-  dbOverride?: Database.Database
-): CadenceBlock[] {
-  const db = dbOverride ?? getDb();
-  const track = assertTrackRow(db, trackId);
+  dbOverride?: DbClient
+): Promise<CadenceBlock[]> {
+  const db = dbOverride ?? (await getDbClient());
+  const track = await assertTrackRow(db, trackId);
   const horizon = opts?.horizon ?? "all";
   if (horizon !== "all" && !VALID_HORIZONS.has(horizon)) {
     throw new CutoffRoiError(
@@ -1375,41 +1363,35 @@ export function listTrackCadenceBlocks(
     );
   }
 
-  let rows = (
+  let rows =
     horizon === "all"
-      ? db
-          .prepare(
-            "SELECT * FROM cadence_blocks WHERE track_id = ? ORDER BY scheduled_date ASC"
-          )
-          .all(track.id)
-      : db
-          .prepare(
-            "SELECT * FROM cadence_blocks WHERE track_id = ? AND horizon = ? ORDER BY scheduled_date ASC"
-          )
-          .all(track.id, horizon)
-  ) as CadenceBlockRow[];
+      ? await db.query<CadenceBlockRow>(
+          "SELECT * FROM cadence_blocks WHERE track_id = ? ORDER BY scheduled_date ASC",
+          [track.id]
+        )
+      : await db.query<CadenceBlockRow>(
+          "SELECT * FROM cadence_blocks WHERE track_id = ? AND horizon = ? ORDER BY scheduled_date ASC",
+          [track.id, horizon]
+        );
 
   if (rows.length === 0 && opts?.autoGenerateIfEmpty) {
-    generateCadenceBlocks(
+    await generateCadenceBlocks(
       { trackId: track.id, horizon, replacePending: false },
       db
     );
-    rows = (
+    rows =
       horizon === "all"
-        ? db
-            .prepare(
-              "SELECT * FROM cadence_blocks WHERE track_id = ? ORDER BY scheduled_date ASC"
-            )
-            .all(track.id)
-        : db
-            .prepare(
-              "SELECT * FROM cadence_blocks WHERE track_id = ? AND horizon = ? ORDER BY scheduled_date ASC"
-            )
-            .all(track.id, horizon)
-    ) as CadenceBlockRow[];
+        ? await db.query<CadenceBlockRow>(
+            "SELECT * FROM cadence_blocks WHERE track_id = ? ORDER BY scheduled_date ASC",
+            [track.id]
+          )
+        : await db.query<CadenceBlockRow>(
+            "SELECT * FROM cadence_blocks WHERE track_id = ? AND horizon = ? ORDER BY scheduled_date ASC",
+            [track.id, horizon]
+          );
   }
 
-  const hydrated = hydrateCadenceBlockRows(db, rows);
+  const hydrated = await hydrateCadenceBlockRows(db, rows);
   hydrated.sort((a, b) => {
     if (a.scheduled_date !== b.scheduled_date) {
       return a.scheduled_date.localeCompare(b.scheduled_date);
@@ -1425,15 +1407,15 @@ export function listTrackCadenceBlocks(
 /**
  * Updates a cadence block's execution status and actual minutes logged.
  */
-export function updateCadenceBlockStatus(
+export async function updateCadenceBlockStatus(
   trackId: string,
   blockId: string,
   status: CadenceBlockStatus,
   actualMinutes?: number,
-  dbOverride?: Database.Database
-): CadenceBlock {
-  const db = dbOverride ?? getDb();
-  const track = assertTrackRow(db, trackId);
+  dbOverride?: DbClient
+): Promise<CadenceBlock> {
+  const db = dbOverride ?? (await getDbClient());
+  const track = await assertTrackRow(db, trackId);
   const cleanBlockId = (blockId || "").trim();
   if (!cleanBlockId) {
     throw new CutoffRoiError("blockId is required.", 400, "MISSING_BLOCK_ID");
@@ -1446,9 +1428,10 @@ export function updateCadenceBlockStatus(
     );
   }
 
-  const existing = db
-    .prepare("SELECT * FROM cadence_blocks WHERE id = ? AND track_id = ? LIMIT 1")
-    .get(cleanBlockId, track.id) as CadenceBlockRow | undefined;
+  const existing = await db.queryOne<CadenceBlockRow>(
+    "SELECT * FROM cadence_blocks WHERE id = ? AND track_id = ? LIMIT 1",
+    [cleanBlockId, track.id]
+  );
   if (!existing) {
     throw new CutoffRoiError(
       "Cadence block not found for this track.",
@@ -1475,57 +1458,55 @@ export function updateCadenceBlockStatus(
   const completedAt =
     status === "completed" ? existing.completed_at ?? nowIso() : null;
 
-  db.prepare(
+  await db.execute(
     `UPDATE cadence_blocks
      SET status = ?, actual_minutes = ?, completed_at = ?
-     WHERE id = ? AND track_id = ?`
-  ).run(status, nextActual, completedAt, cleanBlockId, track.id);
+     WHERE id = ? AND track_id = ?`,
+    [status, nextActual, completedAt, cleanBlockId, track.id]
+  );
 
-  const updated = db
-    .prepare("SELECT * FROM cadence_blocks WHERE id = ? LIMIT 1")
-    .get(cleanBlockId) as CadenceBlockRow;
-  return hydrateCadenceBlockRows(db, [updated])[0];
+  const updated = (await db.queryOne<CadenceBlockRow>(
+    "SELECT * FROM cadence_blocks WHERE id = ? LIMIT 1",
+    [cleanBlockId]
+  ))!;
+  return (await hydrateCadenceBlockRows(db, [updated]))[0];
 }
 
 /**
  * Rolls overdue incomplete daily blocks (`scheduled_date < asOfDate`) to `'rolled_over'`
  * and schedules condensed catch-up pending blocks on `asOfDate`.
  */
-export function rolloverIncompleteDailyBlocks(
+export async function rolloverIncompleteDailyBlocks(
   trackId: string,
   asOfDate?: string,
-  dbOverride?: Database.Database
-): { rolledOverCount: number; blocks: CadenceBlock[] } {
-  const db = dbOverride ?? getDb();
-  const track = assertTrackRow(db, trackId);
+  dbOverride?: DbClient
+): Promise<{ rolledOverCount: number; blocks: CadenceBlock[] }> {
+  const db = dbOverride ?? (await getDbClient());
+  const track = await assertTrackRow(db, trackId);
   const todayIso = normalizeIsoDate(asOfDate);
 
-  const overdueRows = db
-    .prepare(
-      `SELECT * FROM cadence_blocks
-       WHERE track_id = ?
-         AND horizon = 'daily'
-         AND status IN ('pending', 'in_progress')
-         AND scheduled_date < ?
-       ORDER BY scheduled_date ASC`
-    )
-    .all(track.id, todayIso) as CadenceBlockRow[];
+  const overdueRows = await db.query<CadenceBlockRow>(
+    `SELECT * FROM cadence_blocks
+     WHERE track_id = ?
+       AND horizon = 'daily'
+       AND status IN ('pending', 'in_progress')
+       AND scheduled_date < ?
+     ORDER BY scheduled_date ASC`,
+    [track.id, todayIso]
+  );
 
   if (overdueRows.length > 0) {
-    runInTx(db, () => {
-      const markRolled = db.prepare(
-        "UPDATE cadence_blocks SET status = 'rolled_over' WHERE id = ?"
-      );
-      const insertCatchup = db.prepare(
-        `INSERT INTO cadence_blocks (
+    await runInTx(db, async (tx) => {
+      const markRolledSql =
+        "UPDATE cadence_blocks SET status = 'rolled_over' WHERE id = ?";
+      const insertCatchupSql = `INSERT INTO cadence_blocks (
           id, track_id, objective_id, horizon, block_kind, effort_bucket,
           scheduled_date, planned_minutes, actual_minutes,
           syllabus_node_ids_json, status, yield_delta_json, completed_at
-        ) VALUES (?, ?, ?, 'daily', ?, ?, ?, ?, 0, ?, 'pending', ?, NULL)`
-      );
+        ) VALUES (?, ?, ?, 'daily', ?, ?, ?, ?, 0, ?, 'pending', ?, NULL)`;
 
       for (const row of overdueRows) {
-        markRolled.run(row.id);
+        await tx.execute(markRolledSql, [row.id]);
         const remainingMinutes = Math.max(
           10,
           Math.round(
@@ -1533,7 +1514,7 @@ export function rolloverIncompleteDailyBlocks(
           )
         );
         const meta = safeParseJson<Record<string, unknown>>(row.yield_delta_json, {});
-        insertCatchup.run(
+        await tx.execute(insertCatchupSql, [
           newId(),
           track.id,
           row.objective_id ?? null,
@@ -1546,14 +1527,14 @@ export function rolloverIncompleteDailyBlocks(
             ...meta,
             rolledOverFromBlockId: row.id,
             rolledOverFromDate: row.scheduled_date,
-          })
-        );
+          }),
+        ]);
       }
     });
   }
 
   return {
     rolledOverCount: overdueRows.length,
-    blocks: listTrackCadenceBlocks(track.id, {}, db),
+    blocks: await listTrackCadenceBlocks(track.id, {}, db),
   };
 }

@@ -1,5 +1,5 @@
-import type Database from "better-sqlite3";
-import { getDb, newId, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
+import { newId, nowIso } from "@/lib/db";
 import type {
   AttemptConfidenceTier,
   ConfidenceAccuracyMatrix,
@@ -206,11 +206,6 @@ function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
   } catch {
     return fallback;
   }
-}
-
-function runInTx<T>(db: Database.Database, fn: () => T): T {
-  if (db.inTransaction) return fn();
-  return db.transaction(fn)();
 }
 
 function emptyOriginBreakdown(): Record<QuestionOriginBadge, number> {
@@ -654,52 +649,51 @@ export function computePaperCraftMetrics(
   };
 }
 
-function assertTrackExists(
-  db: Database.Database,
+async function assertTrackExists(
+  db: DbClient,
   trackId: string
-): GoalTrackRow {
+): Promise<GoalTrackRow> {
   const cleanId = (trackId || "").trim();
   if (!cleanId) {
     throw new PaperCraftError("trackId is required.", 400, "MISSING_TRACK_ID");
   }
-  const track = db
-    .prepare("SELECT id, config_json FROM goal_tracks WHERE id = ? LIMIT 1")
-    .get(cleanId) as GoalTrackRow | undefined;
+  const track = await db.queryOne<GoalTrackRow>(
+    "SELECT id, config_json FROM goal_tracks WHERE id = ? LIMIT 1",
+    [cleanId]
+  );
   if (!track) {
     throw new PaperCraftError("Goal track not found.", 404, "TRACK_NOT_FOUND");
   }
   return track;
 }
 
-function resolveStageScoringAndBenchmark(
-  db: Database.Database,
+async function resolveStageScoringAndBenchmark(
+  db: DbClient,
   track: GoalTrackRow,
   stageId?: string | null
-): {
+): Promise<{
   scoring: { correctMarks: number; wrongPenalty: number; blankPenalty: number };
   benchmarkSecPerQ: number;
   hasSectionRules: boolean;
-} {
+}> {
   let sections = [] as ExamSectionScoringRow[];
   if (stageId) {
-    sections = db
-      .prepare(
-        `SELECT stage_id, question_count, section_duration_minutes, scoring_rules_json, is_optional, is_exempt
-         FROM exam_sections
-         WHERE track_id = ? AND stage_id = ?
-         ORDER BY order_index ASC`
-      )
-      .all(track.id, stageId) as ExamSectionScoringRow[];
+    sections = await db.query<ExamSectionScoringRow>(
+      `SELECT stage_id, question_count, section_duration_minutes, scoring_rules_json, is_optional, is_exempt
+       FROM exam_sections
+       WHERE track_id = ? AND stage_id = ?
+       ORDER BY order_index ASC`,
+      [track.id, stageId]
+    );
   }
   if (sections.length === 0) {
-    sections = db
-      .prepare(
-        `SELECT stage_id, question_count, section_duration_minutes, scoring_rules_json, is_optional, is_exempt
-         FROM exam_sections
-         WHERE track_id = ?
-         ORDER BY order_index ASC`
-      )
-      .all(track.id) as ExamSectionScoringRow[];
+    sections = await db.query<ExamSectionScoringRow>(
+      `SELECT stage_id, question_count, section_duration_minutes, scoring_rules_json, is_optional, is_exempt
+       FROM exam_sections
+       WHERE track_id = ?
+       ORDER BY order_index ASC`,
+      [track.id]
+    );
   }
 
   let correctMarks = 1;
@@ -758,20 +752,14 @@ function resolveStageScoringAndBenchmark(
     benchmarkSecPerQ = round2(totalSec / totalQ);
   } else {
     const stageRow = stageId
-      ? (db
-          .prepare(
-            "SELECT id, duration_minutes FROM exam_stages WHERE id = ? AND track_id = ? LIMIT 1"
-          )
-          .get(stageId, track.id) as
-          | { id: string; duration_minutes: number | null }
-          | undefined)
-      : (db
-          .prepare(
-            "SELECT id, duration_minutes FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC LIMIT 1"
-          )
-          .get(track.id) as
-          | { id: string; duration_minutes: number | null }
-          | undefined);
+      ? ((await db.queryOne<{ id: string; duration_minutes: number | null }>(
+          "SELECT id, duration_minutes FROM exam_stages WHERE id = ? AND track_id = ? LIMIT 1",
+          [stageId, track.id]
+        )) ?? undefined)
+      : ((await db.queryOne<{ id: string; duration_minutes: number | null }>(
+          "SELECT id, duration_minutes FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC LIMIT 1",
+          [track.id]
+        )) ?? undefined);
     if (stageRow?.duration_minutes && stageRow.duration_minutes > 0) {
       const stageQ = candidateSections
         .filter((s) => s.stage_id === stageRow.id)
@@ -805,8 +793,8 @@ function resolveStageScoringAndBenchmark(
   };
 }
 
-function hydrateRow(
-  db: Database.Database,
+async function hydrateRow(
+  db: DbClient,
   track: GoalTrackRow,
   row: RawPaperCraftRow,
   overrides?: {
@@ -815,7 +803,7 @@ function hydrateRow(
     originBreakdown?: Record<QuestionOriginBadge, number>;
     advisories?: string[];
   }
-): PaperCraftTelemetry {
+): Promise<PaperCraftTelemetry> {
   const pass1Seconds = clampNonNegInt(row.pass1_seconds);
   const pass2Seconds = clampNonNegInt(row.pass2_seconds);
   const pass3Seconds = clampNonNegInt(row.pass3_seconds);
@@ -846,7 +834,7 @@ function hydrateRow(
       ? round2(Number(row.exam_benchmark_sec_per_q))
       : 60;
 
-  const { scoring, hasSectionRules } = resolveStageScoringAndBenchmark(
+  const { scoring, hasSectionRules } = await resolveStageScoringAndBenchmark(
     db,
     track,
     row.stage_id
@@ -1033,21 +1021,20 @@ function buildResponsesFromDirectCounts(
  * Computes and persists a paper-craft execution session in `paper_craft_sessions`,
  * returning the hydrated `PaperCraftTelemetry` payload.
  */
-export function recordPaperCraftSession(
+export async function recordPaperCraftSession(
   params: RecordPaperCraftSessionParams,
-  dbOverride?: Database.Database
-): PaperCraftTelemetry {
-  const db = dbOverride ?? getDb();
-  const track = assertTrackExists(db, params.trackId);
+  dbOverride?: DbClient
+): Promise<PaperCraftTelemetry> {
+  const db = dbOverride ?? (await getDbClient());
+  const track = await assertTrackExists(db, params.trackId);
 
   const stageId = params.stageId?.trim() || null;
   let stageTitle: string | null = null;
   if (stageId) {
-    const stageRow = db
-      .prepare(
-        "SELECT id, title FROM exam_stages WHERE id = ? AND track_id = ? LIMIT 1"
-      )
-      .get(stageId, track.id) as { id: string; title: string } | undefined;
+    const stageRow = await db.queryOne<{ id: string; title: string }>(
+      "SELECT id, title FROM exam_stages WHERE id = ? AND track_id = ? LIMIT 1",
+      [stageId, track.id]
+    );
     if (!stageRow) {
       throw new PaperCraftError(
         "Exam stage not found on this track.",
@@ -1058,7 +1045,7 @@ export function recordPaperCraftSession(
     stageTitle = stageRow.title;
   }
 
-  const resolved = resolveStageScoringAndBenchmark(db, track, stageId);
+  const resolved = await resolveStageScoringAndBenchmark(db, track, stageId);
   const effectiveScoring = {
     correctMarks: Number.isFinite(Number(params.stageScoring?.correctMarks))
       ? Math.max(0, Number(params.stageScoring?.correctMarks))
@@ -1162,8 +1149,8 @@ export function recordPaperCraftSession(
   const createdAt = nowIso();
   const mockAttemptId = params.mockAttemptId?.trim() || null;
 
-  runInTx(db, () => {
-    db.prepare(
+  await db.transaction(async (tx) => {
+    await tx.execute(
       `INSERT INTO paper_craft_sessions (
         id, track_id, stage_id, mock_attempt_id,
         pass1_seconds, pass2_seconds, pass3_seconds,
@@ -1173,41 +1160,49 @@ export function recordPaperCraftSession(
         blank_count, blank_penalty_marks_lost, negative_marks_lost,
         ev_delta_fifty_fifty, dangerous_misconceptions_count,
         avg_sec_per_q, exam_benchmark_sec_per_q, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      track.id,
-      stageId,
-      mockAttemptId,
-      computed.pass1_seconds,
-      computed.pass2_seconds,
-      computed.pass3_seconds,
-      computed.sure_shot_count,
-      computed.sure_shot_correct,
-      computed.fifty_fifty_count,
-      computed.fifty_fifty_correct,
-      computed.wild_guess_count,
-      computed.wild_guess_correct,
-      computed.blank_count,
-      blankPenaltyMarksLost,
-      negativeMarksLost,
-      evDeltaFiftyFifty,
-      dangerousMisconceptionsCount,
-      avgSecPerQ,
-      examBenchmarkSecPerQ,
-      createdAt
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        track.id,
+        stageId,
+        mockAttemptId,
+        computed.pass1_seconds,
+        computed.pass2_seconds,
+        computed.pass3_seconds,
+        computed.sure_shot_count,
+        computed.sure_shot_correct,
+        computed.fifty_fifty_count,
+        computed.fifty_fifty_correct,
+        computed.wild_guess_count,
+        computed.wild_guess_correct,
+        computed.blank_count,
+        blankPenaltyMarksLost,
+        negativeMarksLost,
+        evDeltaFiftyFifty,
+        dangerousMisconceptionsCount,
+        avgSecPerQ,
+        examBenchmarkSecPerQ,
+        createdAt,
+      ]
     );
   });
 
-  const inserted = db
-    .prepare(
-      `SELECT pcs.*, es.title AS stage_title
-       FROM paper_craft_sessions pcs
-       LEFT JOIN exam_stages es ON es.id = pcs.stage_id
-       WHERE pcs.id = ?
-       LIMIT 1`
-    )
-    .get(id) as RawPaperCraftRow;
+  const inserted = await db.queryOne<RawPaperCraftRow>(
+    `SELECT pcs.*, es.title AS stage_title
+     FROM paper_craft_sessions pcs
+     LEFT JOIN exam_stages es ON es.id = pcs.stage_id
+     WHERE pcs.id = ?
+     LIMIT 1`,
+    [id]
+  );
+
+  if (!inserted) {
+    throw new PaperCraftError(
+      "Failed to retrieve recorded Paper-Craft session.",
+      500,
+      "PERSISTENCE_ERROR"
+    );
+  }
 
   if (stageTitle && !inserted.stage_title) {
     inserted.stage_title = stageTitle;
@@ -1225,31 +1220,34 @@ export function recordPaperCraftSession(
  * Lists all recorded Paper-Craft execution sessions for a track along with
  * track-level cumulative EV, misconception, blank penalty, and pacing summaries.
  */
-export function listTrackPaperCraftSessions(
+export async function listTrackPaperCraftSessions(
   trackId: string,
-  dbOverride?: Database.Database
-): {
+  dbOverride?: DbClient
+): Promise<{
   sessions: PaperCraftTelemetry[];
   summary: TrackPaperCraftSummary;
-} {
-  const db = dbOverride ?? getDb();
-  const track = assertTrackExists(db, trackId);
+}> {
+  const db = dbOverride ?? (await getDbClient());
+  const track = await assertTrackExists(db, trackId);
+  const tieBreaker = db.dialect === "sqlite" ? "pcs.rowid" : "pcs.id";
 
-  const rows = db
-    .prepare(
-      `SELECT pcs.*, es.title AS stage_title
-       FROM paper_craft_sessions pcs
-       LEFT JOIN exam_stages es ON es.id = pcs.stage_id
-       WHERE pcs.track_id = ?
-       ORDER BY pcs.created_at DESC, pcs.rowid DESC`
-    )
-    .all(track.id) as RawPaperCraftRow[];
+  const rows = await db.query<RawPaperCraftRow>(
+    `SELECT pcs.*, es.title AS stage_title
+     FROM paper_craft_sessions pcs
+     LEFT JOIN exam_stages es ON es.id = pcs.stage_id
+     WHERE pcs.track_id = ?
+     ORDER BY pcs.created_at DESC, ${tieBreaker} DESC`,
+    [track.id]
+  );
 
-  const sessions = rows.map((row) => hydrateRow(db, track, row));
+  const sessions: PaperCraftTelemetry[] = [];
+  for (const row of rows) {
+    sessions.push(await hydrateRow(db, track, row));
+  }
   const totalSessions = sessions.length;
 
   if (totalSessions === 0) {
-    const resolved = resolveStageScoringAndBenchmark(db, track, null);
+    const resolved = await resolveStageScoringAndBenchmark(db, track, null);
     return {
       sessions: [],
       summary: {

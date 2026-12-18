@@ -19,9 +19,9 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertObjectiveOwnership(id, scope);
-      const objective = getObjectiveWithMetrics(id);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertObjectiveOwnership(id, scope);
+      const objective = await getObjectiveWithMetrics(id);
       if (!objective) {
         return NextResponse.json(
           { error: "Objective not found." },
@@ -42,7 +42,7 @@ export async function PATCH(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertObjectiveOwnership(id, scope);
+      await assertObjectiveOwnership(id, scope);
       const body = (await req.json()) as {
       title?: unknown;
       description?: unknown;
@@ -69,7 +69,7 @@ export async function PATCH(
       );
     }
 
-    const objective = updateObjective(id, {
+    const objective = await updateObjective(id, {
       title: body.title !== undefined ? (body.title as string) : undefined,
       description:
         body.description !== undefined
@@ -123,9 +123,9 @@ export async function DELETE(
 ) {
   try {
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertObjectiveOwnership(id, scope);
-      const ok = deleteObjective(id);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertObjectiveOwnership(id, scope);
+      const ok = await deleteObjective(id);
       if (!ok) {
         return NextResponse.json(
           { error: "Objective not found." },

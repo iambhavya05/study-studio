@@ -67,7 +67,7 @@ export async function POST(
   try {
     const user = await requireUser(req);
     const { id: subjectId } = await context.params;
-    const subject = getSubject(subjectId, getDbUserScope(user.id));
+    const subject = await getSubject(subjectId, getDbUserScope(user.id));
     if (!subject) {
       return NextResponse.json(
         { error: "Subject not found.", code: "NOT_FOUND" },

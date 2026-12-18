@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { getDb, MEDIA_DIR, newId, nowIso } from "@/lib/db";
+import { MEDIA_DIR, newId, nowIso } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import type { MediaAsset, MediaOriginType } from "@/types/study-studio-v5";
 
 export const VALID_MEDIA_ORIGIN_TYPES = new Set<MediaOriginType>([
@@ -365,7 +366,9 @@ export interface SaveMediaAssetInput {
   isIsolatedTransparent?: boolean;
 }
 
-export function saveMediaAssetBuffer(input: SaveMediaAssetInput): MediaAsset {
+export async function saveMediaAssetBuffer(
+  input: SaveMediaAssetInput
+): Promise<MediaAsset> {
   const subjectId = (input.subjectId || "").trim();
   if (!subjectId) {
     throw new Error("subjectId is required to save a media asset.");
@@ -429,32 +432,33 @@ export function saveMediaAssetBuffer(input: SaveMediaAssetInput): MediaAsset {
   fs.writeFileSync(absPath, input.buffer);
 
   try {
-    const db = getDb();
-    db.prepare(
+    const db = await getDbClient();
+    await db.execute(
       `INSERT INTO media_assets (
         id, subject_id, material_id, chunk_id, origin_type,
         page_number, bbox_json, caption, alt_text, file_path,
         mime_type, width, height, source_url, parent_asset_id,
         is_isolated_transparent, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      assetId,
-      subjectId,
-      materialId,
-      chunkId,
-      input.originType,
-      pageNumber,
-      bboxJson,
-      caption,
-      altText,
-      relFilePath,
-      mimeType,
-      width,
-      height,
-      sourceUrl,
-      parentAssetId,
-      isIsolatedInt,
-      createdAt
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        assetId,
+        subjectId,
+        materialId,
+        chunkId,
+        input.originType,
+        pageNumber,
+        bboxJson,
+        caption,
+        altText,
+        relFilePath,
+        mimeType,
+        width,
+        height,
+        sourceUrl,
+        parentAssetId,
+        isIsolatedInt,
+        createdAt,
+      ]
     );
   } catch (err) {
     fs.rmSync(absPath, { force: true });
@@ -483,15 +487,15 @@ export function saveMediaAssetBuffer(input: SaveMediaAssetInput): MediaAsset {
   };
 }
 
-export function listMediaAssetsBySubject(
+export async function listMediaAssetsBySubject(
   subjectId: string,
   filter?: {
     materialId?: string;
     chunkId?: string;
     originType?: MediaOriginType;
   }
-): MediaAsset[] {
-  const db = getDb();
+): Promise<MediaAsset[]> {
+  const db = await getDbClient();
   const clauses: string[] = ["subject_id = ?"];
   const params: unknown[] = [subjectId];
 
@@ -508,33 +512,36 @@ export function listMediaAssetsBySubject(
     params.push(filter.originType);
   }
 
-  const rows = db
-    .prepare(
-      `SELECT * FROM media_assets
-       WHERE ${clauses.join(" AND ")}
-       ORDER BY created_at DESC, COALESCE(page_number, 0) ASC, rowid DESC`
-    )
-    .all(...params) as MediaAssetRow[];
+  const tieBreaker = db.dialect === "postgres" ? "id" : "rowid";
+  const rows = await db.query<MediaAssetRow>(
+    `SELECT * FROM media_assets
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY created_at DESC, COALESCE(page_number, 0) ASC, ${tieBreaker} DESC`,
+    params
+  );
 
   return rows.map(mapMediaAssetRow);
 }
 
-export function getMediaAsset(id: string): MediaAsset | null {
-  const row = getDb()
-    .prepare("SELECT * FROM media_assets WHERE id = ?")
-    .get(id) as MediaAssetRow | undefined;
+export async function getMediaAsset(id: string): Promise<MediaAsset | null> {
+  const db = await getDbClient();
+  const row =
+    (await db.queryOne<MediaAssetRow>(
+      "SELECT * FROM media_assets WHERE id = ?",
+      [id]
+    )) ?? undefined;
   return row ? mapMediaAssetRow(row) : null;
 }
 
-export function updateMediaAsset(
+export async function updateMediaAsset(
   id: string,
   patch: {
     caption?: string;
     alt_text?: string;
     chunk_id?: string | null;
   }
-): MediaAsset | null {
-  const existing = getMediaAsset(id);
+): Promise<MediaAsset | null> {
+  const existing = await getMediaAsset(id);
   if (!existing) return null;
 
   const nextCaption =
@@ -552,25 +559,27 @@ export function updateMediaAsset(
         : null
       : existing.chunk_id;
 
-  getDb()
-    .prepare(
-      `UPDATE media_assets
-       SET caption = ?, alt_text = ?, chunk_id = ?
-       WHERE id = ?`
-    )
-    .run(nextCaption, nextAltText, nextChunkId, id);
+  const db = await getDbClient();
+  await db.execute(
+    `UPDATE media_assets
+     SET caption = ?, alt_text = ?, chunk_id = ?
+     WHERE id = ?`,
+    [nextCaption, nextAltText, nextChunkId, id]
+  );
 
   return getMediaAsset(id);
 }
 
-export function deleteMediaAsset(id: string): boolean {
-  const db = getDb();
-  const row = db
-    .prepare("SELECT id, file_path FROM media_assets WHERE id = ?")
-    .get(id) as { id: string; file_path: string } | undefined;
+export async function deleteMediaAsset(id: string): Promise<boolean> {
+  const db = await getDbClient();
+  const row =
+    (await db.queryOne<{ id: string; file_path: string }>(
+      "SELECT id, file_path FROM media_assets WHERE id = ?",
+      [id]
+    )) ?? undefined;
   if (!row) return false;
 
-  const res = db.prepare("DELETE FROM media_assets WHERE id = ?").run(id);
+  const res = await db.execute("DELETE FROM media_assets WHERE id = ?", [id]);
   if (res.changes > 0) {
     const absPath = resolveSafeMediaPath(row.file_path);
     if (absPath) {
@@ -581,17 +590,21 @@ export function deleteMediaAsset(id: string): boolean {
   return false;
 }
 
-export function deleteMediaAssetsByMaterial(materialId: string): number {
-  const db = getDb();
-  const rows = db
-    .prepare("SELECT id, file_path FROM media_assets WHERE material_id = ?")
-    .all(materialId) as { id: string; file_path: string }[];
+export async function deleteMediaAssetsByMaterial(
+  materialId: string
+): Promise<number> {
+  const db = await getDbClient();
+  const rows = await db.query<{ id: string; file_path: string }>(
+    "SELECT id, file_path FROM media_assets WHERE material_id = ?",
+    [materialId]
+  );
 
   if (rows.length === 0) return 0;
 
-  const res = db
-    .prepare("DELETE FROM media_assets WHERE material_id = ?")
-    .run(materialId);
+  const res = await db.execute(
+    "DELETE FROM media_assets WHERE material_id = ?",
+    [materialId]
+  );
 
   for (const row of rows) {
     const absPath = resolveSafeMediaPath(row.file_path);

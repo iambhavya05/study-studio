@@ -20,8 +20,8 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withSubjectAccess(req, id, ({ subject }) => {
-      const objectives = listObjectivesWithMetrics(id);
+    return await withSubjectAccess(req, id, async ({ subject }) => {
+      const objectives = await listObjectivesWithMetrics(id);
       return NextResponse.json({
         objectives,
         activeObjectiveId: subject.active_objective_id ?? null,
@@ -65,7 +65,7 @@ export async function POST(
       );
     }
 
-    const objective = createObjective({
+    const objective = await createObjective({
       subject_id: subjectId,
       title: body.title,
       description:
@@ -119,7 +119,7 @@ export async function PATCH(
         );
       }
 
-      const objectives = reorderObjectives(
+      const objectives = await reorderObjectives(
         subjectId,
         body.orderedIds as string[]
       );

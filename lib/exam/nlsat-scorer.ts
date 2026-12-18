@@ -1,4 +1,3 @@
-import type Database from "better-sqlite3";
 import {
   createEmptyCard,
   fsrs,
@@ -12,7 +11,8 @@ import {
   completeStructuredJson,
   hasConfiguredApiKey,
 } from "@/lib/ai/provider";
-import { getDb, LOCAL_GUEST_USER_ID, newId, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
+import { LOCAL_GUEST_USER_ID, newId, nowIso } from "@/lib/db";
 import type {
   ConfidenceLevel,
   ErrorCategory,
@@ -598,7 +598,7 @@ export async function gradeNlsatPartB(input: {
   examName?: string;
 }): Promise<NlsatPartBItemResult[]> {
   const results: NlsatPartBItemResult[] = [];
-  const hasKey = hasConfiguredApiKey();
+  const hasKey = await hasConfiguredApiKey();
 
   for (const sub of input.submissions) {
     const template = resolveTemplateForSubmission(input.templates, sub);
@@ -823,23 +823,26 @@ function rowToFsrsCard(row: FsrsDbRow | undefined, now: Date): Card {
  * Atomically updates `node_mastery_fsrs` using `ts-fsrs`.
  * Checks node existence first to avoid FK issues if invoked on non-persisted test objects.
  */
-export function updateNodeMasteryWithFsrs(input: {
+export async function updateNodeMasteryWithFsrs(input: {
   nodeId: string;
   isCorrect: boolean;
   confidenceLevel?: ConfidenceLevel | null;
   forceExamReady?: boolean;
   forceShaky?: boolean;
-  db?: Database.Database;
-}): FSRSRecord | null {
-  const db = input.db ?? getDb();
-  const nodeExists = db
-    .prepare("SELECT 1 FROM learning_nodes WHERE id = ?")
-    .get(input.nodeId);
+  db?: DbClient;
+}): Promise<FSRSRecord | null> {
+  const db = input.db ?? (await getDbClient());
+  const nodeExists = await db.queryOne(
+    "SELECT 1 FROM learning_nodes WHERE id = ?",
+    [input.nodeId]
+  );
   if (!nodeExists) return null;
 
-  const existing = db
-    .prepare("SELECT * FROM node_mastery_fsrs WHERE node_id = ?")
-    .get(input.nodeId) as FsrsDbRow | undefined;
+  const existing =
+    (await db.queryOne<FsrsDbRow>(
+      "SELECT * FROM node_mastery_fsrs WHERE node_id = ?",
+      [input.nodeId]
+    )) ?? undefined;
 
   const now = new Date();
   const nowStr = now.toISOString();
@@ -879,7 +882,7 @@ export function updateNodeMasteryWithFsrs(input: {
   const lapses = Number(nextCard.lapses) || existing?.lapses || 0;
   const evidenceCount = (existing?.evidence_count ?? 0) + 1;
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO node_mastery_fsrs (
        node_id, state, stability, difficulty, elapsed_days, scheduled_days,
        reps, lapses, last_review_at, next_review_at, evidence_count
@@ -894,19 +897,20 @@ export function updateNodeMasteryWithFsrs(input: {
        lapses = excluded.lapses,
        last_review_at = excluded.last_review_at,
        next_review_at = excluded.next_review_at,
-       evidence_count = excluded.evidence_count`
-  ).run(
-    input.nodeId,
-    nextState,
-    stability,
-    difficulty,
-    elapsedDays,
-    scheduledDays,
-    reps,
-    lapses,
-    nowStr,
-    nextReviewAt,
-    evidenceCount
+       evidence_count = excluded.evidence_count`,
+    [
+      input.nodeId,
+      nextState,
+      stability,
+      difficulty,
+      elapsedDays,
+      scheduledDays,
+      reps,
+      lapses,
+      nowStr,
+      nextReviewAt,
+      evidenceCount,
+    ]
   );
 
   return {
@@ -997,26 +1001,27 @@ export function hydrateExamProfileRow(row: RawExamProfileRow): {
   };
 }
 
-export function resolveExamProfileFromDb(examProfileId?: string | null): {
+export async function resolveExamProfileFromDb(
+  examProfileId?: string | null
+): Promise<{
   profile: ExamProfile;
   config: ExamConfig;
-} | null {
-  const db = getDb();
+} | null> {
+  const db = await getDbClient();
   let row: RawExamProfileRow | undefined;
   if (examProfileId && examProfileId.trim()) {
-    row = db
-      .prepare("SELECT * FROM exam_profiles WHERE id = ? OR slug = ? LIMIT 1")
-      .get(examProfileId.trim(), examProfileId.trim()) as
-      | RawExamProfileRow
-      | undefined;
+    row =
+      (await db.queryOne<RawExamProfileRow>(
+        "SELECT * FROM exam_profiles WHERE id = ? OR slug = ? LIMIT 1",
+        [examProfileId.trim(), examProfileId.trim()]
+      )) ?? undefined;
   } else {
-    row = db
-      .prepare(
+    row =
+      (await db.queryOne<RawExamProfileRow>(
         `SELECT * FROM exam_profiles
          ORDER BY CASE WHEN status = 'verified' THEN 0 ELSE 1 END, updated_at DESC
          LIMIT 1`
-      )
-      .get() as RawExamProfileRow | undefined;
+      )) ?? undefined;
   }
 
   if (!row) return null;
@@ -1026,14 +1031,14 @@ export function resolveExamProfileFromDb(examProfileId?: string | null): {
 /**
  * Guarantees valid `subjects`, `sources`, `chunks`, and `goal_tracks` anchor IDs
  * so inserts into `evaluations`, `evaluation_questions`, and `exam_mock_attempts`
- * always satisfy SQLite `FOREIGN KEY` constraints even before user material ingestion.
+ * always satisfy `FOREIGN KEY` constraints even before user material ingestion.
  */
-export function ensureExamFkAnchors(input: {
+export async function ensureExamFkAnchors(input: {
   examProfile: ExamProfile;
   preferredNodeIds?: string[];
-  db?: Database.Database;
-}): { subjectId: string; chunkId: string; trackId: string } {
-  const db = input.db ?? getDb();
+  db?: DbClient;
+}): Promise<{ subjectId: string; chunkId: string; trackId: string }> {
+  const db = input.db ?? (await getDbClient());
   const ts = nowIso();
   const profileId = input.examProfile.id;
 
@@ -1042,18 +1047,15 @@ export function ensureExamFkAnchors(input: {
 
   if (input.preferredNodeIds && input.preferredNodeIds.length > 0) {
     const ph = input.preferredNodeIds.map(() => "?").join(",");
-    const linked = db
-      .prepare(
-        `SELECT c.id AS chunk_id, c.subject_id
-         FROM node_chunk_links ncl
-         JOIN chunks c ON c.id = ncl.chunk_id
-         WHERE ncl.node_id IN (${ph})
-         ORDER BY ncl.relevance_score DESC
-         LIMIT 1`
-      )
-      .get(...input.preferredNodeIds) as
-      | { chunk_id: string; subject_id: string }
-      | undefined;
+    const linked = await db.queryOne<{ chunk_id: string; subject_id: string }>(
+      `SELECT c.id AS chunk_id, c.subject_id
+       FROM node_chunk_links ncl
+       JOIN chunks c ON c.id = ncl.chunk_id
+       WHERE ncl.node_id IN (${ph})
+       ORDER BY ncl.relevance_score DESC
+       LIMIT 1`,
+      input.preferredNodeIds
+    );
     if (linked) {
       chunkId = linked.chunk_id;
       subjectId = linked.subject_id;
@@ -1065,58 +1067,64 @@ export function ensureExamFkAnchors(input: {
     const anchorSourceId = `exam-src-${profileId}`;
     const anchorChunkId = `exam-chunk-${profileId}`;
 
-    const existingSubj = db
-      .prepare("SELECT id FROM subjects WHERE id = ?")
-      .get(anchorSubjectId) as { id: string } | undefined;
+    const existingSubj = await db.queryOne<{ id: string }>(
+      "SELECT id FROM subjects WHERE id = ?",
+      [anchorSubjectId]
+    );
 
     if (!existingSubj) {
-      db.prepare(
+      await db.execute(
         `INSERT OR IGNORE INTO subjects (
            id, user_id, title, objective, domain_category, subject_mode,
            created_at, updated_at
-         ) VALUES (?, NULL, ?, ?, 'legal', 'standard', ?, ?)`
-      ).run(
-        anchorSubjectId,
-        `${input.examProfile.name} — Exam Bank`,
-        `Diagnostic & mock assessments for ${input.examProfile.name}`,
-        ts,
-        ts
+         ) VALUES (?, NULL, ?, ?, 'legal', 'standard', ?, ?)`,
+        [
+          anchorSubjectId,
+          `${input.examProfile.name} — Exam Bank`,
+          `Diagnostic & mock assessments for ${input.examProfile.name}`,
+          ts,
+          ts,
+        ]
       );
     }
 
-    const existingSrc = db
-      .prepare("SELECT id FROM sources WHERE id = ?")
-      .get(anchorSourceId) as { id: string } | undefined;
+    const existingSrc = await db.queryOne<{ id: string }>(
+      "SELECT id FROM sources WHERE id = ?",
+      [anchorSourceId]
+    );
     if (!existingSrc) {
-      db.prepare(
+      await db.execute(
         `INSERT OR IGNORE INTO sources (
            id, subject_id, title, source_type, original_ref, raw_text, created_at
-         ) VALUES (?, ?, ?, 'manual', 'exam-blueprint', ?, ?)`
-      ).run(
-        anchorSourceId,
-        anchorSubjectId,
-        `${input.examProfile.name} Blueprint Bank`,
-        `Competency bank for ${input.examProfile.name}`,
-        ts
+         ) VALUES (?, ?, ?, 'manual', 'exam-blueprint', ?, ?)`,
+        [
+          anchorSourceId,
+          anchorSubjectId,
+          `${input.examProfile.name} Blueprint Bank`,
+          `Competency bank for ${input.examProfile.name}`,
+          ts,
+        ]
       );
     }
 
-    const existingChunk = db
-      .prepare("SELECT id FROM chunks WHERE id = ?")
-      .get(anchorChunkId) as { id: string } | undefined;
+    const existingChunk = await db.queryOne<{ id: string }>(
+      "SELECT id FROM chunks WHERE id = ?",
+      [anchorChunkId]
+    );
     if (!existingChunk) {
-      db.prepare(
+      await db.execute(
         `INSERT OR IGNORE INTO chunks (
            id, subject_id, source_id, chapter_title, topic_title,
            order_index, content_markdown, raw_text, status, scroll_progress
-         ) VALUES (?, ?, ?, ?, 'Exam Question Bank', 0, ?, ?, 'verified', 1)`
-      ).run(
-        anchorChunkId,
-        anchorSubjectId,
-        anchorSourceId,
-        input.examProfile.name,
-        `Objective & subjective item anchor for ${input.examProfile.name}.`,
-        `Objective & subjective item anchor for ${input.examProfile.name}.`
+         ) VALUES (?, ?, ?, ?, 'Exam Question Bank', 0, ?, ?, 'verified', 1)`,
+        [
+          anchorChunkId,
+          anchorSubjectId,
+          anchorSourceId,
+          input.examProfile.name,
+          `Objective & subjective item anchor for ${input.examProfile.name}.`,
+          `Objective & subjective item anchor for ${input.examProfile.name}.`,
+        ]
       );
     }
 
@@ -1125,27 +1133,29 @@ export function ensureExamFkAnchors(input: {
   }
 
   // Ensure goal_tracks anchor row for exam_mock_attempts.track_id FK
-  const existingTrack = db
-    .prepare("SELECT id FROM goal_tracks WHERE id = ?")
-    .get(profileId) as { id: string } | undefined;
+  const existingTrack = await db.queryOne<{ id: string }>(
+    "SELECT id FROM goal_tracks WHERE id = ?",
+    [profileId]
+  );
   const trackId = profileId;
 
   if (!existingTrack) {
-    db.prepare(
+    await db.execute(
       `INSERT OR IGNORE INTO goal_tracks (
          id, user_id, track_type, title, objective_statement,
          target_date, daily_minutes, config_json, status, created_at, updated_at
-       ) VALUES (?, ?, 'exam', ?, ?, ?, ?, ?, 'active', ?, ?)`
-    ).run(
-      trackId,
-      LOCAL_GUEST_USER_ID,
-      input.examProfile.name,
-      `Exam Intelligence track for ${input.examProfile.name}`,
-      input.examProfile.exam_date,
-      input.examProfile.config?.daily_target_minutes ?? 90,
-      input.examProfile.config_json || "{}",
-      ts,
-      ts
+       ) VALUES (?, ?, 'exam', ?, ?, ?, ?, ?, 'active', ?, ?)`,
+      [
+        trackId,
+        LOCAL_GUEST_USER_ID,
+        input.examProfile.name,
+        `Exam Intelligence track for ${input.examProfile.name}`,
+        input.examProfile.exam_date,
+        input.examProfile.config?.daily_target_minutes ?? 90,
+        input.examProfile.config_json || "{}",
+        ts,
+        ts,
+      ]
     );
   }
 

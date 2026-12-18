@@ -1,5 +1,5 @@
-import type Database from "better-sqlite3";
-import { getDb, newId, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
+import { newId, nowIso } from "@/lib/db";
 import { recomputeTrackSupplyCountsAndRollups } from "@/lib/exam/syllabus-graph";
 import type { MaturityLevel } from "@/types/study-studio-v6-5";
 import {
@@ -124,20 +124,21 @@ const VALID_SUGGESTED_ACTIVITIES = new Set<
   NonNullable<CorrectiveActionRemediationPlan["suggestedActivity"]>
 >(["revise_source", "verification_drill", "oral_defense", "timed_mock"]);
 
-function isDatabaseInstance(val: unknown): val is Database.Database {
+function isDbClient(val: unknown): val is DbClient {
   return Boolean(
     val &&
       typeof val === "object" &&
-      "prepare" in val &&
-      typeof (val as Database.Database).prepare === "function"
+      "query" in val &&
+      typeof (val as DbClient).query === "function" &&
+      "execute" in val &&
+      typeof (val as DbClient).execute === "function" &&
+      "transaction" in val &&
+      typeof (val as DbClient).transaction === "function"
   );
 }
 
-function runInTx<T>(db: Database.Database, fn: () => T): T {
-  if (db.inTransaction) {
-    return fn();
-  }
-  return db.transaction(fn)();
+function runInTx<T>(db: DbClient, fn: (tx: DbClient) => Promise<T>): Promise<T> {
+  return db.transaction(fn);
 }
 
 function cleanNullable(val: unknown): string | null {
@@ -159,7 +160,7 @@ function clampMaturity(val: unknown, fallback: MaturityLevel = 0): MaturityLevel
   return n as MaturityLevel;
 }
 
-function assertTrackExists(db: Database.Database, trackId: string): void {
+async function assertTrackExists(db: DbClient, trackId: string): Promise<void> {
   const cleanId = (trackId || "").trim();
   if (!cleanId) {
     throw new CorrectiveActionError(
@@ -168,9 +169,10 @@ function assertTrackExists(db: Database.Database, trackId: string): void {
       "MISSING_TRACK_ID"
     );
   }
-  const row = db
-    .prepare("SELECT id FROM goal_tracks WHERE id = ? LIMIT 1")
-    .get(cleanId) as { id: string } | undefined;
+  const row = await db.queryOne<{ id: string }>(
+    "SELECT id FROM goal_tracks WHERE id = ? LIMIT 1",
+    [cleanId]
+  );
   if (!row) {
     throw new CorrectiveActionError(
       "Goal track not found.",
@@ -396,20 +398,19 @@ function hydrateCorrectiveAction(row: RawCorrectiveActionRow): CorrectiveAction 
   };
 }
 
-function fetchHydratedActionRow(
-  db: Database.Database,
+async function fetchHydratedActionRow(
+  db: DbClient,
   actionId: string
-): CorrectiveAction | null {
-  const row = db
-    .prepare(
-      `SELECT ca.*, sn.title AS node_title, es.title AS stage_title
-       FROM corrective_actions ca
-       LEFT JOIN syllabus_nodes sn ON sn.id = ca.syllabus_node_id
-       LEFT JOIN exam_stages es ON es.id = ca.stage_id
-       WHERE ca.id = ?
-       LIMIT 1`
-    )
-    .get(actionId) as RawCorrectiveActionRow | undefined;
+): Promise<CorrectiveAction | null> {
+  const row = await db.queryOne<RawCorrectiveActionRow>(
+    `SELECT ca.*, sn.title AS node_title, es.title AS stage_title
+     FROM corrective_actions ca
+     LEFT JOIN syllabus_nodes sn ON sn.id = ca.syllabus_node_id
+     LEFT JOIN exam_stages es ON es.id = ca.stage_id
+     WHERE ca.id = ?
+     LIMIT 1`,
+    [actionId]
+  );
   return row ? hydrateCorrectiveAction(row) : null;
 }
 
@@ -418,24 +419,24 @@ function fetchHydratedActionRow(
  * active (`open`, `in_progress`, or `awaiting_verification`) item for the same
  * `(track_id, syllabus_node_id, error_bucket)`.
  */
-export function openCorrectiveActionFromAutopsy(
+export async function openCorrectiveActionFromAutopsy(
   input: OpenCorrectiveActionInput,
-  dbOverride?: Database.Database
-): CorrectiveAction;
-export function openCorrectiveActionFromAutopsy(
-  db: Database.Database,
+  dbOverride?: DbClient
+): Promise<CorrectiveAction>;
+export async function openCorrectiveActionFromAutopsy(
+  db: DbClient,
   input: OpenCorrectiveActionInput
-): CorrectiveAction;
-export function openCorrectiveActionFromAutopsy(
-  arg1: OpenCorrectiveActionInput | Database.Database,
-  arg2?: Database.Database | OpenCorrectiveActionInput
-): CorrectiveAction {
-  const dbFirst = isDatabaseInstance(arg1);
+): Promise<CorrectiveAction>;
+export async function openCorrectiveActionFromAutopsy(
+  arg1: OpenCorrectiveActionInput | DbClient,
+  arg2?: DbClient | OpenCorrectiveActionInput
+): Promise<CorrectiveAction> {
+  const dbFirst = isDbClient(arg1);
   const db = dbFirst
     ? arg1
-    : isDatabaseInstance(arg2)
+    : isDbClient(arg2)
       ? arg2
-      : getDb();
+      : await getDbClient();
   const input = (dbFirst ? arg2 : arg1) as OpenCorrectiveActionInput | undefined;
 
   if (!input || typeof input !== "object") {
@@ -447,7 +448,7 @@ export function openCorrectiveActionFromAutopsy(
   }
 
   const trackId = (input.trackId || "").trim();
-  assertTrackExists(db, trackId);
+  await assertTrackExists(db, trackId);
 
   const errorBucket = validateErrorBucket(input.errorBucket);
   const rootCauseNote =
@@ -465,16 +466,13 @@ export function openCorrectiveActionFromAutopsy(
   const sourceAttemptId = cleanNullable(input.sourceAttemptId);
   const deadlineDate = cleanNullable(input.deadlineDate);
 
-  const actionId = runInTx(db, () => {
+  const actionId = await runInTx(db, async (tx) => {
     let nodeTitle: string | null = null;
     if (syllabusNodeId) {
-      const nodeRow = db
-        .prepare(
-          "SELECT id, title FROM syllabus_nodes WHERE id = ? AND track_id = ? LIMIT 1"
-        )
-        .get(syllabusNodeId, trackId) as
-        | { id: string; title: string }
-        | undefined;
+      const nodeRow = await tx.queryOne<{ id: string; title: string }>(
+        "SELECT id, title FROM syllabus_nodes WHERE id = ? AND track_id = ? LIMIT 1",
+        [syllabusNodeId, trackId]
+      );
       if (!nodeRow) {
         throw new CorrectiveActionError(
           "Referenced syllabusNodeId does not belong to this track.",
@@ -486,11 +484,10 @@ export function openCorrectiveActionFromAutopsy(
     }
 
     if (stageId) {
-      const stageRow = db
-        .prepare(
-          "SELECT id FROM exam_stages WHERE id = ? AND track_id = ? LIMIT 1"
-        )
-        .get(stageId, trackId) as { id: string } | undefined;
+      const stageRow = await tx.queryOne<{ id: string }>(
+        "SELECT id FROM exam_stages WHERE id = ? AND track_id = ? LIMIT 1",
+        [stageId, trackId]
+      );
       if (!stageRow) {
         throw new CorrectiveActionError(
           "Referenced stageId does not belong to this track.",
@@ -500,20 +497,30 @@ export function openCorrectiveActionFromAutopsy(
       }
     }
 
-    const existing = db
-      .prepare(
-        `SELECT *
-         FROM corrective_actions
-         WHERE track_id = ?
-           AND syllabus_node_id IS ?
-           AND error_bucket = ?
-           AND status IN ('open', 'in_progress', 'awaiting_verification')
-         ORDER BY created_at DESC
-         LIMIT 1`
-      )
-      .get(trackId, syllabusNodeId, errorBucket) as
-      | RawCorrectiveActionRow
-      | undefined;
+    const existing =
+      syllabusNodeId === null
+        ? await tx.queryOne<RawCorrectiveActionRow>(
+            `SELECT *
+             FROM corrective_actions
+             WHERE track_id = ?
+               AND syllabus_node_id IS NULL
+               AND error_bucket = ?
+               AND status IN ('open', 'in_progress', 'awaiting_verification')
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [trackId, errorBucket]
+          )
+        : await tx.queryOne<RawCorrectiveActionRow>(
+            `SELECT *
+             FROM corrective_actions
+             WHERE track_id = ?
+               AND syllabus_node_id = ?
+               AND error_bucket = ?
+               AND status IN ('open', 'in_progress', 'awaiting_verification')
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [trackId, syllabusNodeId, errorBucket]
+          );
 
     if (existing) {
       const existingPlan = parseRemediationPlan(
@@ -532,21 +539,22 @@ export function openCorrectiveActionFromAutopsy(
       const nextDeadline =
         input.deadlineDate !== undefined ? deadlineDate : existing.deadline_date;
 
-      db.prepare(
+      await tx.execute(
         `UPDATE corrective_actions
          SET root_cause_note = ?,
              remediation_plan_json = ?,
              source_attempt_id = ?,
              stage_id = ?,
              deadline_date = ?
-         WHERE id = ?`
-      ).run(
-        rootCauseNote,
-        nextPlanJson,
-        nextAttemptId,
-        nextStageId,
-        nextDeadline,
-        existing.id
+         WHERE id = ?`,
+        [
+          rootCauseNote,
+          nextPlanJson,
+          nextAttemptId,
+          nextStageId,
+          nextDeadline,
+          existing.id,
+        ]
       );
 
       return existing.id;
@@ -557,29 +565,30 @@ export function openCorrectiveActionFromAutopsy(
     const id = newId();
     const ts = nowIso();
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO corrective_actions (
         id, track_id, stage_id, syllabus_node_id, source_attempt_id,
         error_bucket, root_cause_note, remediation_plan_json,
         deadline_date, status, verification_evidence_id, created_at, closed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, NULL)`
-    ).run(
-      id,
-      trackId,
-      stageId,
-      syllabusNodeId,
-      sourceAttemptId,
-      errorBucket,
-      rootCauseNote,
-      JSON.stringify(finalPlan),
-      deadlineDate,
-      ts
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, NULL)`,
+      [
+        id,
+        trackId,
+        stageId,
+        syllabusNodeId,
+        sourceAttemptId,
+        errorBucket,
+        rootCauseNote,
+        JSON.stringify(finalPlan),
+        deadlineDate,
+        ts,
+      ]
     );
 
     return id;
   });
 
-  const created = fetchHydratedActionRow(db, actionId);
+  const created = await fetchHydratedActionRow(db, actionId);
   if (!created) {
     throw new CorrectiveActionError(
       "Failed to load persisted corrective action.",
@@ -593,17 +602,17 @@ export function openCorrectiveActionFromAutopsy(
 /**
  * Lists corrective actions for a track, joined with `syllabus_nodes.title` and `exam_stages.title`.
  */
-export function listTrackCorrectiveActions(
+export async function listTrackCorrectiveActions(
   trackId: string,
   opts?: {
     status?: CorrectiveActionStatus | "all";
     errorBucket?: ErrorBucket | "all";
   },
-  dbOverride?: Database.Database
-): CorrectiveAction[] {
-  const db = dbOverride ?? getDb();
+  dbOverride?: DbClient
+): Promise<CorrectiveAction[]> {
+  const db = dbOverride ?? (await getDbClient());
   const cleanTrackId = (trackId || "").trim();
-  assertTrackExists(db, cleanTrackId);
+  await assertTrackExists(db, cleanTrackId);
 
   const clauses = ["ca.track_id = ?"];
   const params: unknown[] = [cleanTrackId];
@@ -626,23 +635,22 @@ export function listTrackCorrectiveActions(
     params.push(bucket);
   }
 
-  const rows = db
-    .prepare(
-      `SELECT ca.*, sn.title AS node_title, es.title AS stage_title
-       FROM corrective_actions ca
-       LEFT JOIN syllabus_nodes sn ON sn.id = ca.syllabus_node_id
-       LEFT JOIN exam_stages es ON es.id = ca.stage_id
-       WHERE ${clauses.join(" AND ")}
-       ORDER BY
-         CASE ca.status
-           WHEN 'open' THEN 0
-           WHEN 'in_progress' THEN 1
-           WHEN 'awaiting_verification' THEN 2
-           ELSE 3
-         END ASC,
-         ca.created_at DESC`
-    )
-    .all(...params) as RawCorrectiveActionRow[];
+  const rows = await db.query<RawCorrectiveActionRow>(
+    `SELECT ca.*, sn.title AS node_title, es.title AS stage_title
+     FROM corrective_actions ca
+     LEFT JOIN syllabus_nodes sn ON sn.id = ca.syllabus_node_id
+     LEFT JOIN exam_stages es ON es.id = ca.stage_id
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY
+       CASE ca.status
+         WHEN 'open' THEN 0
+         WHEN 'in_progress' THEN 1
+         WHEN 'awaiting_verification' THEN 2
+         ELSE 3
+       END ASC,
+       ca.created_at DESC`,
+    params
+  );
 
   return rows.map(hydrateCorrectiveAction);
 }
@@ -650,13 +658,13 @@ export function listTrackCorrectiveActions(
 /**
  * Fetches a single corrective action by ID, joined with node and stage titles.
  */
-export function getCorrectiveActionById(
+export async function getCorrectiveActionById(
   actionId: string,
-  dbOverride?: Database.Database
-): CorrectiveAction | null {
+  dbOverride?: DbClient
+): Promise<CorrectiveAction | null> {
   const cleanId = (actionId || "").trim();
   if (!cleanId) return null;
-  const db = dbOverride ?? getDb();
+  const db = dbOverride ?? (await getDbClient());
   return fetchHydratedActionRow(db, cleanId);
 }
 
@@ -664,12 +672,12 @@ export function getCorrectiveActionById(
  * Updates corrective action workflow status (`open`, `in_progress`, `awaiting_verification`).
  * Blocks direct transitions to `verified_closed` without independent verification evidence.
  */
-export function updateCorrectiveActionStatus(
+export async function updateCorrectiveActionStatus(
   actionId: string,
   status: Exclude<CorrectiveActionStatus, "verified_closed">,
-  dbOverride?: Database.Database
-): CorrectiveAction {
-  const db = dbOverride ?? getDb();
+  dbOverride?: DbClient
+): Promise<CorrectiveAction> {
+  const db = dbOverride ?? (await getDbClient());
   const cleanId = (actionId || "").trim();
   if (!cleanId) {
     throw new CorrectiveActionError(
@@ -699,7 +707,7 @@ export function updateCorrectiveActionStatus(
     );
   }
 
-  const existing = fetchHydratedActionRow(db, cleanId);
+  const existing = await fetchHydratedActionRow(db, cleanId);
   if (!existing) {
     throw new CorrectiveActionError(
       "Corrective action not found.",
@@ -716,12 +724,12 @@ export function updateCorrectiveActionStatus(
     );
   }
 
-  db.prepare("UPDATE corrective_actions SET status = ? WHERE id = ?").run(
+  await db.execute("UPDATE corrective_actions SET status = ? WHERE id = ?", [
     status,
-    cleanId
-  );
+    cleanId,
+  ]);
 
-  const updated = fetchHydratedActionRow(db, cleanId);
+  const updated = await fetchHydratedActionRow(db, cleanId);
   if (!updated) {
     throw new CorrectiveActionError(
       "Corrective action not found after update.",
@@ -739,13 +747,13 @@ export function updateCorrectiveActionStatus(
  * Below threshold: moves status to `awaiting_verification` and throws 422 `CorrectiveActionError`.
  * On pass: closes action (`verified_closed`), promotes ONLY `action.stage_id`'s `stage_node_targets`
  * row (`>= 3`, or `4` if `accuracyPercent >= 90` and `evidenceType !== 'verification_drill'`),
- * and updates `syllabus_nodes` maturity and accuracy inside a SQLite transaction.
+ * and updates `syllabus_nodes` maturity and accuracy inside a transaction.
  */
-export function verifyAndCloseCorrectiveAction(
+export async function verifyAndCloseCorrectiveAction(
   params: VerifyCorrectiveActionParams,
-  dbOverride?: Database.Database
-): VerifyCorrectiveActionResult {
-  const db = dbOverride ?? getDb();
+  dbOverride?: DbClient
+): Promise<VerifyCorrectiveActionResult> {
+  const db = dbOverride ?? (await getDbClient());
   const actionId = (params.actionId || "").trim();
   if (!actionId) {
     throw new CorrectiveActionError(
@@ -755,7 +763,7 @@ export function verifyAndCloseCorrectiveAction(
     );
   }
 
-  const existing = fetchHydratedActionRow(db, actionId);
+  const existing = await fetchHydratedActionRow(db, actionId);
   if (!existing) {
     throw new CorrectiveActionError(
       "Corrective action not found.",
@@ -826,10 +834,11 @@ export function verifyAndCloseCorrectiveAction(
       : planThreshold;
 
   if (accuracyPercent < threshold) {
-    db.prepare(
-      "UPDATE corrective_actions SET status = 'awaiting_verification' WHERE id = ?"
-    ).run(actionId);
-    const updatedAction = fetchHydratedActionRow(db, actionId) ?? {
+    await db.execute(
+      "UPDATE corrective_actions SET status = 'awaiting_verification' WHERE id = ?",
+      [actionId]
+    );
+    const updatedAction = (await fetchHydratedActionRow(db, actionId)) ?? {
       ...existing,
       status: "awaiting_verification" as const,
     };
@@ -856,15 +865,14 @@ export function verifyAndCloseCorrectiveAction(
         ? 4
         : 3;
 
-  const outcome = runInTx(db, () => {
+  const outcome = await runInTx(db, async (tx) => {
     const ts = nowIso();
 
     if (targetStageId) {
-      const validStage = db
-        .prepare(
-          "SELECT id FROM exam_stages WHERE id = ? AND track_id = ? LIMIT 1"
-        )
-        .get(targetStageId, existing.track_id) as { id: string } | undefined;
+      const validStage = await tx.queryOne<{ id: string }>(
+        "SELECT id FROM exam_stages WHERE id = ? AND track_id = ? LIMIT 1",
+        [targetStageId, existing.track_id]
+      );
       if (!validStage) {
         throw new CorrectiveActionError(
           "Referenced stageId does not belong to this track.",
@@ -874,29 +882,27 @@ export function verifyAndCloseCorrectiveAction(
       }
     }
 
-    db.prepare(
+    await tx.execute(
       `UPDATE corrective_actions
        SET status = 'verified_closed',
            verification_evidence_id = ?,
            closed_at = ?
-       WHERE id = ?`
-    ).run(evidenceId, ts, actionId);
+       WHERE id = ?`,
+      [evidenceId, ts, actionId]
+    );
 
     let promotedNodeId: string | null = null;
     let updatedStageTargetId: string | null = null;
     let stageMaturityLevel: MaturityLevel | null = null;
 
     if (existing.syllabus_node_id) {
-      const nodeRow = db
-        .prepare(
-          `SELECT id, track_id, title, maturity_level, study_percent, drill_reps, accuracy_percent
-           FROM syllabus_nodes
-           WHERE id = ? AND track_id = ?
-           LIMIT 1`
-        )
-        .get(existing.syllabus_node_id, existing.track_id) as
-        | RawSyllabusNodeRow
-        | undefined;
+      const nodeRow = await tx.queryOne<RawSyllabusNodeRow>(
+        `SELECT id, track_id, title, maturity_level, study_percent, drill_reps, accuracy_percent
+         FROM syllabus_nodes
+         WHERE id = ? AND track_id = ?
+         LIMIT 1`,
+        [existing.syllabus_node_id, existing.track_id]
+      );
 
       if (nodeRow) {
         promotedNodeId = nodeRow.id;
@@ -909,31 +915,31 @@ export function verifyAndCloseCorrectiveAction(
           nextNodeMaturity >= 4 ? 100 : 85
         );
 
-        db.prepare(
+        await tx.execute(
           `UPDATE syllabus_nodes
            SET maturity_level = ?,
                accuracy_percent = ?,
                study_percent = ?,
                drill_reps = drill_reps + 1,
                updated_at = ?
-           WHERE id = ?`
-        ).run(
-          nextNodeMaturity,
-          accuracyPercent,
-          nextStudyPercent,
-          ts,
-          nodeRow.id
+           WHERE id = ?`,
+          [
+            nextNodeMaturity,
+            accuracyPercent,
+            nextStudyPercent,
+            ts,
+            nodeRow.id,
+          ]
         );
 
         // Strictly stage-isolated promotion: ONLY update `action.stage_id` (never other stages)
         if (targetStageId) {
-          const existingTarget = db
-            .prepare(
-              `SELECT * FROM stage_node_targets
-               WHERE stage_id = ? AND syllabus_node_id = ?
-               LIMIT 1`
-            )
-            .get(targetStageId, nodeRow.id) as RawStageTargetRow | undefined;
+          const existingTarget = await tx.queryOne<RawStageTargetRow>(
+            `SELECT * FROM stage_node_targets
+             WHERE stage_id = ? AND syllabus_node_id = ?
+             LIMIT 1`,
+            [targetStageId, nodeRow.id]
+          );
 
           if (existingTarget) {
             const nextStageMaturity = Math.max(
@@ -945,17 +951,18 @@ export function verifyAndCloseCorrectiveAction(
               accuracyPercent
             );
 
-            db.prepare(
+            await tx.execute(
               `UPDATE stage_node_targets
                SET stage_maturity_level = ?,
                    stage_verified_percent = ?,
                    last_verified_at = ?
-               WHERE id = ?`
-            ).run(
-              nextStageMaturity,
-              nextVerifiedPercent,
-              ts,
-              existingTarget.id
+               WHERE id = ?`,
+              [
+                nextStageMaturity,
+                nextVerifiedPercent,
+                ts,
+                existingTarget.id,
+              ]
             );
 
             updatedStageTargetId = existingTarget.id;
@@ -968,20 +975,21 @@ export function verifyAndCloseCorrectiveAction(
                 : "mcq_single";
             const bloom = computedLevel >= 4 ? "evaluate" : "apply";
 
-            db.prepare(
+            await tx.execute(
               `INSERT INTO stage_node_targets (
                 id, stage_id, syllabus_node_id, required_modality, target_bloom_level,
                 stage_maturity_level, stage_verified_percent, last_verified_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-            ).run(
-              newTargetId,
-              targetStageId,
-              nodeRow.id,
-              modality,
-              bloom,
-              computedLevel,
-              accuracyPercent,
-              ts
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              [
+                newTargetId,
+                targetStageId,
+                nodeRow.id,
+                modality,
+                bloom,
+                computedLevel,
+                accuracyPercent,
+                ts,
+              ]
             );
 
             updatedStageTargetId = newTargetId;
@@ -989,11 +997,11 @@ export function verifyAndCloseCorrectiveAction(
           }
         }
 
-        recomputeTrackSupplyCountsAndRollups(existing.track_id, db);
+        await recomputeTrackSupplyCountsAndRollups(existing.track_id, tx);
       }
     }
 
-    const closedAction = fetchHydratedActionRow(db, actionId);
+    const closedAction = await fetchHydratedActionRow(tx, actionId);
     if (!closedAction) {
       throw new CorrectiveActionError(
         "Failed to read verified corrective action.",

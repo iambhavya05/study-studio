@@ -17,7 +17,7 @@ export async function GET(
   try {
     await connection();
     const { id: subjectId } = await context.params;
-    return await withSubjectAccess(req, subjectId, ({ scope }) => {
+    return await withSubjectAccess(req, subjectId, async ({ scope }) => {
       const search = req.nextUrl.searchParams;
       const month = search.get("month")?.trim() || undefined;
       const rawYear = search.get("year")?.trim() || undefined;
@@ -71,7 +71,7 @@ export async function GET(
         status = rawStatus;
       }
 
-      const data = getCaCalendarData(subjectId, {
+      const data = await getCaCalendarData(subjectId, {
         month,
         year,
         dateFrom,

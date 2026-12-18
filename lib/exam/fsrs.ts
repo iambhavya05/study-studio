@@ -7,7 +7,7 @@ import {
   type Card,
   type Grade,
 } from "ts-fsrs";
-import { getDb } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import type {
   ConfidenceLevel,
   FSRSNodeState,
@@ -130,16 +130,16 @@ function recordToCard(existing: FSRSRecord | null, now: Date): Card {
   };
 }
 
-export function getFsrsRecord(nodeId: string): FSRSRecord | null {
-  const row = getDb()
-    .prepare(
-      `SELECT node_id, state, stability, difficulty, elapsed_days, scheduled_days,
-              reps, lapses, last_review_at, next_review_at, evidence_count
-       FROM node_mastery_fsrs
-       WHERE node_id = ?
-       LIMIT 1`
-    )
-    .get(nodeId) as FsrsRow | undefined;
+export async function getFsrsRecord(nodeId: string): Promise<FSRSRecord | null> {
+  const db = await getDbClient();
+  const row = await db.queryOne<FsrsRow>(
+    `SELECT node_id, state, stability, difficulty, elapsed_days, scheduled_days,
+            reps, lapses, last_review_at, next_review_at, evidence_count
+     FROM node_mastery_fsrs
+     WHERE node_id = ?
+     LIMIT 1`,
+    [nodeId]
+  );
 
   return row ? normalizeFsrsRow(row) : null;
 }
@@ -147,17 +147,18 @@ export function getFsrsRecord(nodeId: string): FSRSRecord | null {
 /**
  * Records a node assessment/review outcome into `node_mastery_fsrs` using `ts-fsrs`.
  */
-export function recordNodeFsrsReview(input: {
+export async function recordNodeFsrsReview(input: {
   nodeId: string;
   isCorrect: boolean;
   confidenceLevel?: ConfidenceLevel | null;
   forceExamReady?: boolean;
   nowDate?: Date;
-}): FSRSRecord {
-  const db = getDb();
-  const nodeExists = db
-    .prepare("SELECT id FROM learning_nodes WHERE id = ? LIMIT 1")
-    .get(input.nodeId) as { id: string } | undefined;
+}): Promise<FSRSRecord> {
+  const db = await getDbClient();
+  const nodeExists = await db.queryOne<{ id: string }>(
+    "SELECT id FROM learning_nodes WHERE id = ? LIMIT 1",
+    [input.nodeId]
+  );
 
   if (!nodeExists) {
     throw new Error(`Learning node "${input.nodeId}" not found.`);
@@ -165,7 +166,7 @@ export function recordNodeFsrsReview(input: {
 
   const now = input.nowDate ?? new Date();
   const rating = confidenceToFsrsRating(input.isCorrect, input.confidenceLevel);
-  const existing = getFsrsRecord(input.nodeId);
+  const existing = await getFsrsRecord(input.nodeId);
   const card = recordToCard(existing, now);
   const { card: scheduled } = examFsrsScheduler.next(card, now, rating);
 
@@ -210,7 +211,7 @@ export function recordNodeFsrsReview(input: {
     evidence_count: (existing?.evidence_count ?? 0) + 1,
   };
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO node_mastery_fsrs (
        node_id, state, stability, difficulty, elapsed_days, scheduled_days,
        reps, lapses, last_review_at, next_review_at, evidence_count
@@ -225,19 +226,20 @@ export function recordNodeFsrsReview(input: {
        lapses = excluded.lapses,
        last_review_at = excluded.last_review_at,
        next_review_at = excluded.next_review_at,
-       evidence_count = excluded.evidence_count`
-  ).run(
-    nextRecord.node_id,
-    nextRecord.state,
-    nextRecord.stability,
-    nextRecord.difficulty,
-    nextRecord.elapsed_days,
-    nextRecord.scheduled_days,
-    nextRecord.reps,
-    nextRecord.lapses,
-    nextRecord.last_review_at,
-    nextRecord.next_review_at,
-    nextRecord.evidence_count
+       evidence_count = excluded.evidence_count`,
+    [
+      nextRecord.node_id,
+      nextRecord.state,
+      nextRecord.stability,
+      nextRecord.difficulty,
+      nextRecord.elapsed_days,
+      nextRecord.scheduled_days,
+      nextRecord.reps,
+      nextRecord.lapses,
+      nextRecord.last_review_at,
+      nextRecord.next_review_at,
+      nextRecord.evidence_count,
+    ]
   );
 
   return nextRecord;
@@ -246,36 +248,31 @@ export function recordNodeFsrsReview(input: {
 /**
  * Flags any `exam_ready` or `shaky` node whose `next_review_at <= now` as `review_due`.
  */
-export function syncDueReviewStates(
+export async function syncDueReviewStates(
   examProfileId?: string,
   nowDate?: Date
-): number {
-  const db = getDb();
+): Promise<number> {
+  const db = await getDbClient();
   const nowMs = (nowDate ?? new Date()).getTime();
 
-  const rows = (
-    examProfileId
-      ? db
-          .prepare(
-            `SELECT m.node_id, m.next_review_at
-             FROM node_mastery_fsrs m
-             JOIN learning_nodes n ON n.id = m.node_id
-             WHERE n.exam_profile_id = ?
-               AND m.state IN ('exam_ready', 'shaky')
-               AND m.reps > 0
-               AND m.next_review_at IS NOT NULL`
-          )
-          .all(examProfileId)
-      : db
-          .prepare(
-            `SELECT node_id, next_review_at
-             FROM node_mastery_fsrs
-             WHERE state IN ('exam_ready', 'shaky')
-               AND reps > 0
-               AND next_review_at IS NOT NULL`
-          )
-          .all()
-  ) as Array<{ node_id: string; next_review_at: string }>;
+  const rows = examProfileId
+    ? await db.query<{ node_id: string; next_review_at: string }>(
+        `SELECT m.node_id, m.next_review_at
+         FROM node_mastery_fsrs m
+         JOIN learning_nodes n ON n.id = m.node_id
+         WHERE n.exam_profile_id = ?
+           AND m.state IN ('exam_ready', 'shaky')
+           AND m.reps > 0
+           AND m.next_review_at IS NOT NULL`,
+        [examProfileId]
+      )
+    : await db.query<{ node_id: string; next_review_at: string }>(
+        `SELECT node_id, next_review_at
+         FROM node_mastery_fsrs
+         WHERE state IN ('exam_ready', 'shaky')
+           AND reps > 0
+           AND next_review_at IS NOT NULL`
+      );
 
   const dueIds: string[] = [];
   for (const row of rows) {
@@ -289,48 +286,44 @@ export function syncDueReviewStates(
     return 0;
   }
 
-  const updateStmt = db.prepare(
-    "UPDATE node_mastery_fsrs SET state = 'review_due' WHERE node_id = ? AND state IN ('exam_ready', 'shaky')"
-  );
-
-  const tx = db.transaction((ids: string[]) => {
+  return db.transaction(async (tx) => {
     let updated = 0;
-    for (const id of ids) {
-      const res = updateStmt.run(id);
+    for (const id of dueIds) {
+      const res = await tx.execute(
+        "UPDATE node_mastery_fsrs SET state = 'review_due' WHERE node_id = ? AND state IN ('exam_ready', 'shaky')",
+        [id]
+      );
       updated += res.changes;
     }
     return updated;
   });
-
-  return tx(dueIds);
 }
 
-export function getProfileMasterySummary(
+export async function getProfileMasterySummary(
   examProfileId: string
-): ProfileMasterySummary {
-  syncDueReviewStates(examProfileId);
-  const db = getDb();
+): Promise<ProfileMasterySummary> {
+  await syncDueReviewStates(examProfileId);
+  const db = await getDbClient();
 
-  const rows = db
-    .prepare(
-      `SELECT n.id AS node_id,
-              n.exam_weightage AS exam_weightage,
-              COALESCE(m.state, 'untested') AS state,
-              COALESCE(m.stability, 0) AS stability,
-              COALESCE(m.difficulty, 0) AS difficulty,
-              COALESCE(m.elapsed_days, 0) AS elapsed_days,
-              COALESCE(m.scheduled_days, 0) AS scheduled_days,
-              COALESCE(m.reps, 0) AS reps,
-              COALESCE(m.lapses, 0) AS lapses,
-              m.last_review_at AS last_review_at,
-              m.next_review_at AS next_review_at,
-              COALESCE(m.evidence_count, 0) AS evidence_count
-       FROM learning_nodes n
-       LEFT JOIN node_mastery_fsrs m ON m.node_id = n.id
-       WHERE n.exam_profile_id = ?
-       ORDER BY n.sort_order ASC`
-    )
-    .all(examProfileId) as Array<FsrsRow & { exam_weightage: number }>;
+  const rows = await db.query<FsrsRow & { exam_weightage: number }>(
+    `SELECT n.id AS node_id,
+            n.exam_weightage AS exam_weightage,
+            COALESCE(m.state, 'untested') AS state,
+            COALESCE(m.stability, 0) AS stability,
+            COALESCE(m.difficulty, 0) AS difficulty,
+            COALESCE(m.elapsed_days, 0) AS elapsed_days,
+            COALESCE(m.scheduled_days, 0) AS scheduled_days,
+            COALESCE(m.reps, 0) AS reps,
+            COALESCE(m.lapses, 0) AS lapses,
+            m.last_review_at AS last_review_at,
+            m.next_review_at AS next_review_at,
+            COALESCE(m.evidence_count, 0) AS evidence_count
+     FROM learning_nodes n
+     LEFT JOIN node_mastery_fsrs m ON m.node_id = n.id
+     WHERE n.exam_profile_id = ?
+     ORDER BY n.sort_order ASC`,
+    [examProfileId]
+  );
 
   const counts: Record<FSRSNodeState, number> = {
     untested: 0,

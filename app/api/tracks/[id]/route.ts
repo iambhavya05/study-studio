@@ -4,13 +4,13 @@ import { NextRequest, NextResponse } from "next/server";
 import { connection } from "next/server";
 import {
   createSubject,
-  getDb,
   getSubject,
   newId,
   nowIso,
   updateSubject,
   VAULT_DIR,
 } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import { errorResponse } from "@/lib/api-helpers";
 import { EntityNotFoundError, withTrackAccess } from "@/lib/auth/guards";
 import { isValidDomain } from "@/lib/domains";
@@ -139,42 +139,44 @@ function safeParseObject(raw: string | null | undefined): Record<string, unknown
   }
 }
 
-function hydrateTrackBundle(trackId: string, scope: string | null) {
-  const db = getDb();
-  const track = db
-    .prepare("SELECT * FROM goal_tracks WHERE id = ?")
-    .get(trackId) as GoalTrack;
+async function hydrateTrackBundle(trackId: string, scope: string | null) {
+  const db = await getDbClient();
+  const track = await db.queryOne<GoalTrack>(
+    "SELECT * FROM goal_tracks WHERE id = ?",
+    [trackId]
+  );
+  if (!track) {
+    throw new EntityNotFoundError("Goal track not found.");
+  }
 
-  const stages = db
-    .prepare("SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC")
-    .all(trackId) as ExamStage[];
+  const stages = await db.query<ExamStage>(
+    "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
 
-  const rawSections = db
-    .prepare(
-      "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(trackId) as RawSectionRow[];
+  const rawSections = await db.query<RawSectionRow>(
+    "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
   const sections: ExamSection[] = rawSections.map((r) => ({
     ...r,
     is_optional: Boolean(r.is_optional),
     is_exempt: Boolean(r.is_exempt),
   }));
 
-  const rawMilestones = db
-    .prepare(
-      "SELECT * FROM track_milestones WHERE track_id = ? ORDER BY event_date ASC, order_index ASC"
-    )
-    .all(trackId) as RawMilestoneRow[];
+  const rawMilestones = await db.query<RawMilestoneRow>(
+    "SELECT * FROM track_milestones WHERE track_id = ? ORDER BY event_date ASC, order_index ASC",
+    [trackId]
+  );
   const milestones: TrackMilestone[] = rawMilestones.map((m) => ({
     ...m,
     is_completed: Boolean(m.is_completed),
   }));
 
-  const rawLinks = db
-    .prepare(
-      "SELECT * FROM track_subjects WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(trackId) as TrackSubjectLink[];
+  const rawLinks = await db.query<TrackSubjectLink>(
+    "SELECT * FROM track_subjects WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
 
   const subjectIdSet = new Set<string>();
   for (const l of rawLinks) subjectIdSet.add(l.subject_id);
@@ -185,7 +187,7 @@ function hydrateTrackBundle(trackId: string, scope: string | null) {
   const subjects: Subject[] = [];
   const subjectMap = new Map<string, Subject>();
   for (const sid of subjectIdSet) {
-    const subj = getSubject(sid, scope);
+    const subj = await getSubject(sid, scope);
     if (subj) {
       subjects.push(subj);
       subjectMap.set(sid, subj);
@@ -203,33 +205,29 @@ function hydrateTrackBundle(trackId: string, scope: string | null) {
     };
   });
 
-  const rawAttempts = db
-    .prepare(
-      "SELECT * FROM exam_mock_attempts WHERE track_id = ? ORDER BY created_at DESC"
-    )
-    .all(trackId) as RawAttemptRow[];
+  const rawAttempts = await db.query<RawAttemptRow>(
+    "SELECT * FROM exam_mock_attempts WHERE track_id = ? ORDER BY created_at DESC",
+    [trackId]
+  );
   const attempts: ExamMockAttempt[] = rawAttempts.map((a) => ({
     ...a,
     qualified: a.qualified === null ? null : Boolean(a.qualified),
   }));
 
-  const approaches = db
-    .prepare(
-      "SELECT * FROM research_approaches WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(trackId) as ResearchApproach[];
+  const approaches = await db.query<ResearchApproach>(
+    "SELECT * FROM research_approaches WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
 
-  const vaultFiles = db
-    .prepare(
-      "SELECT * FROM track_vault_files WHERE track_id = ? ORDER BY created_at DESC"
-    )
-    .all(trackId) as TrackVaultFile[];
+  const vaultFiles = await db.query<TrackVaultFile>(
+    "SELECT * FROM track_vault_files WHERE track_id = ? ORDER BY created_at DESC",
+    [trackId]
+  );
 
-  const deliverables = db
-    .prepare(
-      "SELECT * FROM work_deliverables WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(trackId) as WorkDeliverable[];
+  const deliverables = await db.query<WorkDeliverable>(
+    "SELECT * FROM work_deliverables WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
 
   return {
     track,
@@ -252,8 +250,8 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withTrackAccess(req, id, ({ scope }) =>
-      NextResponse.json(hydrateTrackBundle(id, scope))
+    return await withTrackAccess(req, id, async ({ scope }) =>
+      NextResponse.json(await hydrateTrackBundle(id, scope))
     );
   } catch (err) {
     return errorResponse(err, 400);
@@ -338,20 +336,20 @@ export async function PATCH(
 
       // Validate referenced subject IDs upfront
       if (body.linkSubject?.subject_id) {
-        if (!getSubject(body.linkSubject.subject_id, scope)) {
+        if (!(await getSubject(body.linkSubject.subject_id, scope))) {
           throw new EntityNotFoundError("Linked subject not found.");
         }
       }
       if (body.updateSection?.subject_id) {
-        if (!getSubject(body.updateSection.subject_id, scope)) {
+        if (!(await getSubject(body.updateSection.subject_id, scope))) {
           throw new EntityNotFoundError("Section subject not found.");
         }
       }
 
-      const db = getDb();
+      const db = await getDbClient();
       const ts = nowIso();
 
-      const tx = db.transaction(() => {
+      await db.transaction(async (tx) => {
         const nextTitle =
           typeof body.title === "string" && body.title.trim()
             ? body.title.trim()
@@ -410,98 +408,102 @@ export async function PATCH(
           nextConfigJson = JSON.stringify(merged);
         }
 
-        db.prepare(
+        await tx.execute(
           `UPDATE goal_tracks
            SET title = ?, objective_statement = ?, target_date = ?,
                daily_minutes = ?, config_json = ?, status = ?, updated_at = ?
-           WHERE id = ?`
-        ).run(
-          nextTitle,
-          nextObjective,
-          nextTargetDate,
-          nextDailyMinutes,
-          nextConfigJson,
-          nextStatus,
-          ts,
-          id
+           WHERE id = ?`,
+          [
+            nextTitle,
+            nextObjective,
+            nextTargetDate,
+            nextDailyMinutes,
+            nextConfigJson,
+            nextStatus,
+            ts,
+            id,
+          ]
         );
 
         // Milestone inline toggle / CRUD
         if (body.toggleMilestone?.id) {
-          db.prepare(
-            "UPDATE track_milestones SET is_completed = ? WHERE id = ? AND track_id = ?"
-          ).run(
-            body.toggleMilestone.is_completed ? 1 : 0,
-            body.toggleMilestone.id,
-            id
+          await tx.execute(
+            "UPDATE track_milestones SET is_completed = ? WHERE id = ? AND track_id = ?",
+            [
+              body.toggleMilestone.is_completed ? 1 : 0,
+              body.toggleMilestone.id,
+              id,
+            ]
           );
         }
 
         if (body.addMilestone?.title?.trim() && body.addMilestone?.event_date?.trim()) {
-          const maxOrdRow = db
-            .prepare(
-              "SELECT COALESCE(MAX(order_index), -1) AS max_ord FROM track_milestones WHERE track_id = ?"
-            )
-            .get(id) as { max_ord: number };
+          const maxOrdRow = await tx.queryOne<{ max_ord: number }>(
+            "SELECT COALESCE(MAX(order_index), -1) AS max_ord FROM track_milestones WHERE track_id = ?",
+            [id]
+          );
           const badge: MilestoneBadgeType =
             body.addMilestone.badge_type &&
             VALID_BADGE_TYPES.has(body.addMilestone.badge_type)
               ? body.addMilestone.badge_type
               : "milestone";
-          db.prepare(
+          await tx.execute(
             `INSERT INTO track_milestones (
               id, track_id, stage_id, title, event_date, date_end, badge_type, is_completed, order_index
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
-          ).run(
-            newId(),
-            id,
-            body.addMilestone.stage_id ?? null,
-            body.addMilestone.title.trim(),
-            body.addMilestone.event_date.trim(),
-            body.addMilestone.date_end?.trim() || null,
-            badge,
-            maxOrdRow.max_ord + 1
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+            [
+              newId(),
+              id,
+              body.addMilestone.stage_id ?? null,
+              body.addMilestone.title.trim(),
+              body.addMilestone.event_date.trim(),
+              body.addMilestone.date_end?.trim() || null,
+              badge,
+              Number(maxOrdRow?.max_ord ?? -1) + 1,
+            ]
           );
         }
 
         if (body.updateMilestone?.id) {
-          const existingM = db
-            .prepare(
-              "SELECT * FROM track_milestones WHERE id = ? AND track_id = ?"
-            )
-            .get(body.updateMilestone.id, id) as RawMilestoneRow | undefined;
+          const existingM =
+            (await tx.queryOne<RawMilestoneRow>(
+              "SELECT * FROM track_milestones WHERE id = ? AND track_id = ?",
+              [body.updateMilestone.id, id]
+            )) ?? undefined;
           if (existingM) {
             const badge: MilestoneBadgeType =
               body.updateMilestone.badge_type &&
               VALID_BADGE_TYPES.has(body.updateMilestone.badge_type)
                 ? body.updateMilestone.badge_type
                 : existingM.badge_type;
-            db.prepare(
+            await tx.execute(
               `UPDATE track_milestones
                SET title = ?, event_date = ?, date_end = ?, badge_type = ?, is_completed = ?
-               WHERE id = ? AND track_id = ?`
-            ).run(
-              body.updateMilestone.title?.trim() || existingM.title,
-              body.updateMilestone.event_date?.trim() || existingM.event_date,
-              body.updateMilestone.date_end !== undefined
-                ? body.updateMilestone.date_end
-                : existingM.date_end,
-              badge,
-              body.updateMilestone.is_completed !== undefined
-                ? body.updateMilestone.is_completed
-                  ? 1
-                  : 0
-                : existingM.is_completed,
-              body.updateMilestone.id,
-              id
+               WHERE id = ? AND track_id = ?`,
+              [
+                body.updateMilestone.title?.trim() || existingM.title,
+                body.updateMilestone.event_date?.trim() || existingM.event_date,
+                body.updateMilestone.date_end !== undefined
+                  ? body.updateMilestone.date_end
+                  : existingM.date_end,
+                badge,
+                body.updateMilestone.is_completed !== undefined
+                  ? body.updateMilestone.is_completed
+                    ? 1
+                    : 0
+                  : existingM.is_completed,
+                body.updateMilestone.id,
+                id,
+              ]
             );
           }
         }
 
         if (body.deleteMilestoneId) {
-          db.prepare(
-            "DELETE FROM track_milestones WHERE id = ? AND track_id = ?"
-          ).run(body.deleteMilestoneId, id);
+          await tx.execute(
+            "DELETE FROM track_milestones WHERE id = ? AND track_id = ?",
+            [body.deleteMilestoneId, id]
+          );
         }
 
         // Section exemption toggles
@@ -510,27 +512,33 @@ export async function PATCH(
             body.toggleSectionExemption.section_id ||
             body.toggleSectionExemption.id;
           if (secId) {
-            db.prepare(
-              "UPDATE exam_sections SET is_exempt = ? WHERE id = ? AND track_id = ?"
-            ).run(body.toggleSectionExemption.is_exempt ? 1 : 0, secId, id);
+            await tx.execute(
+              "UPDATE exam_sections SET is_exempt = ? WHERE id = ? AND track_id = ?",
+              [body.toggleSectionExemption.is_exempt ? 1 : 0, secId, id]
+            );
           }
         }
 
         if (Array.isArray(body.section_exemptions)) {
-          const stmt = db.prepare(
-            "UPDATE exam_sections SET is_exempt = ? WHERE id = ? AND track_id = ?"
-          );
+          const updateExemptSql =
+            "UPDATE exam_sections SET is_exempt = ? WHERE id = ? AND track_id = ?";
           for (const ex of body.section_exemptions) {
             if (ex?.section_id) {
-              stmt.run(ex.is_exempt ? 1 : 0, ex.section_id, id);
+              await tx.execute(updateExemptSql, [
+                ex.is_exempt ? 1 : 0,
+                ex.section_id,
+                id,
+              ]);
             }
           }
         }
 
         if (body.updateSection?.id) {
-          const curSec = db
-            .prepare("SELECT * FROM exam_sections WHERE id = ? AND track_id = ?")
-            .get(body.updateSection.id, id) as RawSectionRow | undefined;
+          const curSec =
+            (await tx.queryOne<RawSectionRow>(
+              "SELECT * FROM exam_sections WHERE id = ? AND track_id = ?",
+              [body.updateSection.id, id]
+            )) ?? undefined;
           if (curSec) {
             const nextSubjectId =
               body.updateSection.subject_id !== undefined
@@ -551,60 +559,64 @@ export async function PATCH(
                   ...body.updateSection.scoring_rules,
                 })
               : curSec.scoring_rules_json;
-            db.prepare(
+            await tx.execute(
               `UPDATE exam_sections
                SET title = ?, subject_id = ?, modalities_json = ?,
                    question_count = ?, marks_weight = ?, section_duration_minutes = ?,
                    scoring_rules_json = ?, is_optional = ?, is_exempt = ?
-               WHERE id = ? AND track_id = ?`
-            ).run(
-              body.updateSection.title?.trim() || curSec.title,
-              nextSubjectId,
-              nextModalitiesJson,
-              body.updateSection.question_count !== undefined
-                ? body.updateSection.question_count
-                : curSec.question_count,
-              body.updateSection.marks_weight !== undefined
-                ? body.updateSection.marks_weight
-                : curSec.marks_weight,
-              body.updateSection.section_duration_minutes !== undefined
-                ? body.updateSection.section_duration_minutes
-                : curSec.section_duration_minutes,
-              nextScoringJson,
-              body.updateSection.is_optional !== undefined
-                ? body.updateSection.is_optional
-                  ? 1
-                  : 0
-                : curSec.is_optional,
-              body.updateSection.is_exempt !== undefined
-                ? body.updateSection.is_exempt
-                  ? 1
-                  : 0
-                : curSec.is_exempt,
-              body.updateSection.id,
-              id
+               WHERE id = ? AND track_id = ?`,
+              [
+                body.updateSection.title?.trim() || curSec.title,
+                nextSubjectId,
+                nextModalitiesJson,
+                body.updateSection.question_count !== undefined
+                  ? body.updateSection.question_count
+                  : curSec.question_count,
+                body.updateSection.marks_weight !== undefined
+                  ? body.updateSection.marks_weight
+                  : curSec.marks_weight,
+                body.updateSection.section_duration_minutes !== undefined
+                  ? body.updateSection.section_duration_minutes
+                  : curSec.section_duration_minutes,
+                nextScoringJson,
+                body.updateSection.is_optional !== undefined
+                  ? body.updateSection.is_optional
+                    ? 1
+                    : 0
+                  : curSec.is_optional,
+                body.updateSection.is_exempt !== undefined
+                  ? body.updateSection.is_exempt
+                    ? 1
+                    : 0
+                  : curSec.is_exempt,
+                body.updateSection.id,
+                id,
+              ]
             );
 
             if (nextSubjectId) {
-              db.prepare(
+              await tx.execute(
                 `INSERT OR IGNORE INTO track_subjects (id, track_id, subject_id, role_label, weight, order_index)
-                 VALUES (?, ?, ?, ?, ?, ?)`
-              ).run(
-                newId(),
-                id,
-                nextSubjectId,
-                body.updateSection.title?.trim() || curSec.title,
-                curSec.marks_weight ?? 1.0,
-                curSec.order_index
+                 VALUES (?, ?, ?, ?, ?, ?)`,
+                [
+                  newId(),
+                  id,
+                  nextSubjectId,
+                  body.updateSection.title?.trim() || curSec.title,
+                  curSec.marks_weight ?? 1.0,
+                  curSec.order_index,
+                ]
               );
             }
           }
         }
 
         if (body.updateStage?.id) {
-          const curStage = db
-            .prepare("SELECT * FROM exam_stages WHERE id = ? AND track_id = ?")
-            .get(body.updateStage.id, id) as ExamStage | undefined;
+          const curStage =
+            (await tx.queryOne<ExamStage>(
+              "SELECT * FROM exam_stages WHERE id = ? AND track_id = ?",
+              [body.updateStage.id, id]
+            )) ?? undefined;
           if (curStage) {
             const nextKind =
               body.updateStage.stage_kind &&
@@ -622,55 +634,56 @@ export async function PATCH(
                   ...body.updateStage.gate_rules,
                 })
               : curStage.gate_rules_json;
-            db.prepare(
+            await tx.execute(
               `UPDATE exam_stages
                SET title = ?, stage_kind = ?, stage_date = ?, duration_minutes = ?, timer_mode = ?, gate_rules_json = ?
-               WHERE id = ? AND track_id = ?`
-            ).run(
-              body.updateStage.title?.trim() || curStage.title,
-              nextKind,
-              body.updateStage.stage_date !== undefined
-                ? body.updateStage.stage_date
-                : curStage.stage_date,
-              body.updateStage.duration_minutes !== undefined
-                ? body.updateStage.duration_minutes
-                : curStage.duration_minutes,
-              nextTimer,
-              nextGateJson,
-              body.updateStage.id,
-              id
+               WHERE id = ? AND track_id = ?`,
+              [
+                body.updateStage.title?.trim() || curStage.title,
+                nextKind,
+                body.updateStage.stage_date !== undefined
+                  ? body.updateStage.stage_date
+                  : curStage.stage_date,
+                body.updateStage.duration_minutes !== undefined
+                  ? body.updateStage.duration_minutes
+                  : curStage.duration_minutes,
+                nextTimer,
+                nextGateJson,
+                body.updateStage.id,
+                id,
+              ]
             );
           }
         }
 
         // Link existing subject
         if (body.linkSubject?.subject_id) {
-          const subj = getSubject(body.linkSubject.subject_id, scope);
+          const subj = await getSubject(body.linkSubject.subject_id, scope);
           if (subj) {
             if (
               body.linkSubject.is_current_affairs === true &&
               subj.subject_mode !== "current_affairs"
             ) {
-              updateSubject(subj.id, { subject_mode: "current_affairs" });
+              await updateSubject(subj.id, { subject_mode: "current_affairs" });
             }
-            const maxOrdRow = db
-              .prepare(
-                "SELECT COALESCE(MAX(order_index), -1) AS max_ord FROM track_subjects WHERE track_id = ?"
-              )
-              .get(id) as { max_ord: number };
-            db.prepare(
+            const maxOrdRow = await tx.queryOne<{ max_ord: number }>(
+              "SELECT COALESCE(MAX(order_index), -1) AS max_ord FROM track_subjects WHERE track_id = ?",
+              [id]
+            );
+            await tx.execute(
               `INSERT INTO track_subjects (id, track_id, subject_id, role_label, weight, order_index)
                VALUES (?, ?, ?, ?, ?, ?)
                ON CONFLICT(track_id, subject_id) DO UPDATE SET
                  role_label = excluded.role_label,
-                 weight = excluded.weight`
-            ).run(
-              newId(),
-              id,
-              subj.id,
-              (body.linkSubject.role_label || subj.title || "core").slice(0, 120),
-              toFiniteOrNull(body.linkSubject.weight) ?? 1.0,
-              maxOrdRow.max_ord + 1
+                 weight = excluded.weight`,
+              [
+                newId(),
+                id,
+                subj.id,
+                (body.linkSubject.role_label || subj.title || "core").slice(0, 120),
+                toFiniteOrNull(body.linkSubject.weight) ?? 1.0,
+                Number(maxOrdRow?.max_ord ?? -1) + 1,
+              ]
             );
           }
         }
@@ -686,7 +699,7 @@ export async function PATCH(
           )
             ? body.createAndLinkSubject.domain_category
             : "other";
-          const createdSubj = createSubject({
+          const createdSubj = await createSubject({
             title: sTitle,
             objective: sObj,
             domain_category: domain,
@@ -696,36 +709,37 @@ export async function PATCH(
                 : "standard",
             user_id: scope,
           });
-          const maxOrdRow = db
-            .prepare(
-              "SELECT COALESCE(MAX(order_index), -1) AS max_ord FROM track_subjects WHERE track_id = ?"
-            )
-            .get(id) as { max_ord: number };
-          db.prepare(
+          const maxOrdRow = await tx.queryOne<{ max_ord: number }>(
+            "SELECT COALESCE(MAX(order_index), -1) AS max_ord FROM track_subjects WHERE track_id = ?",
+            [id]
+          );
+          await tx.execute(
             `INSERT INTO track_subjects (id, track_id, subject_id, role_label, weight, order_index)
-             VALUES (?, ?, ?, ?, ?, ?)`
-          ).run(
-            newId(),
-            id,
-            createdSubj.id,
-            (body.createAndLinkSubject.role_label || sTitle).slice(0, 120),
-            toFiniteOrNull(body.createAndLinkSubject.weight) ?? 1.0,
-            maxOrdRow.max_ord + 1
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [
+              newId(),
+              id,
+              createdSubj.id,
+              (body.createAndLinkSubject.role_label || sTitle).slice(0, 120),
+              toFiniteOrNull(body.createAndLinkSubject.weight) ?? 1.0,
+              Number(maxOrdRow?.max_ord ?? -1) + 1,
+            ]
           );
         }
 
         if (body.unlinkSubjectId) {
-          db.prepare(
-            "DELETE FROM track_subjects WHERE track_id = ? AND subject_id = ?"
-          ).run(id, body.unlinkSubjectId);
-          db.prepare(
-            "UPDATE exam_sections SET subject_id = NULL WHERE track_id = ? AND subject_id = ?"
-          ).run(id, body.unlinkSubjectId);
+          await tx.execute(
+            "DELETE FROM track_subjects WHERE track_id = ? AND subject_id = ?",
+            [id, body.unlinkSubjectId]
+          );
+          await tx.execute(
+            "UPDATE exam_sections SET subject_id = NULL WHERE track_id = ? AND subject_id = ?",
+            [id, body.unlinkSubjectId]
+          );
         }
       });
 
-      tx();
-      return NextResponse.json(hydrateTrackBundle(id, scope));
+      return NextResponse.json(await hydrateTrackBundle(id, scope));
     });
   } catch (err) {
     return errorResponse(err, 400);
@@ -738,11 +752,12 @@ export async function DELETE(
 ) {
   try {
     const { id } = await context.params;
-    return await withTrackAccess(req, id, ({ effectiveUserId }) => {
-      const db = getDb();
-      const res = db
-        .prepare("DELETE FROM goal_tracks WHERE id = ? AND user_id = ?")
-        .run(id, effectiveUserId);
+    return await withTrackAccess(req, id, async ({ effectiveUserId }) => {
+      const db = await getDbClient();
+      const res = await db.execute(
+        "DELETE FROM goal_tracks WHERE id = ? AND user_id = ?",
+        [id, effectiveUserId]
+      );
 
       if (res.changes === 0) {
         return NextResponse.json(

@@ -62,7 +62,7 @@ export async function GET(
   try {
     const user = await requireUser(req);
     const { id: subjectId } = await context.params;
-    const subject = getSubject(subjectId, getDbUserScope(user.id));
+    const subject = await getSubject(subjectId, getDbUserScope(user.id));
     if (!subject) {
       return NextResponse.json(
         { error: "Subject not found.", code: "NOT_FOUND" },
@@ -70,7 +70,7 @@ export async function GET(
       );
     }
 
-    const sessions = listTutorSessions(subjectId, user.id);
+    const sessions = await listTutorSessions(subjectId, user.id);
     return NextResponse.json({ sessions });
   } catch (err) {
     return mapTutorRouteError(err);
@@ -84,7 +84,7 @@ export async function POST(
   try {
     const user = await requireUser(req);
     const { id: subjectId } = await context.params;
-    const subject = getSubject(subjectId, getDbUserScope(user.id));
+    const subject = await getSubject(subjectId, getDbUserScope(user.id));
     if (!subject) {
       return NextResponse.json(
         { error: "Subject not found.", code: "NOT_FOUND" },
@@ -139,7 +139,7 @@ export async function POST(
       typeof rawPrompt === "string" ? rawPrompt.trim() : "";
     const revealSolution = body.revealSolution === true;
 
-    const created = createTutorSession({
+    const created = await createTutorSession({
       subjectId,
       userId: user.id,
       chunkId,
@@ -176,7 +176,7 @@ export async function POST(
           { status: 201 }
         );
       } catch (err) {
-        deleteTutorSession(created.id, user.id);
+        await deleteTutorSession(created.id, user.id);
         throw err;
       }
     }
@@ -202,7 +202,7 @@ export async function POST(
           { status: 201 }
         );
       } catch (err) {
-        deleteTutorSession(created.id, user.id);
+        await deleteTutorSession(created.id, user.id);
         throw err;
       }
     }
@@ -220,7 +220,7 @@ export async function DELETE(
   try {
     const user = await requireUser(req);
     const { id: subjectId } = await context.params;
-    const subject = getSubject(subjectId, getDbUserScope(user.id));
+    const subject = await getSubject(subjectId, getDbUserScope(user.id));
     if (!subject) {
       return NextResponse.json(
         { error: "Subject not found.", code: "NOT_FOUND" },
@@ -240,7 +240,7 @@ export async function DELETE(
       );
     }
 
-    const existing = getTutorSession(sessionId, user.id);
+    const existing = await getTutorSession(sessionId, user.id);
     if (!existing || existing.subject_id !== subjectId) {
       return NextResponse.json(
         { error: "Tutor session not found.", code: "NOT_FOUND" },
@@ -248,7 +248,7 @@ export async function DELETE(
       );
     }
 
-    const deleted = deleteTutorSession(sessionId, user.id);
+    const deleted = await deleteTutorSession(sessionId, user.id);
     if (!deleted) {
       return NextResponse.json(
         { error: "Tutor session not found.", code: "NOT_FOUND" },

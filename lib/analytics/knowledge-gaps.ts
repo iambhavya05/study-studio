@@ -1,4 +1,5 @@
-import { getDb, newId, nowIso } from "@/lib/db";
+import { newId, nowIso } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import type {
   ChunkDwellSegment,
   DiagnosedMistake,
@@ -287,23 +288,23 @@ function buildConceptLabel(
 
 /**
  * Accumulates block-level reading dwell time (capped at 60s per flush) and revisits
- * for a single user and chunk inside a SQLite transaction.
+ * for a single user and chunk inside a database transaction.
  */
-export function upsertChunkDwellSegments(input: {
+export async function upsertChunkDwellSegments(input: {
   userId: string;
   subjectId: string;
   chunkId: string;
   segments: DwellSegmentDeltaInput[];
-}): ChunkDwellSegment[] {
+}): Promise<ChunkDwellSegment[]> {
   const { userId, subjectId, chunkId, segments } = input;
   if (!Array.isArray(segments) || segments.length === 0) {
     return listChunkDwellSegments(chunkId, userId);
   }
 
-  const db = getDb();
+  const db = await getDbClient();
   const ts = nowIso();
 
-  const stmt = db.prepare(`
+  const upsertSql = `
     INSERT INTO chunk_dwell_segments (
       id, user_id, subject_id, chunk_id, block_index, block_hash, block_excerpt,
       dwell_ms, revisit_count, last_seen_at
@@ -321,9 +322,9 @@ export function upsertChunkDwellSegments(input: {
       dwell_ms = chunk_dwell_segments.dwell_ms + excluded.dwell_ms,
       revisit_count = chunk_dwell_segments.revisit_count + excluded.revisit_count,
       last_seen_at = excluded.last_seen_at
-  `);
+  `;
 
-  const tx = db.transaction(() => {
+  await db.transaction(async (tx) => {
     for (const seg of segments) {
       if (
         typeof seg.block_index !== "number" ||
@@ -349,7 +350,7 @@ export function upsertChunkDwellSegments(input: {
           ? truncateExcerpt(seg.block_excerpt, 280)
           : "";
 
-      stmt.run(
+      await tx.execute(upsertSql, [
         newId(),
         userId,
         subjectId,
@@ -359,31 +360,36 @@ export function upsertChunkDwellSegments(input: {
         blockExcerpt,
         dwellDelta,
         revisitDelta,
-        ts
-      );
+        ts,
+      ]);
     }
   });
 
-  tx();
   return listChunkDwellSegments(chunkId, userId);
 }
 
 /**
  * Lists stored dwell segments for a chunk and user ordered by block_index.
  */
-export function listChunkDwellSegments(
+export async function listChunkDwellSegments(
   chunkId: string,
   userId: string
-): ChunkDwellSegment[] {
-  return getDb()
-    .prepare(
-      `SELECT id, user_id, subject_id, chunk_id, block_index, block_hash, block_excerpt,
+): Promise<ChunkDwellSegment[]> {
+  const db = await getDbClient();
+  const rows = await db.query<ChunkDwellSegment>(
+    `SELECT id, user_id, subject_id, chunk_id, block_index, block_hash, block_excerpt,
               dwell_ms, revisit_count, last_seen_at
        FROM chunk_dwell_segments
        WHERE chunk_id = ? AND user_id = ?
-       ORDER BY block_index ASC`
-    )
-    .all(chunkId, userId) as ChunkDwellSegment[];
+       ORDER BY block_index ASC`,
+    [chunkId, userId]
+  );
+  return rows.map((r) => ({
+    ...r,
+    block_index: Number(r.block_index) || 0,
+    dwell_ms: Number(r.dwell_ms) || 0,
+    revisit_count: Number(r.revisit_count) || 0,
+  }));
 }
 
 // ---------------- PURE FRICTION SCORING ENGINE ----------------
@@ -524,20 +530,19 @@ export function computeBlockFrictionScore(
  * Recomputes ranked knowledge gaps for a subject & user by fusing dwell segments,
  * doubts, red/orange highlights, missed evaluation questions, and Socratic tutor mistakes.
  */
-export function recomputeSubjectKnowledgeGaps(
+export async function recomputeSubjectKnowledgeGaps(
   subjectId: string,
   userId: string
-): KnowledgeGap[] {
-  const db = getDb();
+): Promise<KnowledgeGap[]> {
+  const db = await getDbClient();
 
-  const chunks = db
-    .prepare(
-      `SELECT id, subject_id, chapter_title, topic_title, order_index, content_markdown
+  const chunks = await db.query<SubjectChunkRow>(
+    `SELECT id, subject_id, chapter_title, topic_title, order_index, content_markdown
        FROM chunks
        WHERE subject_id = ?
-       ORDER BY order_index ASC`
-    )
-    .all(subjectId) as SubjectChunkRow[];
+       ORDER BY order_index ASC`,
+    [subjectId]
+  );
   const chunkMap = new Map<string, SubjectChunkRow>(
     chunks.map((c) => [c.id, c])
   );
@@ -545,15 +550,20 @@ export function recomputeSubjectKnowledgeGaps(
     chunks.map((c) => [c.id, splitMarkdownBlocks(c.content_markdown)])
   );
 
-  const dwellRows = db
-    .prepare(
-      `SELECT id, user_id, subject_id, chunk_id, block_index, block_hash, block_excerpt,
+  const rawDwellRows = await db.query<ChunkDwellSegment>(
+    `SELECT id, user_id, subject_id, chunk_id, block_index, block_hash, block_excerpt,
               dwell_ms, revisit_count, last_seen_at
        FROM chunk_dwell_segments
        WHERE subject_id = ? AND user_id = ?
-       ORDER BY chunk_id ASC, block_index ASC`
-    )
-    .all(subjectId, userId) as ChunkDwellSegment[];
+       ORDER BY chunk_id ASC, block_index ASC`,
+    [subjectId, userId]
+  );
+  const dwellRows = rawDwellRows.map((r) => ({
+    ...r,
+    block_index: Number(r.block_index) || 0,
+    dwell_ms: Number(r.dwell_ms) || 0,
+    revisit_count: Number(r.revisit_count) || 0,
+  }));
 
   const dwellByChunk = new Map<string, ChunkDwellSegment[]>();
   for (const row of dwellRows) {
@@ -596,14 +606,16 @@ export function recomputeSubjectKnowledgeGaps(
       : DEFAULT_MS_PER_WORD;
 
   // Doubts (user role only)
-  const doubtRows = db
-    .prepare(
-      `SELECT d.chunk_id, d.message_markdown
+  const doubtRows = await db.query<{
+    chunk_id: string;
+    message_markdown: string;
+  }>(
+    `SELECT d.chunk_id, d.message_markdown
        FROM doubts d
        JOIN chunks c ON c.id = d.chunk_id
-       WHERE c.subject_id = ? AND d.role = 'user'`
-    )
-    .all(subjectId) as { chunk_id: string; message_markdown: string }[];
+       WHERE c.subject_id = ? AND d.role = 'user'`,
+    [subjectId]
+  );
   const doubtsByChunk = new Map<string, string[]>();
   for (const row of doubtRows) {
     const list = doubtsByChunk.get(row.chunk_id) ?? [];
@@ -612,13 +624,15 @@ export function recomputeSubjectKnowledgeGaps(
   }
 
   // Red & Orange highlights
-  const highlightRows = db
-    .prepare(
-      `SELECT chunk_id, exact_text
+  const highlightRows = await db.query<{
+    chunk_id: string;
+    exact_text: string;
+  }>(
+    `SELECT chunk_id, exact_text
        FROM highlights
-       WHERE subject_id = ? AND color IN ('red', 'orange')`
-    )
-    .all(subjectId) as { chunk_id: string; exact_text: string }[];
+       WHERE subject_id = ? AND color IN ('red', 'orange')`,
+    [subjectId]
+  );
   const highlightsByChunk = new Map<string, string[]>();
   for (const row of highlightRows) {
     const list = highlightsByChunk.get(row.chunk_id) ?? [];
@@ -627,32 +641,33 @@ export function recomputeSubjectKnowledgeGaps(
   }
 
   // Evaluation misses (ai_score < 60)
-  const evalMissRows = db
-    .prepare(
-      `SELECT eq.chunk_id, COUNT(*) AS miss_count
+  const evalMissRows = await db.query<{
+    chunk_id: string;
+    miss_count: number | string;
+  }>(
+    `SELECT eq.chunk_id, COUNT(*) AS miss_count
        FROM evaluation_questions eq
        JOIN evaluations e ON e.id = eq.evaluation_id
        WHERE e.subject_id = ?
          AND eq.ai_score IS NOT NULL
          AND eq.ai_score < 60
-       GROUP BY eq.chunk_id`
-    )
-    .all(subjectId) as { chunk_id: string; miss_count: number }[];
+       GROUP BY eq.chunk_id`,
+    [subjectId]
+  );
   const evalMissesByChunk = new Map<string, number>(
     evalMissRows.map((r) => [r.chunk_id, Number(r.miss_count) || 0])
   );
 
   // Tutor session diagnosed mistakes
-  const tutorRows = db
-    .prepare(
-      `SELECT chunk_id, diagnosed_mistakes_json
-       FROM tutor_sessions
-       WHERE subject_id = ? AND user_id = ?`
-    )
-    .all(subjectId, userId) as {
+  const tutorRows = await db.query<{
     chunk_id: string | null;
     diagnosed_mistakes_json: string;
-  }[];
+  }>(
+    `SELECT chunk_id, diagnosed_mistakes_json
+       FROM tutor_sessions
+       WHERE subject_id = ? AND user_id = ?`,
+    [subjectId, userId]
+  );
 
   const tutorMistakesByChunk = new Map<string, DiagnosedMistake[]>();
   const unlinkedTutorMistakes = new Map<string, DiagnosedMistake[]>();
@@ -905,14 +920,15 @@ export function recomputeSubjectKnowledgeGaps(
     );
 
   // Reconcile against existing persisted gaps (preserving 'resolved' unless score jumps > +15)
-  const existingRows = db
-    .prepare(
-      `SELECT id, user_id, subject_id, chunk_id, block_index, concept_label,
+  const existingRows = await db.query<
+    Omit<RawKnowledgeGapRow, "chunk_title">
+  >(
+    `SELECT id, user_id, subject_id, chunk_id, block_index, concept_label,
               gap_score, signals_json, status, updated_at
        FROM knowledge_gaps
-       WHERE subject_id = ? AND user_id = ?`
-    )
-    .all(subjectId, userId) as Omit<RawKnowledgeGapRow, "chunk_title">[];
+       WHERE subject_id = ? AND user_id = ?`,
+    [subjectId, userId]
+  );
 
   const existingByKey = new Map<string, Omit<RawKnowledgeGapRow, "chunk_title">>();
   for (const row of existingRows) {
@@ -923,26 +939,24 @@ export function recomputeSubjectKnowledgeGaps(
   const ts = nowIso();
   const retainedIds = new Set<string>();
 
-  const insertStmt = db.prepare(`
+  const insertSql = `
     INSERT INTO knowledge_gaps (
       id, user_id, subject_id, chunk_id, block_index, concept_label,
       gap_score, signals_json, status, updated_at
     )
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  `;
 
-  const updateStmt = db.prepare(`
+  const updateSql = `
     UPDATE knowledge_gaps
     SET chunk_id = ?, block_index = ?, concept_label = ?, gap_score = ?,
         signals_json = ?, status = ?, updated_at = ?
     WHERE id = ? AND user_id = ?
-  `);
+  `;
 
-  const deleteStmt = db.prepare(
-    `DELETE FROM knowledge_gaps WHERE id = ? AND user_id = ?`
-  );
+  const deleteSql = `DELETE FROM knowledge_gaps WHERE id = ? AND user_id = ?`;
 
-  const tx = db.transaction(() => {
+  await db.transaction(async (tx) => {
     for (const { cand, friction } of qualified) {
       const existing = existingByKey.get(cand.key);
       const signalsJson = JSON.stringify(friction.signals);
@@ -956,7 +970,7 @@ export function recomputeSubjectKnowledgeGaps(
             nextStatus = "open";
           }
         }
-        updateStmt.run(
+        await tx.execute(updateSql, [
           cand.chunkId,
           cand.blockIndex,
           cand.conceptLabel,
@@ -965,12 +979,12 @@ export function recomputeSubjectKnowledgeGaps(
           nextStatus,
           ts,
           existing.id,
-          userId
-        );
+          userId,
+        ]);
       } else {
         const id = newId();
         retainedIds.add(id);
-        insertStmt.run(
+        await tx.execute(insertSql, [
           id,
           userId,
           subjectId,
@@ -980,41 +994,40 @@ export function recomputeSubjectKnowledgeGaps(
           friction.score,
           signalsJson,
           "open",
-          ts
-        );
+          ts,
+        ]);
       }
     }
 
     for (const existing of existingRows) {
       if (!retainedIds.has(existing.id)) {
-        deleteStmt.run(existing.id, userId);
+        await tx.execute(deleteSql, [existing.id, userId]);
       }
     }
   });
 
-  tx();
   return listSubjectKnowledgeGaps(subjectId, userId);
 }
 
 /**
  * Lists all knowledge gaps for a subject & user ordered by gap_score DESC.
  */
-export function listSubjectKnowledgeGaps(
+export async function listSubjectKnowledgeGaps(
   subjectId: string,
   userId: string
-): KnowledgeGap[] {
-  const rows = getDb()
-    .prepare(
-      `SELECT kg.id, kg.user_id, kg.subject_id, kg.chunk_id,
+): Promise<KnowledgeGap[]> {
+  const db = await getDbClient();
+  const rows = await db.query<RawKnowledgeGapRow>(
+    `SELECT kg.id, kg.user_id, kg.subject_id, kg.chunk_id,
               c.topic_title AS chunk_title,
               kg.block_index, kg.concept_label, kg.gap_score,
               kg.signals_json, kg.status, kg.updated_at
        FROM knowledge_gaps kg
        LEFT JOIN chunks c ON c.id = kg.chunk_id
        WHERE kg.subject_id = ? AND kg.user_id = ?
-       ORDER BY kg.gap_score DESC, kg.updated_at DESC`
-    )
-    .all(subjectId, userId) as RawKnowledgeGapRow[];
+       ORDER BY kg.gap_score DESC, kg.updated_at DESC`,
+    [subjectId, userId]
+  );
 
   return rows.map(hydrateGapRow);
 }
@@ -1023,48 +1036,46 @@ export function listSubjectKnowledgeGaps(
  * Updates the status ('open' | 'practicing' | 'resolved') of a knowledge gap
  * owned by the specified user (and optionally scoped to a subject).
  */
-export function updateKnowledgeGapStatus(input: {
+export async function updateKnowledgeGapStatus(input: {
   gapId: string;
   userId: string;
   status: KnowledgeGapStatus;
   subjectId?: string;
-}): KnowledgeGap | null {
+}): Promise<KnowledgeGap | null> {
   const { gapId, userId, status, subjectId } = input;
   if (status !== "open" && status !== "practicing" && status !== "resolved") {
     return null;
   }
 
-  const db = getDb();
+  const db = await getDbClient();
   const ts = nowIso();
   const res = subjectId
-    ? db
-        .prepare(
-          `UPDATE knowledge_gaps
+    ? await db.execute(
+        `UPDATE knowledge_gaps
            SET status = ?, updated_at = ?
-           WHERE id = ? AND user_id = ? AND subject_id = ?`
-        )
-        .run(status, ts, gapId, userId, subjectId)
-    : db
-        .prepare(
-          `UPDATE knowledge_gaps
+           WHERE id = ? AND user_id = ? AND subject_id = ?`,
+        [status, ts, gapId, userId, subjectId]
+      )
+    : await db.execute(
+        `UPDATE knowledge_gaps
            SET status = ?, updated_at = ?
-           WHERE id = ? AND user_id = ?`
-        )
-        .run(status, ts, gapId, userId);
+           WHERE id = ? AND user_id = ?`,
+        [status, ts, gapId, userId]
+      );
 
   if (res.changes === 0) return null;
 
-  const row = db
-    .prepare(
+  const row =
+    (await db.queryOne<RawKnowledgeGapRow>(
       `SELECT kg.id, kg.user_id, kg.subject_id, kg.chunk_id,
               c.topic_title AS chunk_title,
               kg.block_index, kg.concept_label, kg.gap_score,
               kg.signals_json, kg.status, kg.updated_at
        FROM knowledge_gaps kg
        LEFT JOIN chunks c ON c.id = kg.chunk_id
-       WHERE kg.id = ? AND kg.user_id = ?`
-    )
-    .get(gapId, userId) as RawKnowledgeGapRow | undefined;
+       WHERE kg.id = ? AND kg.user_id = ?`,
+      [gapId, userId]
+    )) ?? undefined;
 
   return row ? hydrateGapRow(row) : null;
 }

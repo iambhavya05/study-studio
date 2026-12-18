@@ -1,0 +1,15 @@
+.env*
+.vercel
+.next
+node_modules
+backups
+data/*.db
+data/*.db-*
+data/uploads
+data/visuals
+data/audio
+data/media
+data/vault
+tests/fixtures
+.agents
+_archive

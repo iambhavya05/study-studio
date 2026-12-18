@@ -21,7 +21,7 @@ export async function GET(
     await connection();
     const { path: segments } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertAssetSegmentOwnership(segments, scope);
+      await assertAssetSegmentOwnership(segments, scope);
 
       const rel = segments.join("/");
       const root = path.resolve(VISUALS_DIR);

@@ -950,7 +950,7 @@ function ExamPrepWizardInner({
                 : "text",
           charCount: res.summary.length,
           ocrUsed: res.sourceType === "image",
-          ocrModel: res.modelUsed === "gemini-4-hydrogen" ? "gemini-4-hydrogen" : null,
+          ocrModel: res.modelUsed === "gemini-helium" ? "gemini-helium" : null,
           warning: res.warnings[0] ?? null,
         });
       }

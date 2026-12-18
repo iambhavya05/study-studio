@@ -83,8 +83,8 @@ export async function POST(
   try {
     const { id: materialId } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      const material = getMaterial(materialId);
-      const watchState = getVideoWatchState(materialId);
+      const material = await getMaterial(materialId);
+      const watchState = await getVideoWatchState(materialId);
       if (!material && !watchState) {
         return NextResponse.json(
           { error: "Study material not found." },
@@ -93,7 +93,7 @@ export async function POST(
       }
 
       const subjectId = material?.subject_id || watchState!.subject_id;
-      assertSubjectOwnership(subjectId, scope);
+      await assertSubjectOwnership(subjectId, scope);
 
     let body: Record<string, unknown>;
     try {
@@ -134,7 +134,7 @@ export async function POST(
         );
       }
       if (rawChunkId.trim()) {
-        const chunk = getChunk(rawChunkId.trim());
+        const chunk = await getChunk(rawChunkId.trim());
         if (!chunk || chunk.subject_id !== subjectId) {
           return NextResponse.json(
             { error: "chunkId does not belong to this subject." },
@@ -152,10 +152,13 @@ export async function POST(
         : `Video frame at ${formattedTs}`;
 
     const rawVideoId = body.videoId ?? body.video_id;
+    const materialSource = material?.source_ref
+      ? null
+      : await getMaterialSource(materialId);
     const sourceFallback = material?.source_ref
       ? extractYoutubeVideoId(material.source_ref)
-      : getMaterialSource(materialId)?.original_ref
-        ? extractYoutubeVideoId(getMaterialSource(materialId)!.original_ref)
+      : materialSource?.original_ref
+        ? extractYoutubeVideoId(materialSource.original_ref)
         : null;
 
     const resolvedVideoId =
@@ -206,7 +209,7 @@ export async function POST(
         );
       }
 
-      const asset = saveMediaAssetBuffer({
+      const asset = await saveMediaAssetBuffer({
         subjectId,
         materialId,
         chunkId,
@@ -242,7 +245,7 @@ export async function POST(
       );
     }
 
-    const asset = saveMediaAssetBuffer({
+    const asset = await saveMediaAssetBuffer({
       subjectId,
       materialId,
       chunkId,

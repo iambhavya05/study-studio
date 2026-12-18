@@ -19,8 +19,8 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withSubjectAccess(req, id, () =>
-      NextResponse.json({ evaluations: listEvaluationsBySubject(id) })
+    return await withSubjectAccess(req, id, async () =>
+      NextResponse.json({ evaluations: await listEvaluationsBySubject(id) })
     );
   } catch (err) {
     return errorResponse(err, 401);
@@ -44,8 +44,8 @@ export async function POST(
       planned_duration_min?: number;
     };
 
-    const allChunks = listChunksBySubject(subjectId);
-    const activeChunks = filterActiveChunksForSubject(subjectId, allChunks);
+    const allChunks = await listChunksBySubject(subjectId);
+    const activeChunks = await filterActiveChunksForSubject(subjectId, allChunks);
     const activeChunkSet = new Set(activeChunks.map((c) => c.id));
     const allChunkSet = new Set(allChunks.map((c) => c.id));
     const requestedValidIds = (body.chunk_ids || []).filter((cid) =>
@@ -105,7 +105,7 @@ export async function POST(
       plannedDurationMin,
     });
 
-    const created = createEvaluationWithQuestions({
+    const created = await createEvaluationWithQuestions({
       subject_id: subjectId,
       title: body.title?.trim() || draft.title,
       syllabus_chunk_ids: selectedChunkIds,

@@ -19,12 +19,12 @@ export async function POST(req: NextRequest) {
         localBaseUrl?: string;
       };
 
-      const current = getPublicSettings(scope);
+      const current = await getPublicSettings(scope);
       const provider: AIProviderId = isValidAIProvider(body.aiProvider)
         ? body.aiProvider
         : current.aiProvider;
       const rawModel =
-        body.aiModel?.trim() || current.aiModel || "gemini-4-hydrogen";
+        body.aiModel?.trim() || current.aiModel || "gemini-helium";
       const model =
         provider === "gemini"
           ? normalizeDeprecatedGeminiModel(rawModel)

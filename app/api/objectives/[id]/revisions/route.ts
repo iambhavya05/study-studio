@@ -5,7 +5,8 @@ import {
   EntityNotFoundError,
   withUserScope,
 } from "@/lib/auth/guards";
-import { getDb, LOCAL_GUEST_USER_ID } from "@/lib/db";
+import { LOCAL_GUEST_USER_ID } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import {
   createObjectiveRevision,
   listObjectiveRevisions,
@@ -43,17 +44,19 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      const db = getDb();
-      const obj = db
-        .prepare("SELECT id, track_id FROM objectives WHERE id = ?")
-        .get(id) as { id: string; track_id: string } | undefined;
+    return await withUserScope(req, async ({ scope }) => {
+      const db = await getDbClient();
+      const obj =
+        (await db.queryOne<{ id: string; track_id: string }>(
+          "SELECT id, track_id FROM objectives WHERE id = ?",
+          [id]
+        )) ?? undefined;
       if (!obj) {
         throw new EntityNotFoundError("Objective not found.");
       }
 
-      assertTrackOwnership(obj.track_id, scope ?? LOCAL_GUEST_USER_ID);
-      return NextResponse.json(listObjectiveRevisions(id, db));
+      await assertTrackOwnership(obj.track_id, scope ?? LOCAL_GUEST_USER_ID);
+      return NextResponse.json(await listObjectiveRevisions(id, db));
     });
   } catch (err) {
     return errorResponse(err, 400);
@@ -67,15 +70,17 @@ export async function POST(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      const db = getDb();
-      const obj = db
-        .prepare("SELECT id, track_id FROM objectives WHERE id = ?")
-        .get(id) as { id: string; track_id: string } | undefined;
+      const db = await getDbClient();
+      const obj =
+        (await db.queryOne<{ id: string; track_id: string }>(
+          "SELECT id, track_id FROM objectives WHERE id = ?",
+          [id]
+        )) ?? undefined;
       if (!obj) {
         throw new EntityNotFoundError("Objective not found.");
       }
 
-      assertTrackOwnership(obj.track_id, scope ?? LOCAL_GUEST_USER_ID);
+      await assertTrackOwnership(obj.track_id, scope ?? LOCAL_GUEST_USER_ID);
 
       const body = (await req.json().catch(() => ({}))) as {
         revisionType?: unknown;
@@ -96,7 +101,7 @@ export async function POST(
         targetScore?: unknown;
       };
 
-      const result = createObjectiveRevision(
+      const result = await createObjectiveRevision(
         {
           objectiveId: id,
           revisionType: body.revisionType as ObjectiveRevisionType,

@@ -14,8 +14,8 @@ import { withUserScope } from "@/lib/auth/guards";
 export async function GET(req: NextRequest) {
   try {
     await connection();
-    return await withUserScope(req, ({ scope }) =>
-      NextResponse.json(getPublicSettings(scope))
+    return await withUserScope(req, async ({ scope }) =>
+      NextResponse.json(await getPublicSettings(scope))
     );
   } catch (err) {
     return errorResponse(err, 401);
@@ -46,20 +46,20 @@ export async function PUT(req: NextRequest) {
           { status: 400 }
         );
       }
-      setSetting("ai_provider", targetProvider, scope);
+      await setSetting("ai_provider", targetProvider, scope);
     }
 
-    const activeProv = targetProvider || getPublicSettings(scope).aiProvider;
+    const activeProv = targetProvider || (await getPublicSettings(scope)).aiProvider;
 
     if (body.clearProviderKey && isValidAIProvider(body.clearProviderKey)) {
-      deleteSetting(getProviderKeySettingName(body.clearProviderKey), scope);
+      await deleteSetting(getProviderKeySettingName(body.clearProviderKey), scope);
     } else if (body.clearApiKey) {
-      deleteSetting(getProviderKeySettingName(activeProv), scope);
+      await deleteSetting(getProviderKeySettingName(activeProv), scope);
     } else if (
       typeof body.apiKey === "string" &&
       body.apiKey.trim().length > 0
     ) {
-      setSetting(
+      await setSetting(
         getProviderKeySettingName(activeProv),
         body.apiKey.trim(),
         scope
@@ -67,11 +67,11 @@ export async function PUT(req: NextRequest) {
     }
 
     if (typeof body.localBaseUrl === "string") {
-      setSetting("local_base_url", body.localBaseUrl.trim(), scope);
+      await setSetting("local_base_url", body.localBaseUrl.trim(), scope);
     }
 
     if (typeof body.aiModel === "string" && body.aiModel.trim().length > 0) {
-      setSetting("ai_model", body.aiModel.trim(), scope);
+      await setSetting("ai_model", body.aiModel.trim(), scope);
     }
 
     if (body.defaultLanguage !== undefined) {
@@ -81,10 +81,10 @@ export async function PUT(req: NextRequest) {
           { status: 400 }
         );
       }
-      setSetting("default_language", body.defaultLanguage, scope);
+      await setSetting("default_language", body.defaultLanguage, scope);
     }
 
-    return NextResponse.json(getPublicSettings(scope));
+    return NextResponse.json(await getPublicSettings(scope));
     });
   } catch (err) {
     return errorResponse(err, 400);

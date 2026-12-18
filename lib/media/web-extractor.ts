@@ -432,7 +432,7 @@ export async function extractWebMediaAssets(params: {
         continue;
       }
 
-      const asset = saveMediaAssetBuffer({
+      const asset = await saveMediaAssetBuffer({
         subjectId,
         materialId,
         originType: "web_image",

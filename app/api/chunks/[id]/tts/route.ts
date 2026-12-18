@@ -10,7 +10,7 @@ export async function POST(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      const chunk = assertChunkOwnership(id, scope);
+      const chunk = await assertChunkOwnership(id, scope);
       const { fileName, cached } = await aiProvider.generateChunkTtsAudio({
         chunkId: chunk.id,
         contentMarkdown: chunk.content_markdown,

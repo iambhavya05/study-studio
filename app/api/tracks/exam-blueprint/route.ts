@@ -1274,7 +1274,7 @@ export async function POST(req: NextRequest) {
         if (!pdfBuffer || pdfBuffer.byteLength === 0) {
           return { text: "", notice: `${label} was empty (0 bytes).` };
         }
-        const canVisionOcr = hasConfiguredApiKey();
+        const canVisionOcr = await hasConfiguredApiKey();
         const ocrFallback = canVisionOcr ? "gemini_vision" : "tesseract_local";
         let text = "";
         try {
@@ -1355,7 +1355,7 @@ export async function POST(req: NextRequest) {
           } else if (uploadInfo.kind === "text") {
             uploadedFileText = buffer.toString("utf-8").trim();
           } else {
-            if (!hasConfiguredApiKey()) {
+            if (!(await hasConfiguredApiKey())) {
               return NextResponse.json(
                 {
                   error:
@@ -1524,7 +1524,7 @@ export async function POST(req: NextRequest) {
         ];
       }
 
-      if (!useAi || !hasConfiguredApiKey()) {
+      if (!useAi || !(await hasConfiguredApiKey())) {
         return NextResponse.json({
           blueprint: deterministic,
           usedAi: false,

@@ -21,7 +21,7 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withSubjectAccess(req, id, () => {
+    return await withSubjectAccess(req, id, async () => {
       const sp = req.nextUrl.searchParams;
       const rawChunkId = sp.get("chunkId");
       const chunkId =
@@ -44,7 +44,7 @@ export async function GET(
       const rawPinned = sp.get("pinned");
       const pinnedOnly = rawPinned === "true" || rawPinned === "1";
 
-      const items = listManagedAiContent(id, {
+      const items = await listManagedAiContent(id, {
         chunkId,
         kind,
         pinnedOnly,
@@ -107,7 +107,7 @@ export async function POST(
       });
 
       if (isPinned && !artifact.is_pinned) {
-        updateAiContentItem({
+        await updateAiContentItem({
           id: artifact.id,
           kind: "studio_artifact",
           is_pinned: true,
@@ -115,7 +115,7 @@ export async function POST(
         artifact = { ...artifact, is_pinned: true };
       }
 
-      const item = getManagedAiContentItem(artifact.id, "studio_artifact");
+      const item = await getManagedAiContentItem(artifact.id, "studio_artifact");
       return NextResponse.json({ artifact, item }, { status: 201 });
     }
 
@@ -139,7 +139,7 @@ export async function POST(
       );
     }
 
-    const artifact = createStudioArtifact({
+    const artifact = await createStudioArtifact({
       subjectId,
       chunkId,
       artifactType,
@@ -147,7 +147,7 @@ export async function POST(
       payloadJson,
       isPinned,
     });
-    const item = getManagedAiContentItem(artifact.id, "studio_artifact");
+    const item = await getManagedAiContentItem(artifact.id, "studio_artifact");
     return NextResponse.json({ artifact, item }, { status: 201 });
     });
   } catch (err) {

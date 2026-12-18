@@ -2,11 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { connection } from "next/server";
 import {
   createLiveSession,
-  getDb,
   getSetting,
   listChunksBySubject,
   listLiveSessionsBySubject,
 } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import { filterActiveChunksForSubject } from "@/lib/materials/store";
 import { aiProvider } from "@/lib/ai/provider";
 import {
@@ -46,10 +46,10 @@ export async function GET(req: NextRequest) {
         { status: 400 }
       );
     }
-    return await withUserScope(req, ({ scope }) => {
-      assertSubjectOwnership(subjectId, scope);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertSubjectOwnership(subjectId, scope);
       return NextResponse.json({
-        sessions: listLiveSessionsBySubject(subjectId),
+        sessions: await listLiveSessionsBySubject(subjectId),
       });
     });
   } catch (err) {
@@ -85,15 +85,15 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const subject = assertSubjectOwnership(body.subject_id, scope);
+      const subject = await assertSubjectOwnership(body.subject_id, scope);
 
     const sessionType: LiveSessionType =
       body.session_type === "interview" || body.session_type === "simulation"
         ? body.session_type
         : "study_live_chat";
 
-    const allChunks = listChunksBySubject(subject.id);
-    const activeChunks = filterActiveChunksForSubject(subject.id, allChunks);
+    const allChunks = await listChunksBySubject(subject.id);
+    const activeChunks = await filterActiveChunksForSubject(subject.id, allChunks);
     const activeChunkMap = new Map(activeChunks.map((c) => [c.id, c]));
     const allChunkMap = new Map(allChunks.map((c) => [c.id, c]));
 
@@ -168,7 +168,7 @@ export async function POST(req: NextRequest) {
         : null;
 
     if (trackId) {
-      assertTrackOwnership(trackId, scope ?? "");
+      await assertTrackOwnership(trackId, scope ?? "");
     }
 
     const simulationRole: SimulationRole | null = isTeachToMaster
@@ -196,7 +196,7 @@ export async function POST(req: NextRequest) {
         ? body.difficulty
         : "medium";
 
-    const fallbackLang = (getSetting("default_language") ||
+    const fallbackLang = ((await getSetting("default_language")) ||
       "english") as LanguageMode;
     const languageMode: LanguageMode = isValidLanguageMode(body.language_mode)
       ? body.language_mode
@@ -207,7 +207,7 @@ export async function POST(req: NextRequest) {
       Math.max(60, Math.round((Number(body.planned_duration_min) || 5) * 60))
     );
 
-    const session = createLiveSession({
+    const session = await createLiveSession({
       subject_id: subject.id,
       chunk_id: body.chunk_id ?? syllabusIds[0] ?? null,
       session_type: sessionType,
@@ -222,37 +222,37 @@ export async function POST(req: NextRequest) {
     const groundedChunks = activeChunks.filter((c) => syllabusIds.includes(c.id));
     let systemPrompt = "";
     if (isTeachToMaster && trackId) {
-      const db = getDb();
-      const trackRow = db
-        .prepare("SELECT title FROM goal_tracks WHERE id = ?")
-        .get(trackId) as { title: string } | undefined;
+      const db = await getDbClient();
+      const trackRow =
+        (await db.queryOne<{ title: string }>(
+          "SELECT title FROM goal_tracks WHERE id = ?",
+          [trackId]
+        )) ?? undefined;
       const sylNode = syllabusNodeId
-        ? (db
-            .prepare("SELECT title, description FROM syllabus_nodes WHERE id = ? AND track_id = ?")
-            .get(syllabusNodeId, trackId) as
-            | { title: string; description: string | null }
-            | undefined)
+        ? ((await db.queryOne<{ title: string; description: string | null }>(
+            "SELECT title, description FROM syllabus_nodes WHERE id = ? AND track_id = ?",
+            [syllabusNodeId, trackId]
+          )) ?? undefined)
         : undefined;
       const stageRow = stageId
-        ? (db
-            .prepare("SELECT title FROM exam_stages WHERE id = ? AND track_id = ?")
-            .get(stageId, trackId) as { title: string } | undefined)
+        ? ((await db.queryOne<{ title: string }>(
+            "SELECT title FROM exam_stages WHERE id = ? AND track_id = ?",
+            [stageId, trackId]
+          )) ?? undefined)
         : undefined;
-      const hlRows = db
-        .prepare(
-          `SELECT exact_text FROM highlights
-           WHERE subject_id = ?
-           ORDER BY created_at DESC LIMIT 8`
-        )
-        .all(subject.id) as Array<{ exact_text: string }>;
+      const hlRows = await db.query<{ exact_text: string }>(
+        `SELECT exact_text FROM highlights
+         WHERE subject_id = ?
+         ORDER BY created_at DESC LIMIT 8`,
+        [subject.id]
+      );
       const actionRows = syllabusNodeId
-        ? (db
-            .prepare(
-              `SELECT root_cause_note FROM corrective_actions
-               WHERE track_id = ? AND syllabus_node_id = ? AND status != 'verified_closed'
-               LIMIT 5`
-            )
-            .all(trackId, syllabusNodeId) as Array<{ root_cause_note: string }>)
+        ? await db.query<{ root_cause_note: string }>(
+            `SELECT root_cause_note FROM corrective_actions
+             WHERE track_id = ? AND syllabus_node_id = ? AND status != 'verified_closed'
+             LIMIT 5`,
+            [trackId, syllabusNodeId]
+          )
         : [];
       systemPrompt = buildTrackVoiceDefensePrompt({
         trackTitle: trackRow?.title || subject.title,
@@ -264,9 +264,9 @@ export async function POST(req: NextRequest) {
         correctiveNotes: actionRows.map((a) => a.root_cause_note),
       });
     } else if (isTeachToMaster) {
-      const profile = getActiveOrDefaultExamProfile();
+      const profile = await getActiveOrDefaultExamProfile();
       const node =
-        (teachNodeId ? getLearningNodeById(teachNodeId) : null) ?? {
+        (teachNodeId ? await getLearningNodeById(teachNodeId) : null) ?? {
           id: groundedChunks[0]?.id ?? subject.id,
           exam_profile_id: profile?.id ?? "",
           parent_id: null,
@@ -279,7 +279,7 @@ export async function POST(req: NextRequest) {
           estimated_minutes: 15,
           sort_order: 0,
         };
-      const provBlocks = teachNodeId ? getProvenanceBlocksForNode(teachNodeId) : [];
+      const provBlocks = teachNodeId ? await getProvenanceBlocksForNode(teachNodeId) : [];
       const refText =
         provBlocks.length > 0
           ? provBlocks

@@ -4,10 +4,17 @@ import crypto from "node:crypto";
 import { GoogleGenAI, Modality, ThinkingLevel, Type } from "@google/genai";
 import {
   AUDIO_DIR,
+  getActiveUserScope,
   getProviderKeySettingName,
   getSetting,
+  LOCAL_GUEST_USER_ID,
   VISUALS_DIR,
 } from "@/lib/db";
+import {
+  consumeAiQuotaOrThrow,
+  getManagedGeminiApiKey,
+  isByokUser,
+} from "./quota";
 import {
   BLOOM_MAP,
   DOMAIN_MAP,
@@ -308,23 +315,27 @@ interface ActiveAIConfig {
   apiKey: string;
   model: string;
   baseUrl: string;
+  isByok?: boolean;
 }
 
-function getActiveAIConfig(): ActiveAIConfig {
-  const rawProv = getSetting("ai_provider") || "gemini";
+async function getActiveAIConfig(): Promise<ActiveAIConfig> {
+  const rawProv = (await getSetting("ai_provider")) || "gemini";
   const provider: AIProviderId = isValidAIProvider(rawProv)
     ? rawProv
     : "gemini";
   const keySettingName = getProviderKeySettingName(provider);
-  const apiKey = (getSetting(keySettingName) || "").trim();
-  const rawModel = (getSetting("ai_model") || "gemini-4-hydrogen").trim();
+  const [rawUserApiKey, rawModelSetting, rawBaseUrl] = await Promise.all([
+    getSetting(keySettingName),
+    getSetting("ai_model"),
+    getSetting("local_base_url"),
+  ]);
+  const userApiKey = (rawUserApiKey || "").trim();
+  const rawModel = (rawModelSetting || "gemini-helium").trim();
   const model =
     provider === "gemini"
       ? normalizeDeprecatedGeminiModel(rawModel)
       : rawModel;
-  const baseUrl = (
-    getSetting("local_base_url") || "http://localhost:11434/v1"
-  ).trim();
+  const baseUrl = (rawBaseUrl || "http://localhost:11434/v1").trim();
 
   if (provider === "openai_compatible") {
     if (!baseUrl) {
@@ -332,7 +343,16 @@ function getActiveAIConfig(): ActiveAIConfig {
         "No Local / Custom endpoint URL is configured. Open Settings to enter your Base URL (e.g., http://localhost:11434/v1)."
       );
     }
-  } else if (!apiKey) {
+    return { provider, apiKey: userApiKey, model, baseUrl, isByok: true };
+  }
+
+  if (!userApiKey) {
+    if (provider === "gemini") {
+      const managedKey = getManagedGeminiApiKey();
+      if (managedKey) {
+        return { provider, apiKey: managedKey, model, baseUrl, isByok: false };
+      }
+    }
     const label =
       provider === "openai"
         ? "OpenAI"
@@ -344,12 +364,22 @@ function getActiveAIConfig(): ActiveAIConfig {
     );
   }
 
-  return { provider, apiKey, model, baseUrl };
+  return { provider, apiKey: userApiKey, model, baseUrl, isByok: true };
 }
 
-function getGeminiKeyOptional(): string | null {
-  const k = (getSetting("gemini_api_key") || "").trim();
-  return k || null;
+async function getGeminiKeyWithSource(): Promise<{
+  apiKey: string;
+  isByok: boolean;
+} | null> {
+  const userKey = ((await getSetting("gemini_api_key")) || "").trim();
+  if (userKey) return { apiKey: userKey, isByok: true };
+  const managedKey = getManagedGeminiApiKey();
+  if (managedKey) return { apiKey: managedKey, isByok: false };
+  return null;
+}
+
+async function getGeminiKeyOptional(): Promise<string | null> {
+  return (await getGeminiKeyWithSource())?.apiKey ?? null;
 }
 
 function buildDomainSystemFrame(
@@ -388,6 +418,8 @@ interface CompletionRequest {
   geminiSchema?: Record<string, unknown>;
   jsonDescription?: string;
   forceConfig?: ActiveAIConfig;
+  quotaContext?: { userId?: string | null; isByok?: boolean };
+  skipQuota?: boolean;
 }
 
 function toGeminiThinkingLevel(
@@ -480,21 +512,52 @@ function extractGeminiVisibleText(
 }
 
 async function runModelCompletion(req: CompletionRequest): Promise<string> {
-  const cfg = req.forceConfig ?? getActiveAIConfig();
+  const cfg = req.forceConfig ?? (await getActiveAIConfig());
   const hasAudio = req.messages.some((m) => Boolean(m.audioBase64));
+  const rawScope =
+    req.quotaContext?.userId !== undefined
+      ? req.quotaContext.userId
+      : getActiveUserScope();
+  const effectiveUserId =
+    typeof rawScope === "string" && rawScope.trim()
+      ? rawScope.trim()
+      : LOCAL_GUEST_USER_ID;
 
   // Audio clip inputs route through Gemini multimodal if available
   if (hasAudio && cfg.provider !== "gemini") {
-    const geminiKey = getGeminiKeyOptional();
-    if (!geminiKey) {
+    const geminiSource = await getGeminiKeyWithSource();
+    if (!geminiSource) {
       throw new AIProviderError(
         "Voice clip transcription requires a Gemini API key in Settings, or type your message in Push-to-Talk."
       );
     }
+    if (!req.skipQuota) {
+      await consumeAiQuotaOrThrow({
+        userId: effectiveUserId,
+        isByok: req.quotaContext?.isByok ?? geminiSource.isByok,
+      });
+    }
     return runGeminiCompletion(
-      { ...cfg, provider: "gemini", apiKey: geminiKey, model: "gemini-4-hydrogen" },
+      {
+        ...cfg,
+        provider: "gemini",
+        apiKey: geminiSource.apiKey,
+        model: "gemini-helium",
+        isByok: geminiSource.isByok,
+      },
       req
     );
+  }
+
+  if (!req.skipQuota) {
+    const effectiveIsByok =
+      req.quotaContext?.isByok ??
+      cfg.isByok ??
+      (await isByokUser(effectiveUserId, cfg.provider));
+    await consumeAiQuotaOrThrow({
+      userId: effectiveUserId,
+      isByok: effectiveIsByok,
+    });
   }
 
   switch (cfg.provider) {
@@ -825,27 +888,28 @@ class UnifiedAIProvider implements AIProvider {
   async testConnection(
     params: TestConnectionParams
   ): Promise<{ ok: boolean; model: string; message: string }> {
+    const storedProvider = await getSetting("ai_provider");
     const provider: AIProviderId =
       params.provider && isValidAIProvider(params.provider)
         ? params.provider
-        : isValidAIProvider(getSetting("ai_provider"))
-          ? (getSetting("ai_provider") as AIProviderId)
+        : isValidAIProvider(storedProvider)
+          ? (storedProvider as AIProviderId)
           : "gemini";
 
     const keyName = getProviderKeySettingName(provider);
-    const apiKey = (
-      params.apiKey?.trim() ||
-      getSetting(keyName) ||
-      ""
-    ).trim();
-    const rawModel = params.model.trim() || "gemini-4-hydrogen";
+    const [storedKey, storedBaseUrl] = await Promise.all([
+      getSetting(keyName),
+      getSetting("local_base_url"),
+    ]);
+    const apiKey = (params.apiKey?.trim() || storedKey || "").trim();
+    const rawModel = params.model.trim() || "gemini-helium";
     const model =
       provider === "gemini"
         ? normalizeDeprecatedGeminiModel(rawModel)
         : rawModel;
     const baseUrl = (
       params.baseUrl?.trim() ||
-      getSetting("local_base_url") ||
+      storedBaseUrl ||
       "http://localhost:11434/v1"
     ).trim();
 
@@ -859,7 +923,16 @@ class UnifiedAIProvider implements AIProvider {
 
     try {
       const text = await runModelCompletion({
-        forceConfig: { provider, apiKey, model, baseUrl },
+        forceConfig: {
+          provider,
+          apiKey,
+          model,
+          baseUrl,
+          isByok:
+            provider === "openai_compatible" ||
+            Boolean(params.apiKey?.trim()) ||
+            (storedKey || "").trim().length > 0,
+        },
         messages: [{ role: "user", text: "Reply with exactly: OK" }],
         temperature: 0,
         maxTokens: 1024,
@@ -1348,7 +1421,7 @@ class UnifiedAIProvider implements AIProvider {
       fs.mkdirSync(subjectVisualDir, { recursive: true });
     }
 
-    const geminiKey = getGeminiKeyOptional();
+    const geminiKey = await getGeminiKeyOptional();
     let imageGenAvailable = Boolean(geminiKey);
     const geminiAi = geminiKey ? new GoogleGenAI({ apiKey: geminiKey }) : null;
     const storyboardImageModels = [
@@ -1787,7 +1860,7 @@ class UnifiedAIProvider implements AIProvider {
       return { fileName, cached: true };
     }
 
-    const geminiKey = getGeminiKeyOptional();
+    const geminiKey = await getGeminiKeyOptional();
     if (!geminiKey) {
       throw new MissingApiKeyError(
         "Gemini API key required for Gemini Natural TTS. Using browser speech fallback."
@@ -1855,7 +1928,7 @@ class UnifiedAIProvider implements AIProvider {
     isEphemeral: boolean;
     liveModel: string;
   }> {
-    const geminiKey = getGeminiKeyOptional();
+    const geminiKey = await getGeminiKeyOptional();
     if (!geminiKey) {
       throw new MissingApiKeyError(
         "Gemini Live WebSocket requires a Gemini API key in Settings. Use Push-to-Talk / text turns with your active provider."
@@ -1939,7 +2012,7 @@ class UnifiedAIProvider implements AIProvider {
       "Could you clarify that point against the source material?";
 
     let audioFileName: string | null = null;
-    const geminiKey = getGeminiKeyOptional();
+    const geminiKey = await getGeminiKeyOptional();
     if (input.generateTtsReply && geminiKey) {
       try {
         const speechText = stripMarkdownForSpeech(aiReply).slice(0, 1800);
@@ -2697,19 +2770,21 @@ async function synthesizeSpeechToWav(
 
 export const aiProvider: AIProvider = new UnifiedAIProvider();
 
-export function hasConfiguredApiKey(): boolean {
-  const rawProv = getSetting("ai_provider") || "gemini";
+export async function hasConfiguredApiKey(): Promise<boolean> {
+  const rawProv = (await getSetting("ai_provider")) || "gemini";
   const provider: AIProviderId = isValidAIProvider(rawProv)
     ? rawProv
     : "gemini";
   if (provider === "openai_compatible") {
     return (
-      (getSetting("local_base_url") || "http://localhost:11434/v1").trim()
+      ((await getSetting("local_base_url")) || "http://localhost:11434/v1").trim()
         .length > 0
     );
   }
   const keyName = getProviderKeySettingName(provider);
-  return (getSetting(keyName) || "").trim().length > 0;
+  if (((await getSetting(keyName)) || "").trim().length > 0) return true;
+  if (provider === "gemini") return Boolean(getManagedGeminiApiKey());
+  return false;
 }
 
 export async function completeStructuredJson(opts: {

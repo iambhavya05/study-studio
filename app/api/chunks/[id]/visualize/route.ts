@@ -34,9 +34,11 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertChunkOwnership(id, scope);
-      return NextResponse.json({ visuals: listVisualExplanationsByChunk(id) });
+    return await withUserScope(req, async ({ scope }) => {
+      await assertChunkOwnership(id, scope);
+      return NextResponse.json({
+        visuals: await listVisualExplanationsByChunk(id),
+      });
     });
   } catch (err) {
     return errorResponse(err, 401);
@@ -50,8 +52,8 @@ export async function POST(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      const chunk = assertChunkOwnership(id, scope);
-      const subject = getSubject(chunk.subject_id, scope);
+      const chunk = await assertChunkOwnership(id, scope);
+      const subject = await getSubject(chunk.subject_id, scope);
       if (!subject) {
         return NextResponse.json({ error: "Subject not found." }, { status: 404 });
       }
@@ -115,7 +117,7 @@ export async function POST(
         ? "storyboard_frames"
         : "staged_diagram";
 
-    const fallbackLang = (getSetting("default_language") ||
+    const fallbackLang = ((await getSetting("default_language")) ||
       "english") as LanguageMode;
     const requestedLang = body.languageMode ?? body.language_mode;
     const languageMode: LanguageMode = isValidLanguageMode(requestedLang)
@@ -138,7 +140,7 @@ export async function POST(
       customPrompt: customPrompt || undefined,
     });
 
-    const visual = createVisualExplanation({
+    const visual = await createVisualExplanation({
       chunk_id: chunk.id,
       selected_text: selectedText,
       mode: dbMode,

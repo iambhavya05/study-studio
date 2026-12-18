@@ -26,7 +26,7 @@ export async function GET(
     }
 
     return await withUserScope(req, async ({ scope }) => {
-      assertAssetSegmentOwnership(segments, scope);
+      await assertAssetSegmentOwnership(segments, scope);
 
       const rel = segments.join("/");
       const abs = resolveSafeMediaPath(rel);

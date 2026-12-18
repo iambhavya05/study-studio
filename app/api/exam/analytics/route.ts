@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse, connection } from "next/server";
 import { errorResponse } from "@/lib/api-helpers";
-import { getDb } from "@/lib/db";
+import { withUserScope } from "@/lib/auth/guards";
+import { getDbClient } from "@/lib/db/client";
 import { syncDueReviewStates } from "@/lib/exam/fsrs";
 import { isQuestionRowIncorrect, resolveExamProfile } from "@/lib/exam/planner";
 import type {
@@ -450,594 +451,599 @@ interface AnalyticsReport {
 export async function GET(req: NextRequest) {
   try {
     await connection();
+    return await withUserScope(req, async () => {
 
-    const requestedProfileId =
-      req.nextUrl.searchParams.get("examProfileId")?.trim() || null;
-    const format = (
-      req.nextUrl.searchParams.get("format")?.trim() || "json"
-    ).toLowerCase();
+      const requestedProfileId =
+        req.nextUrl.searchParams.get("examProfileId")?.trim() || null;
+      const format = (
+        req.nextUrl.searchParams.get("format")?.trim() || "json"
+      ).toLowerCase();
 
-    if (format !== "json" && format !== "csv" && format !== "md") {
-      return NextResponse.json(
-        { error: "format must be one of: json, csv, md." },
-        { status: 400 }
-      );
-    }
+      if (format !== "json" && format !== "csv" && format !== "md") {
+        return NextResponse.json(
+          { error: "format must be one of: json, csv, md." },
+          { status: 400 }
+        );
+      }
 
-    const profile = resolveExamProfile(requestedProfileId);
-    if (!profile) {
-      return NextResponse.json(
-        {
-          error: requestedProfileId
-            ? `Exam profile "${requestedProfileId}" not found.`
-            : "No active exam profile found.",
-        },
-        { status: 404 }
-      );
-    }
+      const profile = await resolveExamProfile(requestedProfileId);
+      if (!profile) {
+        return NextResponse.json(
+          {
+            error: requestedProfileId
+              ? `Exam profile "${requestedProfileId}" not found.`
+              : "No active exam profile found.",
+          },
+          { status: 404 }
+        );
+      }
 
-    const now = new Date();
-    syncDueReviewStates(profile.id, now);
-    const db = getDb();
+      const now = new Date();
+      await syncDueReviewStates(profile.id, now);
+      const db = await getDbClient();
 
-    // 1. Knowledge & Gaps
-    const nodeRows = db
-      .prepare(
+      // 1. Knowledge & Gaps
+      const nodeRows = await db.query<AnalyticsNodeRow>(
         `SELECT n.id, n.section_key, n.title, n.kind, n.exam_weightage, n.sort_order,
                 COALESCE(m.state, 'untested') AS state,
                 m.stability, m.difficulty, m.reps, m.lapses
          FROM learning_nodes n
          LEFT JOIN node_mastery_fsrs m ON m.node_id = n.id
          WHERE n.exam_profile_id = ?
-         ORDER BY n.sort_order ASC`
-      )
-      .all(profile.id) as AnalyticsNodeRow[];
+         ORDER BY n.sort_order ASC`,
+        [profile.id]
+      );
 
-    const sectionLabelMap = new Map<string, string>();
-    const sectionWeightageMap = new Map<string, number>();
-    for (const sec of profile.config.sections ?? []) {
-      if (sec.section_key && sec.label) {
-        sectionLabelMap.set(sec.section_key, sec.label);
+      const sectionLabelMap = new Map<string, string>();
+      const sectionWeightageMap = new Map<string, number>();
+      for (const sec of profile.config.sections ?? []) {
+        if (sec.section_key && sec.label) {
+          sectionLabelMap.set(sec.section_key, sec.label);
+        }
+        if (sec.section_key && typeof sec.weightage_percent === "number") {
+          sectionWeightageMap.set(sec.section_key, sec.weightage_percent);
+        }
       }
-      if (sec.section_key && typeof sec.weightage_percent === "number") {
-        sectionWeightageMap.set(sec.section_key, sec.weightage_percent);
+
+      const fsrsCounts: Record<FSRSNodeState, number> = {
+        untested: 0,
+        shaky: 0,
+        exam_ready: 0,
+        review_due: 0,
+      };
+
+      const totalDeclaredWeight = nodeRows.reduce(
+        (sum, n) => sum + Math.max(0, Number(n.exam_weightage ?? 0)),
+        0
+      );
+      const useExplicitWeights = totalDeclaredWeight > 0;
+
+      let globalWeightSum = 0;
+      let globalReadinessSum = 0;
+
+      const sectionBuckets = new Map<
+        string,
+        {
+          nodes: AnalyticsNodeRow[];
+          counts: Record<FSRSNodeState, number>;
+          weightSum: number;
+          readinessSum: number;
+          equalReadinessSum: number;
+        }
+      >();
+
+      const nodeLookup = new Map<
+        string,
+        AnalyticsNodeRow & { effectiveState: FSRSNodeState }
+      >();
+
+      for (const node of nodeRows) {
+        const state: FSRSNodeState = node.state ?? "untested";
+        fsrsCounts[state] += 1;
+        nodeLookup.set(node.id, { ...node, effectiveState: state });
+
+        const nodeWeight = useExplicitWeights
+          ? Math.max(0, Number(node.exam_weightage ?? 0))
+          : 1;
+        const readinessFactor =
+          state === "exam_ready"
+            ? 1
+            : state === "review_due"
+              ? 0.65
+              : state === "shaky"
+                ? 0.25
+                : 0;
+
+        globalWeightSum += nodeWeight;
+        globalReadinessSum += nodeWeight * readinessFactor;
+
+        const secKey = node.section_key || "general";
+        let bucket = sectionBuckets.get(secKey);
+        if (!bucket) {
+          bucket = {
+            nodes: [],
+            counts: { untested: 0, shaky: 0, exam_ready: 0, review_due: 0 },
+            weightSum: 0,
+            readinessSum: 0,
+            equalReadinessSum: 0,
+          };
+          sectionBuckets.set(secKey, bucket);
+        }
+        bucket.nodes.push(node);
+        bucket.counts[state] += 1;
+        bucket.weightSum += Math.max(0, Number(node.exam_weightage ?? 0));
+        bucket.readinessSum += nodeWeight * readinessFactor;
+        bucket.equalReadinessSum += readinessFactor;
       }
-    }
 
-    const fsrsCounts: Record<FSRSNodeState, number> = {
-      untested: 0,
-      shaky: 0,
-      exam_ready: 0,
-      review_due: 0,
-    };
+      const totalNodes = nodeRows.length;
+      const coveragePct =
+        totalNodes > 0
+          ? round2(((totalNodes - fsrsCounts.untested) / totalNodes) * 100)
+          : 0;
+      const masteryPct =
+        totalNodes > 0 ? round2((fsrsCounts.exam_ready / totalNodes) * 100) : 0;
+      const weightageReadinessPct =
+        globalWeightSum > 0
+          ? round2((globalReadinessSum / globalWeightSum) * 100)
+          : 0;
 
-    const totalDeclaredWeight = nodeRows.reduce(
-      (sum, n) => sum + Math.max(0, Number(n.exam_weightage ?? 0)),
-      0
-    );
-    const useExplicitWeights = totalDeclaredWeight > 0;
+      const sectionRollups = Array.from(sectionBuckets.entries()).map(
+        ([sectionKey, bucket]) => {
+          const count = bucket.nodes.length;
+          const secUseExplicit = bucket.weightSum > 0;
+          const secDenom = secUseExplicit ? bucket.weightSum : count;
+          const secNum = secUseExplicit
+            ? bucket.readinessSum
+            : bucket.equalReadinessSum;
+          return {
+            section_key: sectionKey,
+            label: sectionLabelMap.get(sectionKey) ?? sectionKey,
+            total_nodes: count,
+            untested: bucket.counts.untested,
+            shaky: bucket.counts.shaky,
+            exam_ready: bucket.counts.exam_ready,
+            review_due: bucket.counts.review_due,
+            coverage_pct:
+              count > 0
+                ? round2(((count - bucket.counts.untested) / count) * 100)
+                : 0,
+            mastery_pct:
+              count > 0 ? round2((bucket.counts.exam_ready / count) * 100) : 0,
+            weightage_readiness_pct:
+              secDenom > 0 ? round2((secNum / secDenom) * 100) : 0,
+            weightage_percent:
+              sectionWeightageMap.get(sectionKey) ?? round2(bucket.weightSum),
+            total_weightage: round2(bucket.weightSum),
+          };
+        }
+      );
 
-    let globalWeightSum = 0;
-    let globalReadinessSum = 0;
-
-    const sectionBuckets = new Map<
-      string,
-      {
-        nodes: AnalyticsNodeRow[];
-        counts: Record<FSRSNodeState, number>;
-        weightSum: number;
-        readinessSum: number;
-        equalReadinessSum: number;
-      }
-    >();
-
-    const nodeLookup = new Map<
-      string,
-      AnalyticsNodeRow & { effectiveState: FSRSNodeState }
-    >();
-
-    for (const node of nodeRows) {
-      const state: FSRSNodeState = node.state ?? "untested";
-      fsrsCounts[state] += 1;
-      nodeLookup.set(node.id, { ...node, effectiveState: state });
-
-      const nodeWeight = useExplicitWeights
-        ? Math.max(0, Number(node.exam_weightage ?? 0))
-        : 1;
-      const readinessFactor =
-        state === "exam_ready"
-          ? 1
-          : state === "review_due"
-            ? 0.65
-            : state === "shaky"
-              ? 0.25
-              : 0;
-
-      globalWeightSum += nodeWeight;
-      globalReadinessSum += nodeWeight * readinessFactor;
-
-      const secKey = node.section_key || "general";
-      let bucket = sectionBuckets.get(secKey);
-      if (!bucket) {
-        bucket = {
-          nodes: [],
-          counts: { untested: 0, shaky: 0, exam_ready: 0, review_due: 0 },
-          weightSum: 0,
-          readinessSum: 0,
-          equalReadinessSum: 0,
-        };
-        sectionBuckets.set(secKey, bucket);
-      }
-      bucket.nodes.push(node);
-      bucket.counts[state] += 1;
-      bucket.weightSum += Math.max(0, Number(node.exam_weightage ?? 0));
-      bucket.readinessSum += nodeWeight * readinessFactor;
-      bucket.equalReadinessSum += readinessFactor;
-    }
-
-    const totalNodes = nodeRows.length;
-    const coveragePct =
-      totalNodes > 0
-        ? round2(((totalNodes - fsrsCounts.untested) / totalNodes) * 100)
-        : 0;
-    const masteryPct =
-      totalNodes > 0 ? round2((fsrsCounts.exam_ready / totalNodes) * 100) : 0;
-    const weightageReadinessPct =
-      globalWeightSum > 0
-        ? round2((globalReadinessSum / globalWeightSum) * 100)
-        : 0;
-
-    const sectionRollups = Array.from(sectionBuckets.entries()).map(
-      ([sectionKey, bucket]) => {
-        const count = bucket.nodes.length;
-        const secUseExplicit = bucket.weightSum > 0;
-        const secDenom = secUseExplicit ? bucket.weightSum : count;
-        const secNum = secUseExplicit
-          ? bucket.readinessSum
-          : bucket.equalReadinessSum;
-        return {
-          section_key: sectionKey,
-          label: sectionLabelMap.get(sectionKey) ?? sectionKey,
-          total_nodes: count,
-          untested: bucket.counts.untested,
-          shaky: bucket.counts.shaky,
-          exam_ready: bucket.counts.exam_ready,
-          review_due: bucket.counts.review_due,
-          coverage_pct:
-            count > 0
-              ? round2(((count - bucket.counts.untested) / count) * 100)
-              : 0,
-          mastery_pct:
-            count > 0 ? round2((bucket.counts.exam_ready / count) * 100) : 0,
-          weightage_readiness_pct:
-            secDenom > 0 ? round2((secNum / secDenom) * 100) : 0,
-          weightage_percent:
-            sectionWeightageMap.get(sectionKey) ?? round2(bucket.weightSum),
-          total_weightage: round2(bucket.weightSum),
-        };
-      }
-    );
-
-    const edgeRows = db
-      .prepare(
+      const edgeRows = await db.query<AnalyticsEdgeRow>(
         `SELECT e.id, e.from_node_id, e.to_node_id, e.relation_type
          FROM node_edges e
          JOIN learning_nodes fn ON fn.id = e.from_node_id
          JOIN learning_nodes tn ON tn.id = e.to_node_id
          WHERE fn.exam_profile_id = ?
            AND tn.exam_profile_id = ?
-           AND e.relation_type = 'prerequisite'`
-      )
-      .all(profile.id, profile.id) as AnalyticsEdgeRow[];
+           AND e.relation_type = 'prerequisite'`,
+        [profile.id, profile.id]
+      );
 
-    const prerequisiteAlerts = edgeRows
-      .flatMap((edge) => {
-        const prereq = nodeLookup.get(edge.from_node_id);
-        const child = nodeLookup.get(edge.to_node_id);
-        if (!prereq || !child) return [];
-        const prereqWeak =
-          prereq.effectiveState === "shaky" ||
-          prereq.effectiveState === "untested";
-        const childNeeded = child.effectiveState !== "exam_ready";
-        if (!prereqWeak || !childNeeded) return [];
+      const prerequisiteAlerts = edgeRows
+        .flatMap((edge) => {
+          const prereq = nodeLookup.get(edge.from_node_id);
+          const child = nodeLookup.get(edge.to_node_id);
+          if (!prereq || !child) return [];
+          const prereqWeak =
+            prereq.effectiveState === "shaky" ||
+            prereq.effectiveState === "untested";
+          const childNeeded = child.effectiveState !== "exam_ready";
+          if (!prereqWeak || !childNeeded) return [];
 
-        const severity: "high" | "medium" =
-          child.effectiveState === "shaky" ||
-          child.effectiveState === "review_due"
-            ? "high"
-            : "medium";
+          const severity: "high" | "medium" =
+            child.effectiveState === "shaky" ||
+            child.effectiveState === "review_due"
+              ? "high"
+              : "medium";
 
-        return [
-          {
-            edge_id: edge.id,
-            node_id: child.id,
-            child_id: child.id,
-            child_node_id: child.id,
-            child_title: child.title,
-            child_state: child.effectiveState,
-            child_weightage: Number(child.exam_weightage ?? 0),
-            prerequisite_id: prereq.id,
-            prerequisite_node_id: prereq.id,
-            prerequisite_title: prereq.title,
-            prerequisite_state: prereq.effectiveState,
-            severity,
-          },
-        ];
-      })
-      .sort((a, b) => {
-        if (a.severity !== b.severity) {
-          return a.severity === "high" ? -1 : 1;
-        }
-        return b.child_weightage - a.child_weightage;
-      });
+          return [
+            {
+              edge_id: edge.id,
+              node_id: child.id,
+              child_id: child.id,
+              child_node_id: child.id,
+              child_title: child.title,
+              child_state: child.effectiveState,
+              child_weightage: Number(child.exam_weightage ?? 0),
+              prerequisite_id: prereq.id,
+              prerequisite_node_id: prereq.id,
+              prerequisite_title: prereq.title,
+              prerequisite_state: prereq.effectiveState,
+              severity,
+            },
+          ];
+        })
+        .sort((a, b) => {
+          if (a.severity !== b.severity) {
+            return a.severity === "high" ? -1 : 1;
+          }
+          return b.child_weightage - a.child_weightage;
+        });
 
-    // 2. Performance & Mistakes
-    const eqCols = db
-      .prepare("PRAGMA table_info(evaluation_questions)")
-      .all() as Array<{ name: string }>;
-    const hasIsCorrect = eqCols.some((c) => c.name === "is_correct");
+      // 2. Performance & Mistakes
+      const hasIsCorrect =
+        db.dialect === "sqlite"
+          ? (
+              await db.query<{ name: string }>(
+                "PRAGMA table_info(evaluation_questions)"
+              )
+            ).some((c) => c.name === "is_correct")
+          : (
+              await db.query<{ column_name: string }>(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'evaluation_questions' AND column_name = 'is_correct'"
+              )
+            ).length > 0;
 
-    const qRows = db
-      .prepare(
+      const qRows = await db.query<EvaluationQuestionAnalyticsRow>(
         `SELECT eq.id, eq.question_type, eq.ai_score, eq.confidence_level, eq.error_category
                 ${hasIsCorrect ? ", eq.is_correct" : ""}
          FROM evaluation_questions eq
          LEFT JOIN evaluations e ON e.id = eq.evaluation_id
-         WHERE COALESCE(eq.exam_profile_id, e.exam_profile_id) = ?`
-      )
-      .all(profile.id) as EvaluationQuestionAnalyticsRow[];
+         WHERE COALESCE(eq.exam_profile_id, e.exam_profile_id) = ?`,
+        [profile.id]
+      );
 
-    const mockRows = db
-      .prepare(
+      const mockRows = await db.query<MockAttemptRow>(
         `SELECT id, mode, raw_score, scaled_score, max_score, qualified,
                 section_breakdown_json, responses_json, duration_used_sec, created_at
          FROM exam_mock_attempts
          WHERE exam_profile_id = ?
-         ORDER BY created_at ASC`
-      )
-      .all(profile.id) as MockAttemptRow[];
-
-    const matrix = {
-      high_correct: 0,
-      high_incorrect: 0,
-      medium_correct: 0,
-      medium_incorrect: 0,
-      low_correct: 0,
-      low_incorrect: 0,
-      unrated_correct: 0,
-      unrated_incorrect: 0,
-    };
-
-    const errorTaxonomy: Record<
-      NonNullErrorCategory | "uncategorized",
-      number
-    > = {
-      concept_gap: 0,
-      misread: 0,
-      time_pressure: 0,
-      careless: 0,
-      guess: 0,
-      uncategorized: 0,
-    };
-
-    const seenQuestionIds = new Set<string>();
-    const tallyAttempt = (
-      isCorrect: boolean,
-      confidence: ConfidenceLevel | null,
-      errorCategory: NonNullErrorCategory | null
-    ) => {
-      if (confidence === "high") {
-        if (isCorrect) matrix.high_correct += 1;
-        else matrix.high_incorrect += 1;
-      } else if (confidence === "medium") {
-        if (isCorrect) matrix.medium_correct += 1;
-        else matrix.medium_incorrect += 1;
-      } else if (confidence === "low") {
-        if (isCorrect) matrix.low_correct += 1;
-        else matrix.low_incorrect += 1;
-      } else {
-        if (isCorrect) matrix.unrated_correct += 1;
-        else matrix.unrated_incorrect += 1;
-      }
-
-      if (!isCorrect) {
-        if (errorCategory) {
-          errorTaxonomy[errorCategory] += 1;
-        } else {
-          errorTaxonomy.uncategorized += 1;
-        }
-      }
-    };
-
-    for (const q of qRows) {
-      seenQuestionIds.add(q.id);
-      const incorrect = isQuestionRowIncorrect(q);
-      if (incorrect === null) continue;
-      tallyAttempt(
-        !incorrect,
-        normalizeConfidence(q.confidence_level),
-        normalizeErrorCategory(q.error_category)
+         ORDER BY created_at ASC`,
+        [profile.id]
       );
-    }
 
-    const mockTrend = mockRows.map((row) => {
-      let sectionBreakdown: Record<string, unknown> = {};
-      try {
-        const parsed = JSON.parse(row.section_breakdown_json || "{}");
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          sectionBreakdown = parsed as Record<string, unknown>;
+      const matrix = {
+        high_correct: 0,
+        high_incorrect: 0,
+        medium_correct: 0,
+        medium_incorrect: 0,
+        low_correct: 0,
+        low_incorrect: 0,
+        unrated_correct: 0,
+        unrated_incorrect: 0,
+      };
+
+      const errorTaxonomy: Record<
+        NonNullErrorCategory | "uncategorized",
+        number
+      > = {
+        concept_gap: 0,
+        misread: 0,
+        time_pressure: 0,
+        careless: 0,
+        guess: 0,
+        uncategorized: 0,
+      };
+
+      const seenQuestionIds = new Set<string>();
+      const tallyAttempt = (
+        isCorrect: boolean,
+        confidence: ConfidenceLevel | null,
+        errorCategory: NonNullErrorCategory | null
+      ) => {
+        if (confidence === "high") {
+          if (isCorrect) matrix.high_correct += 1;
+          else matrix.high_incorrect += 1;
+        } else if (confidence === "medium") {
+          if (isCorrect) matrix.medium_correct += 1;
+          else matrix.medium_incorrect += 1;
+        } else if (confidence === "low") {
+          if (isCorrect) matrix.low_correct += 1;
+          else matrix.low_incorrect += 1;
+        } else {
+          if (isCorrect) matrix.unrated_correct += 1;
+          else matrix.unrated_incorrect += 1;
         }
-      } catch {
-        sectionBreakdown = {};
-      }
 
-      // Include any attempt items stored only in responses_json (avoid double counting).
-      try {
-        const responses = JSON.parse(row.responses_json || "[]");
-        if (Array.isArray(responses)) {
-          for (const item of responses) {
-            if (!item || typeof item !== "object") continue;
-            const rec = item as Record<string, unknown>;
-            const qid =
-              typeof rec.question_id === "string"
-                ? rec.question_id
-                : typeof rec.id === "string"
-                  ? rec.id
-                  : "";
-            if (qid && seenQuestionIds.has(qid)) continue;
-            if (qid) seenQuestionIds.add(qid);
-            if (typeof rec.is_correct !== "boolean") continue;
-            tallyAttempt(
-              rec.is_correct,
-              normalizeConfidence(rec.confidence_level),
-              normalizeErrorCategory(rec.error_category)
-            );
+        if (!isCorrect) {
+          if (errorCategory) {
+            errorTaxonomy[errorCategory] += 1;
+          } else {
+            errorTaxonomy.uncategorized += 1;
           }
         }
-      } catch {
-        // Ignore malformed responses_json
+      };
+
+      for (const q of qRows) {
+        seenQuestionIds.add(q.id);
+        const incorrect = isQuestionRowIncorrect(q);
+        if (incorrect === null) continue;
+        tallyAttempt(
+          !incorrect,
+          normalizeConfidence(q.confidence_level),
+          normalizeErrorCategory(q.error_category)
+        );
       }
 
-      const rawScore =
-        row.raw_score !== null && row.raw_score !== undefined
-          ? Number(row.raw_score)
-          : null;
-      const maxScore =
-        row.max_score !== null && row.max_score !== undefined
-          ? Number(row.max_score)
-          : null;
-      const scorePct =
-        rawScore !== null && maxScore !== null && maxScore > 0
-          ? round2((rawScore / maxScore) * 100)
-          : null;
+      const mockTrend = mockRows.map((row) => {
+        let sectionBreakdown: Record<string, unknown> = {};
+        try {
+          const parsed = JSON.parse(row.section_breakdown_json || "{}");
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            sectionBreakdown = parsed as Record<string, unknown>;
+          }
+        } catch {
+          sectionBreakdown = {};
+        }
 
-      return {
-        attempt_id: row.id,
-        mode: row.mode,
-        raw_score: rawScore,
-        scaled_score:
-          row.scaled_score !== null && row.scaled_score !== undefined
-            ? Number(row.scaled_score)
-            : null,
-        max_score: maxScore,
-        score_pct: scorePct,
-        qualified:
-          row.qualified !== null && row.qualified !== undefined
-            ? Boolean(row.qualified)
-            : null,
-        duration_used_sec:
-          row.duration_used_sec !== null && row.duration_used_sec !== undefined
-            ? Number(row.duration_used_sec)
-            : null,
-        created_at: row.created_at,
-        section_breakdown: sectionBreakdown,
-      };
-    });
+        // Include any attempt items stored only in responses_json (avoid double counting).
+        try {
+          const responses = JSON.parse(row.responses_json || "[]");
+          if (Array.isArray(responses)) {
+            for (const item of responses) {
+              if (!item || typeof item !== "object") continue;
+              const rec = item as Record<string, unknown>;
+              const qid =
+                typeof rec.question_id === "string"
+                  ? rec.question_id
+                  : typeof rec.id === "string"
+                    ? rec.id
+                    : "";
+              if (qid && seenQuestionIds.has(qid)) continue;
+              if (qid) seenQuestionIds.add(qid);
+              if (typeof rec.is_correct !== "boolean") continue;
+              tallyAttempt(
+                rec.is_correct,
+                normalizeConfidence(rec.confidence_level),
+                normalizeErrorCategory(rec.error_category)
+              );
+            }
+          }
+        } catch {
+          // Ignore malformed responses_json
+        }
 
-    const totalCorrect =
-      matrix.high_correct +
-      matrix.medium_correct +
-      matrix.low_correct +
-      matrix.unrated_correct;
-    const totalIncorrect =
-      matrix.high_incorrect +
-      matrix.medium_incorrect +
-      matrix.low_incorrect +
-      matrix.unrated_incorrect;
-    const totalAttempts = totalCorrect + totalIncorrect;
+        const rawScore =
+          row.raw_score !== null && row.raw_score !== undefined
+            ? Number(row.raw_score)
+            : null;
+        const maxScore =
+          row.max_score !== null && row.max_score !== undefined
+            ? Number(row.max_score)
+            : null;
+        const scorePct =
+          rawScore !== null && maxScore !== null && maxScore > 0
+            ? round2((rawScore / maxScore) * 100)
+            : null;
 
-    // 3. Time Reports
-    const todayUtcStart = new Date(
-      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
-    ).toISOString();
+        return {
+          attempt_id: row.id,
+          mode: row.mode,
+          raw_score: rawScore,
+          scaled_score:
+            row.scaled_score !== null && row.scaled_score !== undefined
+              ? Number(row.scaled_score)
+              : null,
+          max_score: maxScore,
+          score_pct: scorePct,
+          qualified:
+            row.qualified !== null && row.qualified !== undefined
+              ? Boolean(row.qualified)
+              : null,
+          duration_used_sec:
+            row.duration_used_sec !== null && row.duration_used_sec !== undefined
+              ? Number(row.duration_used_sec)
+              : null,
+          created_at: row.created_at,
+          section_breakdown: sectionBreakdown,
+        };
+      });
 
-    const timeEvents = db
-      .prepare(
+      const totalCorrect =
+        matrix.high_correct +
+        matrix.medium_correct +
+        matrix.low_correct +
+        matrix.unrated_correct;
+      const totalIncorrect =
+        matrix.high_incorrect +
+        matrix.medium_incorrect +
+        matrix.low_incorrect +
+        matrix.unrated_incorrect;
+      const totalAttempts = totalCorrect + totalIncorrect;
+
+      // 3. Time Reports
+      const todayUtcStart = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
+      ).toISOString();
+
+      const timeEvents = await db.query<TimeEvent>(
         `SELECT id, session_id, exam_profile_id, node_id, activity_type,
                 active_seconds, started_at, ended_at
          FROM time_events
          WHERE exam_profile_id = ?
-         ORDER BY started_at DESC`
-      )
-      .all(profile.id) as TimeEvent[];
+         ORDER BY started_at DESC`,
+        [profile.id]
+      );
 
-    let totalActiveSeconds = 0;
-    let todayActiveSeconds = 0;
+      let totalActiveSeconds = 0;
+      let todayActiveSeconds = 0;
 
-    const activityTotals: Record<TimeActivityType, number> = {
-      read: 0,
-      test: 0,
-      revise: 0,
-      ai_assist: 0,
-      voice: 0,
-    };
-
-    const nodeSecondsMap = new Map<string, number>();
-    const sectionSecondsMap = new Map<string, number>();
-    const sessionMap = new Map<
-      string,
-      {
-        session_id: string;
-        active_seconds: number;
-        event_count: number;
-        started_at: string;
-        ended_at: string;
-        activities: Record<TimeActivityType, number>;
-      }
-    >();
-
-    for (const evt of timeEvents) {
-      const sec = Math.max(0, Number(evt.active_seconds ?? 0));
-      totalActiveSeconds += sec;
-      if (evt.started_at >= todayUtcStart) {
-        todayActiveSeconds += sec;
-      }
-
-      if (VALID_ACTIVITIES.includes(evt.activity_type)) {
-        activityTotals[evt.activity_type] += sec;
-      }
-
-      const nodeKey = evt.node_id ?? "__unassigned__";
-      nodeSecondsMap.set(nodeKey, (nodeSecondsMap.get(nodeKey) ?? 0) + sec);
-
-      const matchedNode = evt.node_id ? nodeLookup.get(evt.node_id) : undefined;
-      const secKey = matchedNode?.section_key || "general";
-      sectionSecondsMap.set(secKey, (sectionSecondsMap.get(secKey) ?? 0) + sec);
-
-      let sess = sessionMap.get(evt.session_id);
-      if (!sess) {
-        sess = {
-          session_id: evt.session_id,
-          active_seconds: 0,
-          event_count: 0,
-          started_at: evt.started_at,
-          ended_at: evt.ended_at,
-          activities: {
-            read: 0,
-            test: 0,
-            revise: 0,
-            ai_assist: 0,
-            voice: 0,
-          },
-        };
-        sessionMap.set(evt.session_id, sess);
-      }
-      sess.active_seconds += sec;
-      sess.event_count += 1;
-      if (evt.started_at < sess.started_at) sess.started_at = evt.started_at;
-      if (evt.ended_at > sess.ended_at) sess.ended_at = evt.ended_at;
-      if (VALID_ACTIVITIES.includes(evt.activity_type)) {
-        sess.activities[evt.activity_type] += sec;
-      }
-    }
-
-    const byActivity = VALID_ACTIVITIES.map((act) => {
-      const sec = activityTotals[act];
-      return {
-        activity_type: act,
-        active_seconds: sec,
-        active_minutes: round1(sec / 60),
-        pct:
-          totalActiveSeconds > 0
-            ? round1((sec / totalActiveSeconds) * 100)
-            : 0,
+      const activityTotals: Record<TimeActivityType, number> = {
+        read: 0,
+        test: 0,
+        revise: 0,
+        ai_assist: 0,
+        voice: 0,
       };
-    });
 
-    const bySection = Array.from(sectionSecondsMap.entries())
-      .map(([sectionKey, sec]) => ({
-        section_key: sectionKey,
-        label: sectionLabelMap.get(sectionKey) ?? sectionKey,
-        active_seconds: sec,
-        active_minutes: round1(sec / 60),
-      }))
-      .sort((a, b) => b.active_seconds - a.active_seconds);
+      const nodeSecondsMap = new Map<string, number>();
+      const sectionSecondsMap = new Map<string, number>();
+      const sessionMap = new Map<
+        string,
+        {
+          session_id: string;
+          active_seconds: number;
+          event_count: number;
+          started_at: string;
+          ended_at: string;
+          activities: Record<TimeActivityType, number>;
+        }
+      >();
 
-    const byNode = Array.from(nodeSecondsMap.entries())
-      .map(([key, sec]) => {
-        const nid = key === "__unassigned__" ? null : key;
-        const matched = nid ? nodeLookup.get(nid) : undefined;
+      for (const evt of timeEvents) {
+        const sec = Math.max(0, Number(evt.active_seconds ?? 0));
+        totalActiveSeconds += sec;
+        if (evt.started_at >= todayUtcStart) {
+          todayActiveSeconds += sec;
+        }
+
+        if (VALID_ACTIVITIES.includes(evt.activity_type)) {
+          activityTotals[evt.activity_type] += sec;
+        }
+
+        const nodeKey = evt.node_id ?? "__unassigned__";
+        nodeSecondsMap.set(nodeKey, (nodeSecondsMap.get(nodeKey) ?? 0) + sec);
+
+        const matchedNode = evt.node_id ? nodeLookup.get(evt.node_id) : undefined;
+        const secKey = matchedNode?.section_key || "general";
+        sectionSecondsMap.set(secKey, (sectionSecondsMap.get(secKey) ?? 0) + sec);
+
+        let sess = sessionMap.get(evt.session_id);
+        if (!sess) {
+          sess = {
+            session_id: evt.session_id,
+            active_seconds: 0,
+            event_count: 0,
+            started_at: evt.started_at,
+            ended_at: evt.ended_at,
+            activities: {
+              read: 0,
+              test: 0,
+              revise: 0,
+              ai_assist: 0,
+              voice: 0,
+            },
+          };
+          sessionMap.set(evt.session_id, sess);
+        }
+        sess.active_seconds += sec;
+        sess.event_count += 1;
+        if (evt.started_at < sess.started_at) sess.started_at = evt.started_at;
+        if (evt.ended_at > sess.ended_at) sess.ended_at = evt.ended_at;
+        if (VALID_ACTIVITIES.includes(evt.activity_type)) {
+          sess.activities[evt.activity_type] += sec;
+        }
+      }
+
+      const byActivity = VALID_ACTIVITIES.map((act) => {
+        const sec = activityTotals[act];
         return {
-          node_id: nid,
-          node_title: matched?.title ?? "General Study",
-          section_key: matched?.section_key ?? "general",
+          activity_type: act,
           active_seconds: sec,
           active_minutes: round1(sec / 60),
-        };
-      })
-      .sort((a, b) => b.active_seconds - a.active_seconds);
-
-    const bySession = Array.from(sessionMap.values())
-      .map((s) => ({
-        ...s,
-        active_minutes: round1(s.active_seconds / 60),
-      }))
-      .sort((a, b) => b.started_at.localeCompare(a.started_at));
-
-    const report: AnalyticsReport = {
-      exam_profile_id: profile.id,
-      exam_name: profile.name,
-      generated_at: now.toISOString(),
-      knowledge: {
-        total_nodes: totalNodes,
-        coverage_pct: coveragePct,
-        mastery_pct: masteryPct,
-        weightage_readiness_pct: weightageReadinessPct,
-        fsrs_counts: fsrsCounts,
-        section_rollups: sectionRollups,
-        prerequisite_alerts: prerequisiteAlerts,
-      },
-      performance: {
-        confidence_matrix: {
-          ...matrix,
-          dangerous_misconceptions: matrix.high_incorrect,
-          lucky_uncertain: matrix.low_correct,
-          total_attempts: totalAttempts,
-          total_correct: totalCorrect,
-          total_incorrect: totalIncorrect,
-          accuracy_pct:
-            totalAttempts > 0
-              ? round2((totalCorrect / totalAttempts) * 100)
+          pct:
+            totalActiveSeconds > 0
+              ? round1((sec / totalActiveSeconds) * 100)
               : 0,
-        },
-        error_taxonomy: errorTaxonomy,
-        mock_trend: mockTrend,
-      },
-      time: {
-        total_active_seconds: totalActiveSeconds,
-        total_active_minutes: round1(totalActiveSeconds / 60),
-        today_active_seconds: todayActiveSeconds,
-        today_active_minutes: round1(todayActiveSeconds / 60),
-        by_activity: byActivity,
-        by_section: bySection,
-        by_node: byNode,
-        by_session: bySession,
-      },
-    };
-
-    const safeSlug = profile.slug.replace(/[^a-z0-9-_]+/gi, "-") || "exam";
-
-    if (format === "csv") {
-      return new NextResponse(buildCsvExport(report), {
-        status: 200,
-        headers: {
-          "Content-Type": "text/csv; charset=utf-8",
-          "Content-Disposition": `attachment; filename="${safeSlug}-analytics.csv"`,
-        },
+        };
       });
-    }
 
-    if (format === "md") {
-      return new NextResponse(buildMarkdownExport(report), {
-        status: 200,
-        headers: {
-          "Content-Type": "text/markdown; charset=utf-8",
-          "Content-Disposition": `attachment; filename="${safeSlug}-analytics.md"`,
+      const bySection = Array.from(sectionSecondsMap.entries())
+        .map(([sectionKey, sec]) => ({
+          section_key: sectionKey,
+          label: sectionLabelMap.get(sectionKey) ?? sectionKey,
+          active_seconds: sec,
+          active_minutes: round1(sec / 60),
+        }))
+        .sort((a, b) => b.active_seconds - a.active_seconds);
+
+      const byNode = Array.from(nodeSecondsMap.entries())
+        .map(([key, sec]) => {
+          const nid = key === "__unassigned__" ? null : key;
+          const matched = nid ? nodeLookup.get(nid) : undefined;
+          return {
+            node_id: nid,
+            node_title: matched?.title ?? "General Study",
+            section_key: matched?.section_key ?? "general",
+            active_seconds: sec,
+            active_minutes: round1(sec / 60),
+          };
+        })
+        .sort((a, b) => b.active_seconds - a.active_seconds);
+
+      const bySession = Array.from(sessionMap.values())
+        .map((s) => ({
+          ...s,
+          active_minutes: round1(s.active_seconds / 60),
+        }))
+        .sort((a, b) => b.started_at.localeCompare(a.started_at));
+
+      const report: AnalyticsReport = {
+        exam_profile_id: profile.id,
+        exam_name: profile.name,
+        generated_at: now.toISOString(),
+        knowledge: {
+          total_nodes: totalNodes,
+          coverage_pct: coveragePct,
+          mastery_pct: masteryPct,
+          weightage_readiness_pct: weightageReadinessPct,
+          fsrs_counts: fsrsCounts,
+          section_rollups: sectionRollups,
+          prerequisite_alerts: prerequisiteAlerts,
         },
-      });
-    }
+        performance: {
+          confidence_matrix: {
+            ...matrix,
+            dangerous_misconceptions: matrix.high_incorrect,
+            lucky_uncertain: matrix.low_correct,
+            total_attempts: totalAttempts,
+            total_correct: totalCorrect,
+            total_incorrect: totalIncorrect,
+            accuracy_pct:
+              totalAttempts > 0
+                ? round2((totalCorrect / totalAttempts) * 100)
+                : 0,
+          },
+          error_taxonomy: errorTaxonomy,
+          mock_trend: mockTrend,
+        },
+        time: {
+          total_active_seconds: totalActiveSeconds,
+          total_active_minutes: round1(totalActiveSeconds / 60),
+          today_active_seconds: todayActiveSeconds,
+          today_active_minutes: round1(todayActiveSeconds / 60),
+          by_activity: byActivity,
+          by_section: bySection,
+          by_node: byNode,
+          by_session: bySession,
+        },
+      };
 
-    return NextResponse.json(report);
+      const safeSlug = profile.slug.replace(/[^a-z0-9-_]+/gi, "-") || "exam";
+
+      if (format === "csv") {
+        return new NextResponse(buildCsvExport(report), {
+          status: 200,
+          headers: {
+            "Content-Type": "text/csv; charset=utf-8",
+            "Content-Disposition": `attachment; filename="${safeSlug}-analytics.csv"`,
+          },
+        });
+      }
+
+      if (format === "md") {
+        return new NextResponse(buildMarkdownExport(report), {
+          status: 200,
+          headers: {
+            "Content-Type": "text/markdown; charset=utf-8",
+            "Content-Disposition": `attachment; filename="${safeSlug}-analytics.md"`,
+          },
+        });
+      }
+
+      return NextResponse.json(report);
+    });
   } catch (err) {
     return errorResponse(err, 500);
   }

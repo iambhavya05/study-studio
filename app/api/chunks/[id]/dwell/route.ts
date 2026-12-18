@@ -14,9 +14,9 @@ export async function GET(
   await connection();
   try {
     const { id } = await context.params;
-    return await withUserScope(req, ({ user, scope }) => {
-      assertChunkOwnership(id, scope);
-      const segments = listChunkDwellSegments(id, user.id);
+    return await withUserScope(req, async ({ user, scope }) => {
+      await assertChunkOwnership(id, scope);
+      const segments = await listChunkDwellSegments(id, user.id);
       return NextResponse.json({ chunkId: id, segments });
     });
   } catch (err) {
@@ -31,7 +31,7 @@ export async function POST(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ user, scope }) => {
-      const chunk = assertChunkOwnership(id, scope);
+      const chunk = await assertChunkOwnership(id, scope);
 
       const rawText = await req.text();
       let parsedBody: unknown;
@@ -79,7 +79,7 @@ export async function POST(
         });
       }
 
-      const segments = upsertChunkDwellSegments({
+      const segments = await upsertChunkDwellSegments({
         userId: user.id,
         subjectId: chunk.subject_id,
         chunkId: id,

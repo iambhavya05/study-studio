@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
+import { Suspense } from "react";
 import { Geist, Geist_Mono, Newsreader, Noto_Sans_Devanagari } from "next/font/google";
+import { FeedbackWidget } from "@/components/feedback/FeedbackWidget";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -44,6 +46,9 @@ export default function RootLayout({
     >
       <body className="min-h-full flex flex-col bg-[#faf8f5] text-[#1c1917]">
         {children}
+        <Suspense fallback={null}>
+          <FeedbackWidget />
+        </Suspense>
       </body>
     </html>
   );

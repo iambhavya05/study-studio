@@ -51,17 +51,17 @@ export async function POST(
     const replaceExisting = body.replaceExisting === true;
     const allowOfflineFallback = body.allowOfflineFallback !== false;
 
-    const allMaterials = listMaterialsBySubject(subjectId);
+    const allMaterials = await listMaterialsBySubject(subjectId);
     const activeMaterials = allMaterials.filter((m) => m.is_active);
-    const allChunks = listChunksBySubject(subjectId);
-    const activeChunks = filterActiveChunksForSubject(subjectId, allChunks);
+    const allChunks = await listChunksBySubject(subjectId);
+    const activeChunks = await filterActiveChunksForSubject(subjectId, allChunks);
 
     if (
       (body.source === "syllabus" ||
         (activeMaterials.length === 0 && activeChunks.length === 0)) &&
       subject.syllabus_text?.trim()
     ) {
-      const useAi = hasConfiguredApiKey();
+      const useAi = await hasConfiguredApiKey();
       const blueprint = await parseSyllabusText(subject.syllabus_text, {
         subjectTitle: subject.title,
         subjectObjective: subject.objective,
@@ -69,7 +69,7 @@ export async function POST(
         useAi,
       });
       if (blueprint.parts.length > 0) {
-        const objectives = seedObjectivesFromSyllabus(subjectId, blueprint, {
+        const objectives = await seedObjectivesFromSyllabus(subjectId, blueprint, {
           replaceExisting,
         });
         return NextResponse.json({
@@ -93,7 +93,7 @@ export async function POST(
     let drafts: DraftObjectiveMilestone[] = [];
     let usedAi = false;
 
-    if (hasConfiguredApiKey()) {
+    if (await hasConfiguredApiKey()) {
       try {
         drafts = await aiProvider.draftSubjectObjectives({
           subjectTitle: subject.title,
@@ -155,7 +155,7 @@ export async function POST(
       );
     }
 
-    const objectives = replaceOrSeedDraftedObjectives(subjectId, drafts, {
+    const objectives = await replaceOrSeedDraftedObjectives(subjectId, drafts, {
       replaceExisting,
     });
 

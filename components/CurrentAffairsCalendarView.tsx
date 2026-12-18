@@ -15,8 +15,10 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { CaDailyDeskDrawer } from "./CaDailyDeskDrawer";
+import { CaEpaperJobsBanner } from "./CaEpaperJobsBanner";
 import { CaIssueThreadsPanel } from "./CaIssueThreadsPanel";
 import { CaUploadModal } from "./CaUploadModal";
+import { useCaEpaperJobs } from "@/hooks/useCaEpaperJobs";
 import type { Subject } from "@/lib/types";
 import type {
   CaDaySummary,
@@ -228,6 +230,11 @@ export function CurrentAffairsCalendarView({
     setRefreshNonce((n) => n + 1);
   }, []);
 
+  const epaperJobs = useCaEpaperJobs(subject.id, {
+    onJobCompleted: triggerRefresh,
+    onError,
+  });
+
   useEffect(() => {
     let cancelled = false;
 
@@ -391,6 +398,15 @@ export function CurrentAffairsCalendarView({
           </button>
         </div>
       </div>
+
+      {/* E-Paper Dissection Jobs Banner */}
+      <CaEpaperJobsBanner
+        jobs={epaperJobs.jobs}
+        elapsedSecondsByJobId={epaperJobs.elapsedSecondsByJobId}
+        onResumeJob={epaperJobs.resumeJob}
+        onPauseJob={epaperJobs.pauseJob}
+        onCancelJob={epaperJobs.cancelJob}
+      />
 
       {/* View Switcher + Metrics Summary */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -943,6 +959,20 @@ export function CurrentAffairsCalendarView({
             setSelectedDate(firstDate);
           }
           triggerRefresh();
+        }}
+        onStartEpaperJob={async ({
+          file,
+          includeSportPages,
+          editionDate,
+          publicationName,
+        }) => {
+          await epaperJobs.createJobFromFile({
+            file,
+            subjectId: subject.id,
+            includeSportPages,
+            editionDate,
+            publicationName,
+          });
         }}
         onError={onError}
       />

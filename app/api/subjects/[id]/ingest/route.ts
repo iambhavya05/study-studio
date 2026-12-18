@@ -1,8 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
-import { createSourceWithChunks, newId } from "@/lib/db";
+import { createSourceWithChunks, LOCAL_GUEST_USER_ID, newId } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import { withSubjectAccess } from "@/lib/auth/guards";
+import { ReconsentRequiredError } from "@/lib/auth/google-tokens";
+import {
+  deleteLocalPdfQuietly,
+  DRIVE_RECONNECT_URL,
+  StorageError,
+  uploadPdfStream,
+  type CaStorageRef,
+  type StoredPdfFileRecord,
+} from "@/lib/storage";
 import { chunkMarkdown } from "@/lib/ingestion/chunker";
 import {
   attachChunkMediaTimestamps,
@@ -83,14 +93,14 @@ async function tryMapIngestedChunksToActiveExam(
 ) {
   if (chunkIds.length === 0) return null;
   try {
-    const profile = getActiveOrDefaultExamProfile();
+    const profile = await getActiveOrDefaultExamProfile();
     if (!profile) return null;
     await buildChunkProvenanceLayers(chunkIds, subjectId);
     const mapping = await mapChunksToLearningNodes({
       examProfileId: profile.id,
       chunkIds,
       subjectId,
-      useAi: hasConfiguredApiKey(),
+      useAi: await hasConfiguredApiKey(),
     });
     return {
       examProfileId: profile.id,
@@ -109,7 +119,8 @@ export async function POST(
 ) {
   try {
     const { id: subjectId } = await context.params;
-    return await withSubjectAccess(req, subjectId, async ({ subject }) => {
+    return await withSubjectAccess(req, subjectId, async ({ subject, scope }) => {
+    const effectiveUserId = scope ?? LOCAL_GUEST_USER_ID;
 
     const contentType = req.headers.get("content-type") || "";
 
@@ -255,7 +266,7 @@ export async function POST(
 
       if (!extractedMarkdown.trim() || drafts.length === 0) {
         if (extractedPdfAssets.length > 0) {
-          deleteMediaAssetsByMaterial(preMaterialId);
+          await deleteMediaAssetsByMaterial(preMaterialId);
         }
         return NextResponse.json(
           { error: "No readable text could be extracted from this file." },
@@ -263,14 +274,40 @@ export async function POST(
         );
       }
 
-      const { relativePath, absolutePath } = saveUploadedFile(
-        subjectId,
-        fileName,
-        buffer
-      );
+      let uploadedPdfRecord: StoredPdfFileRecord | null = null;
+      let uploadedPdfStorageRef: CaStorageRef | null = null;
+      let relativePath = "";
+      let absolutePath: string | null = null;
+
+      if (ext === ".pdf" || uploadInfo.kind === "pdf") {
+        const pdfStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(buffer));
+            controller.close();
+          },
+        });
+        const uploaded = await uploadPdfStream({
+          userId: effectiveUserId,
+          subjectId,
+          fileName,
+          contentType: uploadInfo.mimeType,
+          stream: pdfStream,
+        });
+        uploadedPdfRecord = uploaded.record;
+        uploadedPdfStorageRef = uploaded.storageRef;
+        relativePath =
+          uploaded.record.driver === "google_drive"
+            ? `/api/storage/drive-file/${encodeURIComponent(uploaded.record.id)}`
+            : uploaded.record.local_rel_path || "";
+      } else {
+        // Non-PDF uploads (images/DOCX/TXT/audio/media) stay on the local volume
+        const saved = saveUploadedFile(subjectId, fileName, buffer);
+        relativePath = saved.relativePath;
+        absolutePath = saved.absolutePath;
+      }
 
       try {
-        const created = createSourceWithChunks({
+        const created = await createSourceWithChunks({
           id: preMaterialId,
           subject_id: subjectId,
           title: sourceTitle,
@@ -283,12 +320,20 @@ export async function POST(
           chunks: drafts,
         });
 
+        if (uploadedPdfRecord) {
+          const db = await getDbClient();
+          await db.execute(
+            "UPDATE study_materials SET storage_file_id = ? WHERE id = ?",
+            [uploadedPdfRecord.id, created.source.id]
+          );
+        }
+
         for (const asset of extractedPdfAssets) {
           const idx = pdfAssetChunkIndices.get(asset.id);
           const chunkId =
             idx !== undefined ? created.chunks[idx]?.id ?? null : null;
           if (chunkId) {
-            updateMediaAsset(asset.id, { chunk_id: chunkId });
+            await updateMediaAsset(asset.id, { chunk_id: chunkId });
           }
         }
 
@@ -305,12 +350,26 @@ export async function POST(
             mojibakePages,
             extractedMediaCount: extractedPdfAssets.length,
             examMapping,
+            ...(uploadedPdfRecord
+              ? {
+                  storageFileId: uploadedPdfRecord.id,
+                  storageRef: uploadedPdfStorageRef,
+                }
+              : {}),
           },
           { status: 201 }
         );
       } catch (err) {
-        deleteMediaAssetsByMaterial(preMaterialId);
-        if (fs.existsSync(absolutePath)) {
+        await deleteMediaAssetsByMaterial(preMaterialId);
+        if (uploadedPdfRecord) {
+          const db = await getDbClient();
+          await db.execute("DELETE FROM stored_pdf_files WHERE id = ?", [
+            uploadedPdfRecord.id,
+          ]);
+          if (uploadedPdfRecord.driver === "local") {
+            deleteLocalPdfQuietly(uploadedPdfRecord.local_rel_path);
+          }
+        } else if (absolutePath && fs.existsSync(absolutePath)) {
           try {
             fs.unlinkSync(absolutePath);
           } catch {
@@ -352,7 +411,7 @@ export async function POST(
         chunkMarkdown(yt.markdown, title),
         yt.durationSec
       );
-      const created = createSourceWithChunks({
+      const created = await createSourceWithChunks({
         subject_id: subjectId,
         title,
         source_type: "youtube",
@@ -361,7 +420,7 @@ export async function POST(
         chunks: drafts,
       });
       if (yt.durationSec > 0) {
-        upsertVideoWatchProgress({
+        await upsertVideoWatchProgress({
           materialId: created.source.id,
           durationSec: yt.durationSec,
         });
@@ -391,7 +450,7 @@ export async function POST(
         });
         const title = body.title?.trim() || page.title;
         const drafts = chunkMarkdown(page.markdown, title);
-        const created = createSourceWithChunks({
+        const created = await createSourceWithChunks({
           id: preMaterialId,
           subject_id: subjectId,
           title,
@@ -406,7 +465,7 @@ export async function POST(
             created.chunks.find((c) => c.content_markdown.includes(url)) ||
             created.chunks[0];
           if (matchedChunk) {
-            updateMediaAsset(asset.id, { chunk_id: matchedChunk.id });
+            await updateMediaAsset(asset.id, { chunk_id: matchedChunk.id });
           }
         }
         const examMapping = await tryMapIngestedChunksToActiveExam(
@@ -415,7 +474,7 @@ export async function POST(
         );
         return NextResponse.json({ ...created, examMapping }, { status: 201 });
       } catch (err) {
-        deleteMediaAssetsByMaterial(preMaterialId);
+        await deleteMediaAssetsByMaterial(preMaterialId);
         throw err;
       }
     }
@@ -438,7 +497,7 @@ export async function POST(
             materialId: preMaterialId,
           });
           const drafts = chunkMarkdown(page.markdown, page.title);
-          const created = createSourceWithChunks({
+          const created = await createSourceWithChunks({
             id: preMaterialId,
             subject_id: subjectId,
             title: page.title,
@@ -453,12 +512,12 @@ export async function POST(
               created.chunks.find((c) => c.content_markdown.includes(url)) ||
               created.chunks[0];
             if (matchedChunk) {
-              updateMediaAsset(asset.id, { chunk_id: matchedChunk.id });
+              await updateMediaAsset(asset.id, { chunk_id: matchedChunk.id });
             }
           }
           results.push(created);
         } catch (e) {
-          deleteMediaAssetsByMaterial(preMaterialId);
+          await deleteMediaAssetsByMaterial(preMaterialId);
           errors.push(
             `${u}: ${e instanceof Error ? e.message : "Failed to fetch"}`
           );
@@ -499,7 +558,7 @@ export async function POST(
       });
       const title = body.title?.trim() || generated.title;
       const drafts = chunkMarkdown(generated.markdown, title);
-      const created = createSourceWithChunks({
+      const created = await createSourceWithChunks({
         subject_id: subjectId,
         title,
         source_type: "web_import",
@@ -524,7 +583,7 @@ export async function POST(
       }
       const title = body.title?.trim() || "Pasted Study Material";
       const drafts = chunkMarkdown(rawText, title);
-      const created = createSourceWithChunks({
+      const created = await createSourceWithChunks({
         subject_id: subjectId,
         title,
         source_type: "manual",
@@ -545,6 +604,26 @@ export async function POST(
     );
     });
   } catch (err) {
+    if (err instanceof ReconsentRequiredError) {
+      return NextResponse.json(
+        {
+          error: err.message,
+          code: err.code,
+          reconnectUrl: DRIVE_RECONNECT_URL,
+        },
+        { status: 401 }
+      );
+    }
+    if (err instanceof StorageError) {
+      return NextResponse.json(
+        {
+          error: err.message,
+          code: err.code,
+          ...(err.reconnectUrl ? { reconnectUrl: err.reconnectUrl } : {}),
+        },
+        { status: err.status }
+      );
+    }
     if (err instanceof UploadValidationError) {
       return NextResponse.json({ error: err.message }, { status: err.status });
     }

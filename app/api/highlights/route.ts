@@ -18,14 +18,14 @@ import type { VibgyorColor } from "@/types/study-studio-v4";
 export async function GET(req: NextRequest) {
   await connection();
   try {
-    return await withUserScope(req, ({ scope }) => {
+    return await withUserScope(req, async ({ scope }) => {
       const subjectId = req.nextUrl.searchParams.get("subjectId") || undefined;
       const chunkId = req.nextUrl.searchParams.get("chunkId") || undefined;
       if (subjectId) {
-        assertSubjectOwnership(subjectId, scope);
+        await assertSubjectOwnership(subjectId, scope);
       }
       if (chunkId) {
-        assertChunkOwnership(chunkId, scope);
+        await assertChunkOwnership(chunkId, scope);
       }
       if (!subjectId && !chunkId) {
         return NextResponse.json(
@@ -46,7 +46,7 @@ export async function GET(req: NextRequest) {
         color = rawColor;
       }
 
-      const highlights = listHighlights({
+      const highlights = await listHighlights({
         subjectId,
         chunkId,
         color,
@@ -66,14 +66,14 @@ export async function POST(req: NextRequest) {
     return await withUserScope(req, async ({ scope }) => {
       const body = (await req.json()) as Record<string, unknown>;
       const targetChunkId = (body.chunk_id ?? body.chunkId) as string;
-      const chunk = assertChunkOwnership(targetChunkId, scope);
+      const chunk = await assertChunkOwnership(targetChunkId, scope);
       const requestedSubject = (body.subject_id ?? body.subjectId) as
         | string
         | undefined;
       if (requestedSubject) {
-        assertSubjectOwnership(requestedSubject, scope);
+        await assertSubjectOwnership(requestedSubject, scope);
       }
-      const highlight = createHighlight({
+      const highlight = await createHighlight({
         subject_id: requestedSubject ?? chunk.subject_id,
         chunk_id: targetChunkId,
       color: body.color as VibgyorColor,

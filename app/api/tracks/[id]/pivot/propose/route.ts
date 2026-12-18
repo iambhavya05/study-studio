@@ -41,7 +41,7 @@ export async function POST(
         }
       }
 
-      const bundle = proposeDynamicPivots(track.id, {
+      const bundle = await proposeDynamicPivots(track.id, {
         triggerReason,
         asOfDate,
       });

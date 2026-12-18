@@ -47,7 +47,7 @@ export interface ExtractCleanUrlDocumentOptions {
   aiClientFactory?: (apiKey: string) => GoogleGenAI;
 }
 
-const PRIMARY_PDF_OCR_MODEL = "gemini-4-hydrogen";
+const PRIMARY_PDF_OCR_MODEL = "gemini-helium";
 const FALLBACK_PDF_OCR_MODEL = "gemini-3.5-flash-lite";
 const MIN_SELECTABLE_PDF_TEXT_CHARS = 120;
 
@@ -695,11 +695,13 @@ export async function extractCleanUrlDocument(
       options?.useOcr !== false &&
       buf.byteLength <= DEFAULT_MAX_URL_BYTES
     ) {
-      const geminiKey = (getSetting("gemini_api_key") || "").trim();
-      const activeProvider = (getSetting("ai_provider") || "gemini").trim();
+      const geminiKey = ((await getSetting("gemini_api_key")) || "").trim();
+      const activeProvider = (
+        (await getSetting("ai_provider")) || "gemini"
+      ).trim();
       const canUseGeminiOcr =
         Boolean(options?.aiClientFactory) ||
-        (hasConfiguredApiKey() &&
+        ((await hasConfiguredApiKey()) &&
           Boolean(geminiKey) &&
           activeProvider === "gemini");
 

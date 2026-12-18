@@ -43,7 +43,7 @@ function SettingsForm({
   const [aiModel, setAiModel] = useState(() =>
     settings.aiProvider === "gemini"
       ? normalizeDeprecatedGeminiModel(settings.aiModel)
-      : settings.aiModel || "gemini-4-hydrogen"
+      : settings.aiModel || "gemini-helium"
   );
   const [customModelInput, setCustomModelInput] = useState(() => {
     const normalized =

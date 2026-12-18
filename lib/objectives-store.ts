@@ -1,5 +1,5 @@
-import type Database from "better-sqlite3";
-import { getDb, newId, nowIso } from "@/lib/db";
+import { newId, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
 import { isValidBloomLevel } from "@/lib/domains";
 import type { DraftObjectiveMilestone } from "@/lib/ai/provider";
 import type {
@@ -303,34 +303,33 @@ function computeSegmentWatchFraction(
   return 0;
 }
 
-function getItemQueryRowsForSubject(
-  db: Database.Database,
+async function getItemQueryRowsForSubject(
+  db: DbClient,
   subjectId: string
-): ObjectiveItemQueryRow[] {
-  return db
-    .prepare(
-      `SELECT oi.*,
-        c.topic_title AS chunk_topic_title,
-        c.chapter_title AS chunk_chapter_title,
-        c.status AS chunk_status,
-        sm.title AS material_title,
-        sm.source_type AS material_source_type
-       FROM objective_items oi
-       JOIN subject_objectives so ON so.id = oi.objective_id
-       LEFT JOIN chunks c ON c.id = oi.chunk_id
-       LEFT JOIN study_materials sm ON sm.id = COALESCE(oi.material_id, c.material_id, c.source_id)
-       WHERE so.subject_id = ?
-       ORDER BY oi.order_index ASC, oi.created_at ASC`
-    )
-    .all(subjectId) as ObjectiveItemQueryRow[];
+): Promise<ObjectiveItemQueryRow[]> {
+  return db.query<ObjectiveItemQueryRow>(
+    `SELECT oi.*,
+      c.topic_title AS chunk_topic_title,
+      c.chapter_title AS chunk_chapter_title,
+      c.status AS chunk_status,
+      sm.title AS material_title,
+      sm.source_type AS material_source_type
+     FROM objective_items oi
+     JOIN subject_objectives so ON so.id = oi.objective_id
+     LEFT JOIN chunks c ON c.id = oi.chunk_id
+     LEFT JOIN study_materials sm ON sm.id = COALESCE(oi.material_id, c.material_id, c.source_id)
+     WHERE so.subject_id = ?
+     ORDER BY oi.order_index ASC, oi.created_at ASC`,
+    [subjectId]
+  );
 }
 
-function getSingleItemQueryRow(
-  db: Database.Database,
+async function getSingleItemQueryRow(
+  db: DbClient,
   itemId: string
-): ObjectiveItemQueryRow | undefined {
-  return db
-    .prepare(
+): Promise<ObjectiveItemQueryRow | undefined> {
+  return (
+    (await db.queryOne<ObjectiveItemQueryRow>(
       `SELECT oi.*,
         c.topic_title AS chunk_topic_title,
         c.chapter_title AS chunk_chapter_title,
@@ -340,29 +339,29 @@ function getSingleItemQueryRow(
        FROM objective_items oi
        LEFT JOIN chunks c ON c.id = oi.chunk_id
        LEFT JOIN study_materials sm ON sm.id = COALESCE(oi.material_id, c.material_id, c.source_id)
-       WHERE oi.id = ?`
-    )
-    .get(itemId) as ObjectiveItemQueryRow | undefined;
+       WHERE oi.id = ?`,
+      [itemId]
+    )) ?? undefined
+  );
 }
 
-export function listObjectivesWithMetrics(
+export async function listObjectivesWithMetrics(
   subjectId: string
-): ObjectiveWithMetrics[] {
-  const db = getDb();
+): Promise<ObjectiveWithMetrics[]> {
+  const db = await getDbClient();
 
-  const objectiveRows = db
-    .prepare(
-      `SELECT * FROM subject_objectives
-       WHERE subject_id = ?
-       ORDER BY order_index ASC, created_at ASC`
-    )
-    .all(subjectId) as ObjectiveRow[];
+  const objectiveRows = await db.query<ObjectiveRow>(
+    `SELECT * FROM subject_objectives
+     WHERE subject_id = ?
+     ORDER BY order_index ASC, created_at ASC`,
+    [subjectId]
+  );
 
   if (objectiveRows.length === 0) {
     return [];
   }
 
-  const itemRows = getItemQueryRowsForSubject(db, subjectId);
+  const itemRows = await getItemQueryRowsForSubject(db, subjectId);
   const itemsByObjective = new Map<string, ObjectiveItem[]>();
   for (const row of itemRows) {
     const list = itemsByObjective.get(row.objective_id) ?? [];
@@ -370,15 +369,14 @@ export function listObjectivesWithMetrics(
     itemsByObjective.set(row.objective_id, list);
   }
 
-  const chunkRows = db
-    .prepare(
-      `SELECT c.*, s.title AS source_title, s.source_type AS source_type
-       FROM chunks c
-       LEFT JOIN sources s ON s.id = c.source_id
-       WHERE c.subject_id = ?
-       ORDER BY c.order_index ASC`
-    )
-    .all(subjectId) as Chunk[];
+  const chunkRows = await db.query<Chunk>(
+    `SELECT c.*, s.title AS source_title, s.source_type AS source_type
+     FROM chunks c
+     LEFT JOIN sources s ON s.id = c.source_id
+     WHERE c.subject_id = ?
+     ORDER BY c.order_index ASC`,
+    [subjectId]
+  );
 
   const chunksById = new Map<string, Chunk>();
   const chunksByMaterial = new Map<string, Chunk[]>();
@@ -392,23 +390,26 @@ export function listObjectivesWithMetrics(
     }
   }
 
-  const watchRows = db
-    .prepare("SELECT * FROM video_watch_states WHERE subject_id = ?")
-    .all(subjectId) as VideoWatchRow[];
+  const watchRows = await db.query<VideoWatchRow>(
+    "SELECT * FROM video_watch_states WHERE subject_id = ?",
+    [subjectId]
+  );
   const watchByMaterial = new Map<string, VideoWatchState>();
   for (const wr of watchRows) {
     watchByMaterial.set(wr.material_id, mapVideoWatchRow(wr));
   }
 
-  const evalRows = db
-    .prepare(
-      `SELECT eq.chunk_id, AVG(eq.ai_score) AS avg_score
-       FROM evaluation_questions eq
-       JOIN evaluations e ON e.id = eq.evaluation_id
-       WHERE e.subject_id = ? AND eq.ai_score IS NOT NULL
-       GROUP BY eq.chunk_id`
-    )
-    .all(subjectId) as { chunk_id: string; avg_score: number | null }[];
+  const evalRows = await db.query<{
+    chunk_id: string;
+    avg_score: number | null;
+  }>(
+    `SELECT eq.chunk_id, AVG(eq.ai_score) AS avg_score
+     FROM evaluation_questions eq
+     JOIN evaluations e ON e.id = eq.evaluation_id
+     WHERE e.subject_id = ? AND eq.ai_score IS NOT NULL
+     GROUP BY eq.chunk_id`,
+    [subjectId]
+  );
   const evalAvgByChunk = new Map<string, number>();
   for (const er of evalRows) {
     if (er.avg_score !== null && Number.isFinite(er.avg_score)) {
@@ -836,29 +837,31 @@ function applyParentRollups(
   });
 }
 
-export function getObjectiveWithMetrics(
+export async function getObjectiveWithMetrics(
   id: string
-): ObjectiveWithMetrics | null {
-  const row = getDb()
-    .prepare("SELECT subject_id FROM subject_objectives WHERE id = ?")
-    .get(id) as { subject_id: string } | undefined;
+): Promise<ObjectiveWithMetrics | null> {
+  const db = await getDbClient();
+  const row =
+    (await db.queryOne<{ subject_id: string }>(
+      "SELECT subject_id FROM subject_objectives WHERE id = ?",
+      [id]
+    )) ?? undefined;
   if (!row) return null;
-  return (
-    listObjectivesWithMetrics(row.subject_id).find((o) => o.id === id) ?? null
-  );
+  const list = await listObjectivesWithMetrics(row.subject_id);
+  return list.find((o) => o.id === id) ?? null;
 }
 
-function validateAndNormalizeItem(
-  db: Database.Database,
+async function validateAndNormalizeItem(
+  db: DbClient,
   subjectId: string,
   input: CreateObjectiveItemInput
-): {
+): Promise<{
   item_type: ObjectiveItemType;
   chunk_id: string | null;
   material_id: string | null;
   start_sec: number | null;
   end_sec: number | null;
-} {
+}> {
   if (!isValidObjectiveItemType(input.item_type)) {
     throw new ObjectiveValidationError(
       `Invalid item_type "${String(input.item_type)}". Expected 'chunk', 'material', or 'video_segment'.`
@@ -870,16 +873,15 @@ function validateAndNormalizeItem(
     if (!chunkId) {
       throw new ObjectiveValidationError("chunk_id is required for item_type 'chunk'.");
     }
-    const chunkRow = db
-      .prepare("SELECT id, subject_id, material_id, source_id FROM chunks WHERE id = ?")
-      .get(chunkId) as
-      | {
-          id: string;
-          subject_id: string;
-          material_id: string | null;
-          source_id: string;
-        }
-      | undefined;
+    const chunkRow =
+      (await db.queryOne<{
+        id: string;
+        subject_id: string;
+        material_id: string | null;
+        source_id: string;
+      }>("SELECT id, subject_id, material_id, source_id FROM chunks WHERE id = ?", [
+        chunkId,
+      ])) ?? undefined;
     if (!chunkRow) {
       throw new ObjectiveNotFoundError("Chunk not found.");
     }
@@ -904,13 +906,16 @@ function validateAndNormalizeItem(
       `material_id is required for item_type '${input.item_type}'.`
     );
   }
-  const matRow = db
-    .prepare("SELECT id, subject_id FROM study_materials WHERE id = ?")
-    .get(materialId) as { id: string; subject_id: string } | undefined;
+  const matRow =
+    (await db.queryOne<{ id: string; subject_id: string }>(
+      "SELECT id, subject_id FROM study_materials WHERE id = ?",
+      [materialId]
+    )) ?? undefined;
   const sourceRow = !matRow
-    ? (db
-        .prepare("SELECT id, subject_id FROM sources WHERE id = ?")
-        .get(materialId) as { id: string; subject_id: string } | undefined)
+    ? ((await db.queryOne<{ id: string; subject_id: string }>(
+        "SELECT id, subject_id FROM sources WHERE id = ?",
+        [materialId]
+      )) ?? undefined)
     : undefined;
   const resolvedMat = matRow ?? sourceRow;
   if (!resolvedMat) {
@@ -962,18 +967,19 @@ function validateAndNormalizeItem(
   };
 }
 
-function assertValidParentId(
-  db: Database.Database,
+async function assertValidParentId(
+  db: DbClient,
   subjectId: string,
   parentId: string,
   selfId?: string
-): void {
+): Promise<void> {
   if (selfId && parentId === selfId) {
     throw new ObjectiveValidationError("An objective cannot be its own parent.");
   }
-  const rows = db
-    .prepare("SELECT id, parent_id FROM subject_objectives WHERE subject_id = ?")
-    .all(subjectId) as { id: string; parent_id: string | null }[];
+  const rows = await db.query<{ id: string; parent_id: string | null }>(
+    "SELECT id, parent_id FROM subject_objectives WHERE subject_id = ?",
+    [subjectId]
+  );
   const byId = new Map(rows.map((r) => [r.id, r]));
   if (!byId.has(parentId)) {
     throw new ObjectiveValidationError(
@@ -1005,18 +1011,19 @@ function normalizeTargetDate(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-export function createObjective(
+export async function createObjective(
   input: CreateObjectiveInput
-): ObjectiveWithMetrics {
-  const db = getDb();
+): Promise<ObjectiveWithMetrics> {
+  const db = await getDbClient();
   const subjectId =
     typeof input.subject_id === "string" ? input.subject_id.trim() : "";
   if (!subjectId) {
     throw new ObjectiveValidationError("subject_id is required.");
   }
-  const subj = db
-    .prepare("SELECT id FROM subjects WHERE id = ?")
-    .get(subjectId) as { id: string } | undefined;
+  const subj =
+    (await db.queryOne<{ id: string }>("SELECT id FROM subjects WHERE id = ?", [
+      subjectId,
+    ])) ?? undefined;
   if (!subj) {
     throw new ObjectiveNotFoundError("Subject not found.");
   }
@@ -1060,7 +1067,7 @@ export function createObjective(
     }
     const trimmedParent = input.parent_id.trim();
     if (trimmedParent) {
-      assertValidParentId(db, subjectId, trimmedParent);
+      await assertValidParentId(db, subjectId, trimmedParent);
       parentId = trimmedParent;
     }
   }
@@ -1079,14 +1086,17 @@ export function createObjective(
 
   const targetDate = normalizeTargetDate(input.target_date);
 
-  const normalizedItems = (input.items ?? []).map((it) =>
-    validateAndNormalizeItem(db, subjectId, it)
-  );
+  const normalizedItems: Array<
+    Awaited<ReturnType<typeof validateAndNormalizeItem>>
+  > = [];
+  for (const it of input.items ?? []) {
+    normalizedItems.push(await validateAndNormalizeItem(db, subjectId, it));
+  }
 
   const id = newId();
   const ts = nowIso();
 
-  const tx = db.transaction(() => {
+  await db.transaction(async (tx) => {
     let orderIndex: number;
     if (
       typeof input.order_index === "number" &&
@@ -1095,45 +1105,44 @@ export function createObjective(
     ) {
       orderIndex = input.order_index;
     } else {
-      const maxRow = db
-        .prepare(
-          "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM subject_objectives WHERE subject_id = ?"
-        )
-        .get(subjectId) as { max_idx: number };
-      orderIndex = maxRow.max_idx + 1;
+      const maxRow = await tx.queryOne<{ max_idx: number }>(
+        "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM subject_objectives WHERE subject_id = ?",
+        [subjectId]
+      );
+      orderIndex = Number(maxRow?.max_idx ?? -1) + 1;
     }
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO subject_objectives (
          id, subject_id, parent_id, title, description,
          target_bloom_level, order_index, status, target_date,
          weight_marks, question_format, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      subjectId,
-      parentId,
-      title,
-      description,
-      targetBloom,
-      orderIndex,
-      status,
-      targetDate,
-      weightMarks,
-      questionFormat,
-      ts,
-      ts
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        subjectId,
+        parentId,
+        title,
+        description,
+        targetBloom,
+        orderIndex,
+        status,
+        targetDate,
+        weightMarks,
+        questionFormat,
+        ts,
+        ts,
+      ]
     );
 
     if (normalizedItems.length > 0) {
-      const insertItem = db.prepare(
-        `INSERT INTO objective_items (
+      const insertItemSql = `INSERT INTO objective_items (
            id, objective_id, item_type, chunk_id, material_id,
            start_sec, end_sec, order_index, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      normalizedItems.forEach((item, idx) => {
-        insertItem.run(
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+      for (let idx = 0; idx < normalizedItems.length; idx++) {
+        const item = normalizedItems[idx];
+        await tx.execute(insertItemSql, [
           newId(),
           id,
           item.item_type,
@@ -1142,29 +1151,30 @@ export function createObjective(
           item.start_sec,
           item.end_sec,
           idx,
-          ts
-        );
-      });
+          ts,
+        ]);
+      }
     }
 
-    db.prepare("UPDATE subjects SET updated_at = ? WHERE id = ?").run(
+    await tx.execute("UPDATE subjects SET updated_at = ? WHERE id = ?", [
       ts,
-      subjectId
-    );
+      subjectId,
+    ]);
   });
 
-  tx();
-  return getObjectiveWithMetrics(id)!;
+  return (await getObjectiveWithMetrics(id))!;
 }
 
-export function updateObjective(
+export async function updateObjective(
   id: string,
   patch: UpdateObjectiveInput
-): ObjectiveWithMetrics | null {
-  const db = getDb();
-  const existing = db
-    .prepare("SELECT * FROM subject_objectives WHERE id = ?")
-    .get(id) as ObjectiveRow | undefined;
+): Promise<ObjectiveWithMetrics | null> {
+  const db = await getDbClient();
+  const existing =
+    (await db.queryOne<ObjectiveRow>(
+      "SELECT * FROM subject_objectives WHERE id = ?",
+      [id]
+    )) ?? undefined;
   if (!existing) return null;
 
   let nextTitle = existing.title;
@@ -1208,7 +1218,7 @@ export function updateObjective(
       if (!trimmed) {
         nextParentId = null;
       } else {
-        assertValidParentId(db, existing.subject_id, trimmed, id);
+        await assertValidParentId(db, existing.subject_id, trimmed, id);
         nextParentId = trimmed;
       }
     } else {
@@ -1253,44 +1263,45 @@ export function updateObjective(
   }
 
   const ts = nowIso();
-  const tx = db.transaction(() => {
-    db.prepare(
+  await db.transaction(async (tx) => {
+    await tx.execute(
       `UPDATE subject_objectives
        SET title = ?, description = ?, target_bloom_level = ?, status = ?,
            parent_id = ?, target_date = ?, weight_marks = ?, question_format = ?, order_index = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(
-      nextTitle,
-      nextDescription,
-      nextBloom,
-      nextStatus,
-      nextParentId,
-      nextTargetDate,
-      nextWeightMarks,
-      nextQuestionFormat,
-      nextOrderIndex,
-      ts,
-      id
+       WHERE id = ?`,
+      [
+        nextTitle,
+        nextDescription,
+        nextBloom,
+        nextStatus,
+        nextParentId,
+        nextTargetDate,
+        nextWeightMarks,
+        nextQuestionFormat,
+        nextOrderIndex,
+        ts,
+        id,
+      ]
     );
 
-    db.prepare("UPDATE subjects SET updated_at = ? WHERE id = ?").run(
+    await tx.execute("UPDATE subjects SET updated_at = ? WHERE id = ?", [
       ts,
-      existing.subject_id
-    );
+      existing.subject_id,
+    ]);
   });
 
-  tx();
   return getObjectiveWithMetrics(id);
 }
 
-export function reorderObjectives(
+export async function reorderObjectives(
   subjectId: string,
   orderedIds: string[]
-): ObjectiveWithMetrics[] {
-  const db = getDb();
-  const subj = db
-    .prepare("SELECT id FROM subjects WHERE id = ?")
-    .get(subjectId) as { id: string } | undefined;
+): Promise<ObjectiveWithMetrics[]> {
+  const db = await getDbClient();
+  const subj =
+    (await db.queryOne<{ id: string }>("SELECT id FROM subjects WHERE id = ?", [
+      subjectId,
+    ])) ?? undefined;
   if (!subj) {
     throw new ObjectiveNotFoundError("Subject not found.");
   }
@@ -1299,13 +1310,12 @@ export function reorderObjectives(
     throw new ObjectiveValidationError("orderedIds must be an array of strings.");
   }
 
-  const existingRows = db
-    .prepare(
-      `SELECT id FROM subject_objectives
-       WHERE subject_id = ?
-       ORDER BY order_index ASC, created_at ASC`
-    )
-    .all(subjectId) as { id: string }[];
+  const existingRows = await db.query<{ id: string }>(
+    `SELECT id FROM subject_objectives
+     WHERE subject_id = ?
+     ORDER BY order_index ASC, created_at ASC`,
+    [subjectId]
+  );
 
   const existingSet = new Set(existingRows.map((r) => r.id));
   const seen = new Set<string>();
@@ -1331,37 +1341,36 @@ export function reorderObjectives(
   }
 
   const ts = nowIso();
-  const tx = db.transaction(() => {
-    const stmt = db.prepare(
-      "UPDATE subject_objectives SET order_index = ?, updated_at = ? WHERE id = ? AND subject_id = ?"
-    );
-    finalOrder.forEach((objId, idx) => {
-      stmt.run(idx, ts, objId, subjectId);
-    });
-    db.prepare("UPDATE subjects SET updated_at = ? WHERE id = ?").run(
+  await db.transaction(async (tx) => {
+    const updateSql =
+      "UPDATE subject_objectives SET order_index = ?, updated_at = ? WHERE id = ? AND subject_id = ?";
+    for (let idx = 0; idx < finalOrder.length; idx++) {
+      await tx.execute(updateSql, [idx, ts, finalOrder[idx], subjectId]);
+    }
+    await tx.execute("UPDATE subjects SET updated_at = ? WHERE id = ?", [
       ts,
-      subjectId
-    );
+      subjectId,
+    ]);
   });
 
-  tx();
   return listObjectivesWithMetrics(subjectId);
 }
 
-export function deleteObjective(id: string): boolean {
-  const db = getDb();
-  const existing = db
-    .prepare("SELECT id, subject_id FROM subject_objectives WHERE id = ?")
-    .get(id) as { id: string; subject_id: string } | undefined;
+export async function deleteObjective(id: string): Promise<boolean> {
+  const db = await getDbClient();
+  const existing =
+    (await db.queryOne<{ id: string; subject_id: string }>(
+      "SELECT id, subject_id FROM subject_objectives WHERE id = ?",
+      [id]
+    )) ?? undefined;
   if (!existing) return false;
 
   const ts = nowIso();
-  const tx = db.transaction(() => {
-    const allRows = db
-      .prepare(
-        "SELECT id, parent_id FROM subject_objectives WHERE subject_id = ?"
-      )
-      .all(existing.subject_id) as { id: string; parent_id: string | null }[];
+  return db.transaction(async (tx) => {
+    const allRows = await tx.query<{ id: string; parent_id: string | null }>(
+      "SELECT id, parent_id FROM subject_objectives WHERE subject_id = ?",
+      [existing.subject_id]
+    );
 
     // Collect id and all cascading descendants so active_objective_id never dangles
     const toDelete = new Set<string>([id]);
@@ -1376,203 +1385,204 @@ export function deleteObjective(id: string): boolean {
       }
     }
 
-    const subj = db
-      .prepare("SELECT active_objective_id FROM subjects WHERE id = ?")
-      .get(existing.subject_id) as
-      | { active_objective_id: string | null }
-      | undefined;
+    const subj =
+      (await tx.queryOne<{ active_objective_id: string | null }>(
+        "SELECT active_objective_id FROM subjects WHERE id = ?",
+        [existing.subject_id]
+      )) ?? undefined;
     if (subj?.active_objective_id && toDelete.has(subj.active_objective_id)) {
-      db.prepare(
-        "UPDATE subjects SET active_objective_id = NULL, updated_at = ? WHERE id = ?"
-      ).run(ts, existing.subject_id);
-    } else {
-      db.prepare("UPDATE subjects SET updated_at = ? WHERE id = ?").run(
-        ts,
-        existing.subject_id
+      await tx.execute(
+        "UPDATE subjects SET active_objective_id = NULL, updated_at = ? WHERE id = ?",
+        [ts, existing.subject_id]
       );
+    } else {
+      await tx.execute("UPDATE subjects SET updated_at = ? WHERE id = ?", [
+        ts,
+        existing.subject_id,
+      ]);
     }
 
-    const res = db
-      .prepare("DELETE FROM subject_objectives WHERE id = ?")
-      .run(id);
+    const res = await tx.execute(
+      "DELETE FROM subject_objectives WHERE id = ?",
+      [id]
+    );
     return res.changes > 0;
   });
-
-  return tx();
 }
 
-export function addObjectiveItem(
+export async function addObjectiveItem(
   objectiveId: string,
   input: CreateObjectiveItemInput
-): ObjectiveItem {
-  const db = getDb();
-  const obj = db
-    .prepare("SELECT id, subject_id FROM subject_objectives WHERE id = ?")
-    .get(objectiveId) as { id: string; subject_id: string } | undefined;
+): Promise<ObjectiveItem> {
+  const db = await getDbClient();
+  const obj =
+    (await db.queryOne<{ id: string; subject_id: string }>(
+      "SELECT id, subject_id FROM subject_objectives WHERE id = ?",
+      [objectiveId]
+    )) ?? undefined;
   if (!obj) {
     throw new ObjectiveNotFoundError("Objective not found.");
   }
 
-  const normalized = validateAndNormalizeItem(db, obj.subject_id, input);
+  const normalized = await validateAndNormalizeItem(db, obj.subject_id, input);
   const id = newId();
   const ts = nowIso();
 
-  const tx = db.transaction(() => {
-    const maxRow = db
-      .prepare(
-        "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM objective_items WHERE objective_id = ?"
-      )
-      .get(objectiveId) as { max_idx: number };
-    const nextOrder = maxRow.max_idx + 1;
+  await db.transaction(async (tx) => {
+    const maxRow = await tx.queryOne<{ max_idx: number }>(
+      "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM objective_items WHERE objective_id = ?",
+      [objectiveId]
+    );
+    const nextOrder = Number(maxRow?.max_idx ?? -1) + 1;
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO objective_items (
          id, objective_id, item_type, chunk_id, material_id,
          start_sec, end_sec, order_index, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      objectiveId,
-      normalized.item_type,
-      normalized.chunk_id,
-      normalized.material_id,
-      normalized.start_sec,
-      normalized.end_sec,
-      nextOrder,
-      ts
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        objectiveId,
+        normalized.item_type,
+        normalized.chunk_id,
+        normalized.material_id,
+        normalized.start_sec,
+        normalized.end_sec,
+        nextOrder,
+        ts,
+      ]
     );
 
-    db.prepare(
-      "UPDATE subject_objectives SET updated_at = ? WHERE id = ?"
-    ).run(ts, objectiveId);
-    db.prepare("UPDATE subjects SET updated_at = ? WHERE id = ?").run(
-      ts,
-      obj.subject_id
+    await tx.execute(
+      "UPDATE subject_objectives SET updated_at = ? WHERE id = ?",
+      [ts, objectiveId]
     );
+    await tx.execute("UPDATE subjects SET updated_at = ? WHERE id = ?", [
+      ts,
+      obj.subject_id,
+    ]);
   });
 
-  tx();
-  const row = getSingleItemQueryRow(db, id)!;
+  const row = (await getSingleItemQueryRow(db, id))!;
   return mapObjectiveItemRow(row);
 }
 
-export function deleteObjectiveItem(itemId: string): boolean {
-  const db = getDb();
-  const existing = db
-    .prepare(
+export async function deleteObjectiveItem(itemId: string): Promise<boolean> {
+  const db = await getDbClient();
+  const existing =
+    (await db.queryOne<{
+      id: string;
+      objective_id: string;
+      subject_id: string;
+    }>(
       `SELECT oi.id, oi.objective_id, so.subject_id
        FROM objective_items oi
        JOIN subject_objectives so ON so.id = oi.objective_id
-       WHERE oi.id = ?`
-    )
-    .get(itemId) as
-    | { id: string; objective_id: string; subject_id: string }
-    | undefined;
+       WHERE oi.id = ?`,
+      [itemId]
+    )) ?? undefined;
   if (!existing) return false;
 
   const ts = nowIso();
-  const tx = db.transaction(() => {
-    const res = db
-      .prepare("DELETE FROM objective_items WHERE id = ?")
-      .run(itemId);
+  return db.transaction(async (tx) => {
+    const res = await tx.execute("DELETE FROM objective_items WHERE id = ?", [
+      itemId,
+    ]);
     if (res.changes > 0) {
-      db.prepare(
-        "UPDATE subject_objectives SET updated_at = ? WHERE id = ?"
-      ).run(ts, existing.objective_id);
-      db.prepare("UPDATE subjects SET updated_at = ? WHERE id = ?").run(
-        ts,
-        existing.subject_id
+      await tx.execute(
+        "UPDATE subject_objectives SET updated_at = ? WHERE id = ?",
+        [ts, existing.objective_id]
       );
+      await tx.execute("UPDATE subjects SET updated_at = ? WHERE id = ?", [
+        ts,
+        existing.subject_id,
+      ]);
     }
     return res.changes > 0;
   });
-
-  return tx();
 }
 
-export function replaceOrSeedDraftedObjectives(
+export async function replaceOrSeedDraftedObjectives(
   subjectId: string,
   drafts: DraftObjectiveMilestone[],
   options?: { replaceExisting?: boolean }
-): ObjectiveWithMetrics[] {
-  const db = getDb();
-  const subj = db
-    .prepare("SELECT id, active_objective_id FROM subjects WHERE id = ?")
-    .get(subjectId) as { id: string; active_objective_id: string | null } | undefined;
+): Promise<ObjectiveWithMetrics[]> {
+  const db = await getDbClient();
+  const subj =
+    (await db.queryOne<{ id: string; active_objective_id: string | null }>(
+      "SELECT id, active_objective_id FROM subjects WHERE id = ?",
+      [subjectId]
+    )) ?? undefined;
   if (!subj) {
     throw new ObjectiveNotFoundError("Subject not found.");
   }
 
-  const validChunks = db
-    .prepare("SELECT id, material_id, source_id FROM chunks WHERE subject_id = ?")
-    .all(subjectId) as {
+  const validChunks = await db.query<{
     id: string;
     material_id: string | null;
     source_id: string;
-  }[];
+  }>("SELECT id, material_id, source_id FROM chunks WHERE subject_id = ?", [
+    subjectId,
+  ]);
   const chunkToMaterial = new Map<string, string>();
   for (const c of validChunks) {
     chunkToMaterial.set(c.id, c.material_id || c.source_id);
   }
 
-  const validMaterialIds = new Set(
-    (
-      db
-        .prepare("SELECT id FROM study_materials WHERE subject_id = ?")
-        .all(subjectId) as { id: string }[]
-    ).map((m) => m.id)
+  const materialRows = await db.query<{ id: string }>(
+    "SELECT id FROM study_materials WHERE subject_id = ?",
+    [subjectId]
   );
-  for (const s of db
-    .prepare("SELECT id FROM sources WHERE subject_id = ?")
-    .all(subjectId) as { id: string }[]) {
+  const validMaterialIds = new Set(materialRows.map((m) => m.id));
+  const sourceRows = await db.query<{ id: string }>(
+    "SELECT id FROM sources WHERE subject_id = ?",
+    [subjectId]
+  );
+  for (const s of sourceRows) {
     validMaterialIds.add(s.id);
   }
 
   const ts = nowIso();
 
-  const tx = db.transaction(() => {
-    const existingCountRow = db
-      .prepare(
-        "SELECT COUNT(*) AS cnt FROM subject_objectives WHERE subject_id = ?"
-      )
-      .get(subjectId) as { cnt: number };
+  await db.transaction(async (tx) => {
+    const existingCountRow = await tx.queryOne<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM subject_objectives WHERE subject_id = ?",
+      [subjectId]
+    );
+    const existingCount = Number(existingCountRow?.cnt ?? 0);
 
     const shouldReplace =
-      Boolean(options?.replaceExisting) || existingCountRow.cnt === 0;
+      Boolean(options?.replaceExisting) || existingCount === 0;
 
     let nextOrder = 0;
     let currentActiveObjectiveId = subj.active_objective_id;
 
     if (shouldReplace) {
-      if (existingCountRow.cnt > 0) {
-        db.prepare(
-          "DELETE FROM subject_objectives WHERE subject_id = ?"
-        ).run(subjectId);
+      if (existingCount > 0) {
+        await tx.execute(
+          "DELETE FROM subject_objectives WHERE subject_id = ?",
+          [subjectId]
+        );
         currentActiveObjectiveId = null;
       }
       nextOrder = 0;
     } else {
-      const maxRow = db
-        .prepare(
-          "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM subject_objectives WHERE subject_id = ?"
-        )
-        .get(subjectId) as { max_idx: number };
-      nextOrder = maxRow.max_idx + 1;
+      const maxRow = await tx.queryOne<{ max_idx: number }>(
+        "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM subject_objectives WHERE subject_id = ?",
+        [subjectId]
+      );
+      nextOrder = Number(maxRow?.max_idx ?? -1) + 1;
     }
 
-    const insertObj = db.prepare(
-      `INSERT INTO subject_objectives (
+    const insertObjSql = `INSERT INTO subject_objectives (
          id, subject_id, parent_id, title, description,
          target_bloom_level, order_index, status, target_date,
          created_at, updated_at
-       ) VALUES (?, ?, NULL, ?, ?, ?, ?, 'planned', NULL, ?, ?)`
-    );
-    const insertItem = db.prepare(
-      `INSERT INTO objective_items (
+       ) VALUES (?, ?, NULL, ?, ?, ?, ?, 'planned', NULL, ?, ?)`;
+    const insertItemSql = `INSERT INTO objective_items (
          id, objective_id, item_type, chunk_id, material_id,
          start_sec, end_sec, order_index, created_at
-       ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)`
-    );
+       ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)`;
 
     let firstCreatedId: string | null = null;
 
@@ -1587,7 +1597,7 @@ export function replaceOrSeedDraftedObjectives(
         ? draft.target_bloom_level
         : "apply";
 
-      insertObj.run(
+      await tx.execute(insertObjSql, [
         objId,
         subjectId,
         title,
@@ -1595,8 +1605,8 @@ export function replaceOrSeedDraftedObjectives(
         bloom,
         nextOrder++,
         ts,
-        ts
-      );
+        ts,
+      ]);
 
       let itemOrder = 0;
       const seenChunks = new Set<string>();
@@ -1608,7 +1618,15 @@ export function replaceOrSeedDraftedObjectives(
         if (!matId) continue;
         seenChunks.add(cid);
         coveredMaterials.add(matId);
-        insertItem.run(newId(), objId, "chunk", cid, matId, itemOrder++, ts);
+        await tx.execute(insertItemSql, [
+          newId(),
+          objId,
+          "chunk",
+          cid,
+          matId,
+          itemOrder++,
+          ts,
+        ]);
       }
 
       const seenMaterials = new Set<string>();
@@ -1618,26 +1636,26 @@ export function replaceOrSeedDraftedObjectives(
         seenMaterials.add(mid);
         // Only link whole material when no specific chunks from that material were already linked
         if (!coveredMaterials.has(mid) || seenChunks.size === 0) {
-          insertItem.run(
+          await tx.execute(insertItemSql, [
             newId(),
             objId,
             "material",
             null,
             mid,
             itemOrder++,
-            ts
-          );
+            ts,
+          ]);
         }
       }
     }
 
     const nextActiveId = currentActiveObjectiveId ?? firstCreatedId ?? null;
-    db.prepare(
-      "UPDATE subjects SET active_objective_id = ?, updated_at = ? WHERE id = ?"
-    ).run(nextActiveId, ts, subjectId);
+    await tx.execute(
+      "UPDATE subjects SET active_objective_id = ?, updated_at = ? WHERE id = ?",
+      [nextActiveId, ts, subjectId]
+    );
   });
 
-  tx();
   return listObjectivesWithMetrics(subjectId);
 }
 
@@ -1799,17 +1817,17 @@ export function buildDeterministicObjectiveDrafts(params: {
   });
 }
 
-export function seedObjectivesFromSyllabus(
+export async function seedObjectivesFromSyllabus(
   subjectId: string,
   blueprint: SyllabusBlueprint,
   options?: { replaceExisting?: boolean }
-): ObjectiveWithMetrics[] {
-  const db = getDb();
-  const subj = db
-    .prepare("SELECT id, active_objective_id FROM subjects WHERE id = ?")
-    .get(subjectId) as
-    | { id: string; active_objective_id: string | null }
-    | undefined;
+): Promise<ObjectiveWithMetrics[]> {
+  const db = await getDbClient();
+  const subj =
+    (await db.queryOne<{ id: string; active_objective_id: string | null }>(
+      "SELECT id, active_objective_id FROM subjects WHERE id = ?",
+      [subjectId]
+    )) ?? undefined;
   if (!subj) {
     throw new ObjectiveNotFoundError("Subject not found.");
   }
@@ -1820,42 +1838,40 @@ export function seedObjectivesFromSyllabus(
 
   const ts = nowIso();
 
-  const tx = db.transaction(() => {
-    const existingCountRow = db
-      .prepare(
-        "SELECT COUNT(*) AS cnt FROM subject_objectives WHERE subject_id = ?"
-      )
-      .get(subjectId) as { cnt: number };
+  await db.transaction(async (tx) => {
+    const existingCountRow = await tx.queryOne<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM subject_objectives WHERE subject_id = ?",
+      [subjectId]
+    );
+    const existingCount = Number(existingCountRow?.cnt ?? 0);
 
     const shouldReplace =
-      Boolean(options?.replaceExisting) || existingCountRow.cnt === 0;
+      Boolean(options?.replaceExisting) || existingCount === 0;
 
     let nextOrder = 0;
     let currentActiveId = subj.active_objective_id;
 
     if (shouldReplace) {
-      if (existingCountRow.cnt > 0) {
-        db.prepare("DELETE FROM subject_objectives WHERE subject_id = ?").run(
-          subjectId
+      if (existingCount > 0) {
+        await tx.execute(
+          "DELETE FROM subject_objectives WHERE subject_id = ?",
+          [subjectId]
         );
         currentActiveId = null;
       }
     } else {
-      const maxRow = db
-        .prepare(
-          "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM subject_objectives WHERE subject_id = ?"
-        )
-        .get(subjectId) as { max_idx: number };
-      nextOrder = maxRow.max_idx + 1;
+      const maxRow = await tx.queryOne<{ max_idx: number }>(
+        "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM subject_objectives WHERE subject_id = ?",
+        [subjectId]
+      );
+      nextOrder = Number(maxRow?.max_idx ?? -1) + 1;
     }
 
-    const insertStmt = db.prepare(
-      `INSERT INTO subject_objectives (
+    const insertSql = `INSERT INTO subject_objectives (
          id, subject_id, parent_id, title, description,
          target_bloom_level, order_index, status, target_date,
          weight_marks, question_format, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'planned', NULL, ?, ?, ?, ?)`
-    );
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'planned', NULL, ?, ?, ?, ?)`;
 
     let firstFocusId: string | null = null;
 
@@ -1867,7 +1883,7 @@ export function seedObjectivesFromSyllabus(
       const partBloom: BloomLevel =
         part.topics.length > 0 ? part.topics[0].targetBloomLevel : "apply";
 
-      insertStmt.run(
+      await tx.execute(insertSql, [
         partId,
         subjectId,
         null,
@@ -1878,8 +1894,8 @@ export function seedObjectivesFromSyllabus(
         typeof part.marks === "number" ? part.marks : null,
         part.format || null,
         ts,
-        ts
-      );
+        ts,
+      ]);
 
       if (part.topics.length === 0 && !firstFocusId) {
         firstFocusId = partId;
@@ -1894,7 +1910,7 @@ export function seedObjectivesFromSyllabus(
           ? topic.targetBloomLevel
           : "apply";
 
-        insertStmt.run(
+        await tx.execute(insertSql, [
           topicId,
           subjectId,
           partId,
@@ -1905,17 +1921,17 @@ export function seedObjectivesFromSyllabus(
           typeof topic.marks === "number" ? topic.marks : null,
           topic.format || part.format || null,
           ts,
-          ts
-        );
+          ts,
+        ]);
       }
     }
 
     const nextActiveId = currentActiveId || firstFocusId;
-    db.prepare(
-      "UPDATE subjects SET syllabus_meta_json = ?, active_objective_id = ?, updated_at = ? WHERE id = ?"
-    ).run(JSON.stringify(blueprint), nextActiveId, ts, subjectId);
+    await tx.execute(
+      "UPDATE subjects SET syllabus_meta_json = ?, active_objective_id = ?, updated_at = ? WHERE id = ?",
+      [JSON.stringify(blueprint), nextActiveId, ts, subjectId]
+    );
   });
 
-  tx();
   return listObjectivesWithMetrics(subjectId);
 }

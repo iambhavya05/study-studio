@@ -1,7 +1,7 @@
-import type Database from "better-sqlite3";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { completeStructuredJson, hasConfiguredApiKey } from "@/lib/ai/provider";
-import { getDb, getSetting, newId, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
+import { getSetting, newId, nowIso } from "@/lib/db";
 import type { VibgyorColor } from "@/types/study-studio-v4";
 import {
   ERROR_BUCKET_META,
@@ -12,7 +12,7 @@ import {
   type RedSheetDocument,
 } from "@/types/study-studio-v6-7";
 
-const FAST_GEMINI_MODEL = "gemini-4-hydrogen";
+const FAST_GEMINI_MODEL = "gemini-helium";
 
 export const VIBGYOR_PRIORITY_ORDER: readonly VibgyorColor[] = [
   "red",
@@ -452,43 +452,41 @@ function hydrateRedSheetRow(row: RawRedSheetRow): RedSheetDocument {
   };
 }
 
-export function getRedSheetById(
+export async function getRedSheetById(
   sheetId: string,
-  dbOverride?: Database.Database
-): RedSheetDocument | null {
-  const db = dbOverride ?? getDb();
+  dbOverride?: DbClient
+): Promise<RedSheetDocument | null> {
+  const db = dbOverride ?? (await getDbClient());
   const cleanId = (sheetId || "").trim();
   if (!cleanId) return null;
-  const row = db
-    .prepare(
-      `SELECT rs.*, sn.title AS node_title
-       FROM red_sheets rs
-       LEFT JOIN syllabus_nodes sn ON sn.id = rs.syllabus_node_id
-       WHERE rs.id = ?
-       LIMIT 1`
-    )
-    .get(cleanId) as RawRedSheetRow | undefined;
+  const row = await db.queryOne<RawRedSheetRow>(
+    `SELECT rs.*, sn.title AS node_title
+     FROM red_sheets rs
+     LEFT JOIN syllabus_nodes sn ON sn.id = rs.syllabus_node_id
+     WHERE rs.id = ?
+     LIMIT 1`,
+    [cleanId]
+  );
   return row ? hydrateRedSheetRow(row) : null;
 }
 
-export function listTrackRedSheets(
+export async function listTrackRedSheets(
   trackId: string,
-  dbOverride?: Database.Database
-): RedSheetDocument[] {
-  const db = dbOverride ?? getDb();
+  dbOverride?: DbClient
+): Promise<RedSheetDocument[]> {
+  const db = dbOverride ?? (await getDbClient());
   const cleanTrackId = (trackId || "").trim();
   if (!cleanTrackId) {
     throw new RedSheetCompilerError("trackId is required.", 400, "MISSING_TRACK_ID");
   }
-  const rows = db
-    .prepare(
-      `SELECT rs.*, sn.title AS node_title
-       FROM red_sheets rs
-       LEFT JOIN syllabus_nodes sn ON sn.id = rs.syllabus_node_id
-       WHERE rs.track_id = ?
-       ORDER BY rs.updated_at DESC`
-    )
-    .all(cleanTrackId) as RawRedSheetRow[];
+  const rows = await db.query<RawRedSheetRow>(
+    `SELECT rs.*, sn.title AS node_title
+     FROM red_sheets rs
+     LEFT JOIN syllabus_nodes sn ON sn.id = rs.syllabus_node_id
+     WHERE rs.track_id = ?
+     ORDER BY rs.updated_at DESC`,
+    [cleanTrackId]
+  );
   return rows.map(hydrateRedSheetRow);
 }
 
@@ -785,8 +783,8 @@ async function maybeRefineRedSheetWithAi(params: {
 
   const prompt = `Tighten and polish this Rapid Revision Red Sheet draft while preserving all source facts, VIBGYOR priority tags, corrective traps, and CA/case links:\n\n${params.draftMarkdown}`;
 
-  const geminiKey = (getSetting("gemini_api_key") || "").trim();
-  const configuredProvider = (getSetting("ai_provider") || "gemini").trim();
+  const geminiKey = ((await getSetting("gemini_api_key")) || "").trim();
+  const configuredProvider = ((await getSetting("ai_provider")) || "gemini").trim();
 
   if (geminiKey && configuredProvider === "gemini") {
     try {
@@ -814,7 +812,7 @@ async function maybeRefineRedSheetWithAi(params: {
     return null;
   }
 
-  if (hasConfiguredApiKey()) {
+  if (await hasConfiguredApiKey()) {
     try {
       const raw = await completeStructuredJson({
         systemInstruction,
@@ -863,18 +861,17 @@ export async function compileTrackRedSheet(params: {
   audioLanguage?: AudioRevisionLanguage;
   useAi?: boolean;
 }): Promise<RedSheetDocument> {
-  const db = getDb();
+  const db = await getDbClient();
   const trackId = (params.trackId || "").trim();
   if (!trackId) {
     throw new RedSheetCompilerError("trackId is required.", 400, "MISSING_TRACK_ID");
   }
 
-  const track = db
-    .prepare(
-      `SELECT id, title, objective_statement, target_date
-       FROM goal_tracks WHERE id = ? LIMIT 1`
-    )
-    .get(trackId) as RawTrackRow | undefined;
+  const track = await db.queryOne<RawTrackRow>(
+    `SELECT id, title, objective_statement, target_date
+     FROM goal_tracks WHERE id = ? LIMIT 1`,
+    [trackId]
+  );
   if (!track) {
     throw new RedSheetCompilerError("Goal track not found.", 404, "TRACK_NOT_FOUND");
   }
@@ -882,12 +879,11 @@ export async function compileTrackRedSheet(params: {
   const audioLanguage = normalizeAudioLanguage(params.audioLanguage);
   const requestedNodeId = (params.syllabusNodeId || "").trim() || null;
 
-  const allNodes = db
-    .prepare(
-      `SELECT id, track_id, subject_id, parent_id, title, description, node_kind, weight, maturity_level
-       FROM syllabus_nodes WHERE track_id = ? ORDER BY order_index ASC, title ASC`
-    )
-    .all(trackId) as RawNodeRow[];
+  const allNodes = await db.query<RawNodeRow>(
+    `SELECT id, track_id, subject_id, parent_id, title, description, node_kind, weight, maturity_level
+     FROM syllabus_nodes WHERE track_id = ? ORDER BY order_index ASC, title ASC`,
+    [trackId]
+  );
 
   let focusNode: RawNodeRow | null = null;
   if (requestedNodeId) {
@@ -902,14 +898,14 @@ export async function compileTrackRedSheet(params: {
   }
 
   // Collect all track-linked subjects from track_subjects, exam_sections, and syllabus_nodes
-  const trackSubjectRows = db
-    .prepare("SELECT subject_id FROM track_subjects WHERE track_id = ?")
-    .all(trackId) as Array<{ subject_id: string }>;
-  const sectionSubjectRows = db
-    .prepare(
-      "SELECT DISTINCT subject_id FROM exam_sections WHERE track_id = ? AND subject_id IS NOT NULL"
-    )
-    .all(trackId) as Array<{ subject_id: string }>;
+  const trackSubjectRows = await db.query<{ subject_id: string }>(
+    "SELECT subject_id FROM track_subjects WHERE track_id = ?",
+    [trackId]
+  );
+  const sectionSubjectRows = await db.query<{ subject_id: string }>(
+    "SELECT DISTINCT subject_id FROM exam_sections WHERE track_id = ? AND subject_id IS NOT NULL",
+    [trackId]
+  );
   const nodeSubjectRows = allNodes
     .map((n) => n.subject_id)
     .filter((id): id is string => Boolean(id));
@@ -929,13 +925,12 @@ export async function compileTrackRedSheet(params: {
 
   const nodeLinks =
     scopedNodeIds.length > 0
-      ? (db
-          .prepare(
-            `SELECT link_type, target_id
-             FROM syllabus_node_links
-             WHERE syllabus_node_id IN (${makePlaceholders(scopedNodeIds.length)})`
-          )
-          .all(...scopedNodeIds) as Array<{ link_type: string; target_id: string }>)
+      ? await db.query<{ link_type: string; target_id: string }>(
+          `SELECT link_type, target_id
+           FROM syllabus_node_links
+           WHERE syllabus_node_id IN (${makePlaceholders(scopedNodeIds.length)})`,
+          scopedNodeIds
+        )
       : [];
 
   const directLinkedChunkIds = Array.from(
@@ -962,15 +957,14 @@ export async function compileTrackRedSheet(params: {
 
   const materialChunkIds =
     linkedMaterialIds.length > 0
-      ? (db
-          .prepare(
+      ? (
+          await db.query<{ id: string }>(
             `SELECT id FROM chunks
              WHERE material_id IN (${makePlaceholders(linkedMaterialIds.length)})
-                OR source_id IN (${makePlaceholders(linkedMaterialIds.length)})`
+                OR source_id IN (${makePlaceholders(linkedMaterialIds.length)})`,
+            [...linkedMaterialIds, ...linkedMaterialIds]
           )
-          .all(...linkedMaterialIds, ...linkedMaterialIds) as Array<{ id: string }>).map(
-          (r) => r.id
-        )
+        ).map((r) => r.id)
       : [];
 
   const linkedChunkIds = Array.from(
@@ -997,12 +991,11 @@ export async function compileTrackRedSheet(params: {
   `;
 
   if (linkedChunkIds.length > 0) {
-    const chunkHls = db
-      .prepare(
-        `${selectHighlightSql}
-         WHERE h.chunk_id IN (${makePlaceholders(linkedChunkIds.length)})`
-      )
-      .all(...linkedChunkIds) as RawHighlightJoinedRow[];
+    const chunkHls = await db.query<RawHighlightJoinedRow>(
+      `${selectHighlightSql}
+       WHERE h.chunk_id IN (${makePlaceholders(linkedChunkIds.length)})`,
+      linkedChunkIds
+    );
     for (const hl of chunkHls) highlightMap.set(hl.id, hl);
   }
 
@@ -1014,12 +1007,11 @@ export async function compileTrackRedSheet(params: {
         : [];
 
   if (subjectFilterIds.length > 0) {
-    const subjHls = db
-      .prepare(
-        `${selectHighlightSql}
-         WHERE h.subject_id IN (${makePlaceholders(subjectFilterIds.length)})`
-      )
-      .all(...subjectFilterIds) as RawHighlightJoinedRow[];
+    const subjHls = await db.query<RawHighlightJoinedRow>(
+      `${selectHighlightSql}
+       WHERE h.subject_id IN (${makePlaceholders(subjectFilterIds.length)})`,
+      subjectFilterIds
+    );
     for (const hl of subjHls) {
       if (!highlightMap.has(hl.id)) {
         highlightMap.set(hl.id, hl);
@@ -1031,22 +1023,21 @@ export async function compileTrackRedSheet(params: {
   const highlights = Array.from(highlightMap.values());
 
   // Pull open and recently closed corrective actions
-  const allTrackActions = db
-    .prepare(
-      `SELECT ca.*, sn.title AS node_title
-       FROM corrective_actions ca
-       LEFT JOIN syllabus_nodes sn ON sn.id = ca.syllabus_node_id
-       WHERE ca.track_id = ?
-       ORDER BY
-         CASE ca.status
-           WHEN 'open' THEN 0
-           WHEN 'in_progress' THEN 1
-           WHEN 'awaiting_verification' THEN 2
-           ELSE 3
-         END ASC,
-         ca.created_at DESC`
-    )
-    .all(trackId) as RawCorrectiveActionRow[];
+  const allTrackActions = await db.query<RawCorrectiveActionRow>(
+    `SELECT ca.*, sn.title AS node_title
+     FROM corrective_actions ca
+     LEFT JOIN syllabus_nodes sn ON sn.id = ca.syllabus_node_id
+     WHERE ca.track_id = ?
+     ORDER BY
+       CASE ca.status
+         WHEN 'open' THEN 0
+         WHEN 'in_progress' THEN 1
+         WHEN 'awaiting_verification' THEN 2
+         ELSE 3
+       END ASC,
+       ca.created_at DESC`,
+    [trackId]
+  );
 
   const scopedActions = focusNode
     ? allTrackActions.filter(
@@ -1059,14 +1050,13 @@ export async function compileTrackRedSheet(params: {
   // Pull linked CA entries + high-relevance CA entries on track subjects
   const caMap = new Map<string, RawCaEntryRow>();
   if (linkedCaIds.length > 0) {
-    const linkedCas = db
-      .prepare(
-        `SELECT id, subject_id, chunk_id, event_date, publication_name, headline, theme, summary_markdown, key_facts_json, relevance, status
-         FROM ca_entries
-         WHERE id IN (${makePlaceholders(linkedCaIds.length)})
-         ORDER BY event_date DESC`
-      )
-      .all(...linkedCaIds) as RawCaEntryRow[];
+    const linkedCas = await db.query<RawCaEntryRow>(
+      `SELECT id, subject_id, chunk_id, event_date, publication_name, headline, theme, summary_markdown, key_facts_json, relevance, status
+       FROM ca_entries
+       WHERE id IN (${makePlaceholders(linkedCaIds.length)})
+       ORDER BY event_date DESC`,
+      linkedCaIds
+    );
     for (const ca of linkedCas) caMap.set(ca.id, ca);
   }
   const caSubjectScope =
@@ -1074,15 +1064,14 @@ export async function compileTrackRedSheet(params: {
       ? focusNodeSubjectIds
       : trackSubjectIds;
   if (caSubjectScope.length > 0) {
-    const subjCas = db
-      .prepare(
-        `SELECT id, subject_id, chunk_id, event_date, publication_name, headline, theme, summary_markdown, key_facts_json, relevance, status
-         FROM ca_entries
-         WHERE subject_id IN (${makePlaceholders(caSubjectScope.length)})
-         ORDER BY CASE relevance WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC, event_date DESC
-         LIMIT 10`
-      )
-      .all(...caSubjectScope) as RawCaEntryRow[];
+    const subjCas = await db.query<RawCaEntryRow>(
+      `SELECT id, subject_id, chunk_id, event_date, publication_name, headline, theme, summary_markdown, key_facts_json, relevance, status
+       FROM ca_entries
+       WHERE subject_id IN (${makePlaceholders(caSubjectScope.length)})
+       ORDER BY CASE relevance WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC, event_date DESC
+       LIMIT 10`,
+      caSubjectScope
+    );
     for (const ca of subjCas) {
       if (!caMap.has(ca.id)) caMap.set(ca.id, ca);
     }
@@ -1092,25 +1081,23 @@ export async function compileTrackRedSheet(params: {
   // Pull chunk summaries for definition fallback
   let chunks: RawChunkSummaryRow[] = [];
   if (linkedChunkIds.length > 0) {
-    chunks = db
-      .prepare(
-        `SELECT id, subject_id, chapter_title, topic_title, content_markdown, cleaned_text, source_page_ref
-         FROM chunks
-         WHERE id IN (${makePlaceholders(linkedChunkIds.length)})
-         ORDER BY order_index ASC
-         LIMIT 8`
-      )
-      .all(...linkedChunkIds) as RawChunkSummaryRow[];
+    chunks = await db.query<RawChunkSummaryRow>(
+      `SELECT id, subject_id, chapter_title, topic_title, content_markdown, cleaned_text, source_page_ref
+       FROM chunks
+       WHERE id IN (${makePlaceholders(linkedChunkIds.length)})
+       ORDER BY order_index ASC
+       LIMIT 8`,
+      linkedChunkIds
+    );
   } else if (caSubjectScope.length > 0) {
-    chunks = db
-      .prepare(
-        `SELECT id, subject_id, chapter_title, topic_title, content_markdown, cleaned_text, source_page_ref
-         FROM chunks
-         WHERE subject_id IN (${makePlaceholders(caSubjectScope.length)})
-         ORDER BY order_index ASC
-         LIMIT 6`
-      )
-      .all(...caSubjectScope) as RawChunkSummaryRow[];
+    chunks = await db.query<RawChunkSummaryRow>(
+      `SELECT id, subject_id, chapter_title, topic_title, content_markdown, cleaned_text, source_page_ref
+       FROM chunks
+       WHERE subject_id IN (${makePlaceholders(caSubjectScope.length)})
+       ORDER BY order_index ASC
+       LIMIT 6`,
+      caSubjectScope
+    );
   }
 
   const defaultTitle = focusNode
@@ -1131,7 +1118,7 @@ export async function compileTrackRedSheet(params: {
   });
 
   let finalMarkdown = deterministic.markdown;
-  if (params.useAi !== false && hasConfiguredApiKey()) {
+  if (params.useAi !== false && (await hasConfiguredApiKey())) {
     const aiMarkdown = await maybeRefineRedSheetWithAi({
       draftMarkdown: deterministic.markdown,
       trackTitle: track.title,
@@ -1144,28 +1131,24 @@ export async function compileTrackRedSheet(params: {
 
   const ts = nowIso();
   const existingRow = focusNode
-    ? (db
-        .prepare(
-          `SELECT * FROM red_sheets
-           WHERE track_id = ? AND syllabus_node_id = ?
-           ORDER BY updated_at DESC LIMIT 1`
-        )
-        .get(trackId, focusNode.id) as RawRedSheetRow | undefined)
-    : (db
-        .prepare(
-          `SELECT * FROM red_sheets
-           WHERE track_id = ? AND syllabus_node_id IS NULL
-             AND (title = ? OR ? = '')
-           ORDER BY updated_at DESC LIMIT 1`
-        )
-        .get(trackId, sheetTitle, (params.title || "").trim()) as
-        | RawRedSheetRow
-        | undefined);
+    ? ((await db.queryOne<RawRedSheetRow>(
+        `SELECT * FROM red_sheets
+         WHERE track_id = ? AND syllabus_node_id = ?
+         ORDER BY updated_at DESC LIMIT 1`,
+        [trackId, focusNode.id]
+      )) ?? undefined)
+    : ((await db.queryOne<RawRedSheetRow>(
+        `SELECT * FROM red_sheets
+         WHERE track_id = ? AND syllabus_node_id IS NULL
+           AND (title = ? OR ? = '')
+         ORDER BY updated_at DESC LIMIT 1`,
+        [trackId, sheetTitle, (params.title || "").trim()]
+      )) ?? undefined);
 
   let targetId: string;
   if (existingRow) {
     targetId = existingRow.id;
-    db.prepare(
+    await db.execute(
       `UPDATE red_sheets
        SET title = ?,
            markdown_content = ?,
@@ -1173,38 +1156,40 @@ export async function compileTrackRedSheet(params: {
            source_highlight_ids_json = ?,
            source_action_ids_json = ?,
            updated_at = ?
-       WHERE id = ?`
-    ).run(
-      sheetTitle,
-      finalMarkdown,
-      audioLanguage,
-      JSON.stringify(deterministic.usedHighlightIds),
-      JSON.stringify(deterministic.usedActionIds),
-      ts,
-      targetId
+       WHERE id = ?`,
+      [
+        sheetTitle,
+        finalMarkdown,
+        audioLanguage,
+        JSON.stringify(deterministic.usedHighlightIds),
+        JSON.stringify(deterministic.usedActionIds),
+        ts,
+        targetId,
+      ]
     );
   } else {
     targetId = newId();
-    db.prepare(
+    await db.execute(
       `INSERT INTO red_sheets (
         id, track_id, syllabus_node_id, title, markdown_content,
         audio_summary_script, audio_language,
         source_highlight_ids_json, source_action_ids_json, updated_at
-      ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`
-    ).run(
-      targetId,
-      trackId,
-      focusNode ? focusNode.id : null,
-      sheetTitle,
-      finalMarkdown,
-      audioLanguage,
-      JSON.stringify(deterministic.usedHighlightIds),
-      JSON.stringify(deterministic.usedActionIds),
-      ts
+      ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+      [
+        targetId,
+        trackId,
+        focusNode ? focusNode.id : null,
+        sheetTitle,
+        finalMarkdown,
+        audioLanguage,
+        JSON.stringify(deterministic.usedHighlightIds),
+        JSON.stringify(deterministic.usedActionIds),
+        ts,
+      ]
     );
   }
 
-  const saved = getRedSheetById(targetId, db);
+  const saved = await getRedSheetById(targetId, db);
   if (!saved) {
     throw new RedSheetCompilerError(
       "Failed to retrieve compiled Red Sheet.",

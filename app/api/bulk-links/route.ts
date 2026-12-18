@@ -21,12 +21,14 @@ export async function GET(req: NextRequest) {
   try {
     const user = await requireUser(req);
     const userScope = getDbUserScope(user.id);
-    const items = listBulkLinksForUser(user.id);
-    const subjects = listSubjects(userScope);
+    const items = await listBulkLinksForUser(user.id);
+    const subjects = await listSubjects(userScope);
     const objectivesBySubject: Record<string, ObjectiveWithMetrics[]> = {};
 
     for (const subject of subjects) {
-      objectivesBySubject[subject.id] = listObjectivesWithMetrics(subject.id);
+      objectivesBySubject[subject.id] = await listObjectivesWithMetrics(
+        subject.id
+      );
     }
 
     return NextResponse.json({
@@ -75,8 +77,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const addedItems = enqueueBulkLinksFromText(user.id, rawText);
-    const items = listBulkLinksForUser(user.id);
+    const addedItems = await enqueueBulkLinksFromText(user.id, rawText);
+    const items = await listBulkLinksForUser(user.id);
 
     return NextResponse.json(
       {
@@ -133,7 +135,7 @@ export async function DELETE(req: NextRequest) {
     const clearCompleted = queryClearCompleted || bodyClearCompleted;
 
     if (targetId) {
-      const deleted = deleteBulkLinkItem(targetId, user.id);
+      const deleted = await deleteBulkLinkItem(targetId, user.id);
       if (!deleted) {
         return NextResponse.json(
           { error: "Bulk link item not found." },
@@ -142,15 +144,15 @@ export async function DELETE(req: NextRequest) {
       }
       return NextResponse.json({
         deleted: true,
-        items: listBulkLinksForUser(user.id),
+        items: await listBulkLinksForUser(user.id),
       });
     }
 
     if (clearCompleted) {
-      const clearedCount = clearCompletedBulkLinks(user.id);
+      const clearedCount = await clearCompletedBulkLinks(user.id);
       return NextResponse.json({
         clearedCount,
-        items: listBulkLinksForUser(user.id),
+        items: await listBulkLinksForUser(user.id),
       });
     }
 

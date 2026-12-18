@@ -43,7 +43,7 @@ export async function POST(req: NextRequest) {
     });
 
     return NextResponse.json({
-      items: listBulkLinksForUser(user.id),
+      items: await listBulkLinksForUser(user.id),
       classifiedItems,
     });
   } catch (err) {

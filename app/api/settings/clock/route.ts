@@ -9,7 +9,8 @@ import {
   normalizeClockPreferences,
   normalizeTimezonePreference,
 } from "@/lib/clock/time-prefs";
-import { getDb, LOCAL_GUEST_USER_ID, nowIso } from "@/lib/db";
+import { LOCAL_GUEST_USER_ID, nowIso } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import type { ClockPreferences } from "@/types/study-studio-v6-5";
 
 interface UserClockPrefRow {
@@ -43,16 +44,17 @@ function rowToClockPreferences(row: UserClockPrefRow): ClockPreferences {
   });
 }
 
-function readUserClockPrefs(userId: string): ClockPreferences {
+async function readUserClockPrefs(userId: string): Promise<ClockPreferences> {
   const effectiveUserId = userId.trim() || LOCAL_GUEST_USER_ID;
-  const row = getDb()
-    .prepare(
+  const db = await getDbClient();
+  const row =
+    (await db.queryOne<UserClockPrefRow>(
       `SELECT user_id, time_format, date_format, timezone, show_seconds, show_exam_countdown, updated_at
        FROM user_clock_preferences
        WHERE user_id = ?
-       LIMIT 1`
-    )
-    .get(effectiveUserId) as UserClockPrefRow | undefined;
+       LIMIT 1`,
+      [effectiveUserId]
+    )) ?? undefined;
 
   if (!row) {
     return { ...DEFAULT_CLOCK_PREFERENCES };
@@ -118,21 +120,21 @@ function validateClockPatch(
   return patch;
 }
 
-function saveUserClockPrefs(
+async function saveUserClockPrefs(
   userId: string,
   patch: Partial<Omit<ClockPreferences, "updatedAt">>
-): ClockPreferences {
+): Promise<ClockPreferences> {
   const effectiveUserId = userId.trim() || LOCAL_GUEST_USER_ID;
-  const current = readUserClockPrefs(effectiveUserId);
+  const current = await readUserClockPrefs(effectiveUserId);
   const next = normalizeClockPreferences({
     ...current,
     ...patch,
   });
   const ts = nowIso();
 
-  getDb()
-    .prepare(
-      `INSERT INTO user_clock_preferences (
+  const db = await getDbClient();
+  await db.execute(
+    `INSERT INTO user_clock_preferences (
         user_id, time_format, date_format, timezone, show_seconds, show_exam_countdown, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(user_id) DO UPDATE SET
@@ -141,17 +143,17 @@ function saveUserClockPrefs(
         timezone = excluded.timezone,
         show_seconds = excluded.show_seconds,
         show_exam_countdown = excluded.show_exam_countdown,
-        updated_at = excluded.updated_at`
-    )
-    .run(
+        updated_at = excluded.updated_at`,
+    [
       effectiveUserId,
       next.timeFormat,
       next.dateFormat,
       next.timezone,
       next.showSeconds ? 1 : 0,
       next.showExamCountdown ? 1 : 0,
-      ts
-    );
+      ts,
+    ]
+  );
 
   return {
     ...next,
@@ -162,9 +164,9 @@ function saveUserClockPrefs(
 export async function GET(req: NextRequest) {
   try {
     await connection();
-    return await withUserScope(req, ({ scope }) => {
+    return await withUserScope(req, async ({ scope }) => {
       const userId = scope ?? LOCAL_GUEST_USER_ID;
-      const preferences = readUserClockPrefs(userId);
+      const preferences = await readUserClockPrefs(userId);
       return NextResponse.json({ preferences });
     });
   } catch (err) {
@@ -184,7 +186,7 @@ export async function PATCH(req: NextRequest) {
 
       const patch = validateClockPatch(rawBody);
       const userId = scope ?? LOCAL_GUEST_USER_ID;
-      const preferences = saveUserClockPrefs(userId, patch);
+      const preferences = await saveUserClockPrefs(userId, patch);
       return NextResponse.json({ preferences });
     });
   } catch (err) {

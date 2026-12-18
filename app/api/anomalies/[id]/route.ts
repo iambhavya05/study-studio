@@ -10,7 +10,7 @@ export async function PATCH(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertAnomalyOwnership(id, scope);
+      await assertAnomalyOwnership(id, scope);
       const body = (await req.json()) as { status?: "open" | "resolved" };
       if (body.status !== "open" && body.status !== "resolved") {
         return NextResponse.json(
@@ -18,7 +18,7 @@ export async function PATCH(
           { status: 400 }
         );
       }
-      const updated = updateAnomalyStatus(id, body.status);
+      const updated = await updateAnomalyStatus(id, body.status);
       if (!updated) {
         return NextResponse.json({ error: "Anomaly not found." }, { status: 404 });
       }

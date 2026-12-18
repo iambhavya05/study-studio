@@ -1,0 +1,3127 @@
+{
+  "exams": [
+    {
+      "slug": "cbse-class-9",
+      "name": "CBSE Class 9 (NCERT Foundation)",
+      "acronym": "CBSE 9",
+      "country": "India",
+      "category": "School Board",
+      "conducting_body": "Central Board of Secondary Education (CBSE)",
+      "objective_statement": "Build year-long NCERT mastery across Mathematics, Science, Social Science, and English for CBSE Class 9 Periodic Tests, Half-Yearly, Term 2, and Annual Examinations.",
+      "aliases": [
+        "CBSE Class 9",
+        "9th CBSE",
+        "Class 9 CBSE",
+        "CBSE 9th",
+        "NCERT Class 9",
+        "Class 9",
+        "CBSE IX"
+      ],
+      "official_urls": [
+        "https://cbseacademic.nic.in/",
+        "https://ncert.nic.in/"
+      ],
+      "primary_portal_domain": "cbseacademic.nic.in",
+      "delivery_mode": "offline_pen_paper",
+      "typical_cycle": "Academic Year (April-March: Unit Test 1 Jul, Half-Yearly Sep, Term 2 PT Dec, Annual Feb-Mar)",
+      "default_daily_minutes": 120,
+      "include_current_affairs": false,
+      "cutoff_baselines": [
+        {
+          "stage_key": "annual-exam",
+          "category": "Promotion Criteria",
+          "label": "CBSE Class 9 Promotion Baseline",
+          "score_or_percent": "33% overall per subject (80M Theory + 20M Internal)",
+          "source_note": "CBSE requires minimum 33% aggregate marks across Periodic Tests, Portfolio, Practicals, and Annual Exam."
+        }
+      ],
+      "stages": [
+        {
+          "stage_key": "unit-test-1",
+          "title": "Unit Test 1 (Periodic Test 1)",
+          "stage_kind": "hybrid",
+          "typical_month": "July",
+          "stage_date": "2027-07-20",
+          "duration_minutes": 90,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "cbse9-ut1-checkpoint",
+              "title": "Unit Test 1 — Term 1 Foundation Checkpoint",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 20,
+              "marks_weight": 40,
+              "section_duration_minutes": 90,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other",
+              "syllabus_excerpt": "Term 1 opening NCERT chapters across Mathematics, Science, Social Science, and English."
+            }
+          ]
+        },
+        {
+          "stage_key": "half-yearly",
+          "title": "Half-Yearly Examination (Term 1)",
+          "stage_kind": "hybrid",
+          "typical_month": "September",
+          "stage_date": "2027-09-25",
+          "duration_minutes": 180,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "cbse9-half-yearly-paper",
+              "title": "Half-Yearly Term 1 Assessment (50% Syllabus)",
+              "modalities": ["mcq_single", "passage_case_set", "written_short", "written_essay"],
+              "question_count": 38,
+              "marks_weight": 80,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other",
+              "syllabus_excerpt": "Cumulative Term 1 NCERT units including competency case-study and assertion-reasoning questions."
+            }
+          ]
+        },
+        {
+          "stage_key": "term-2-pt",
+          "title": "Term 2 / Periodic Test 2",
+          "stage_kind": "hybrid",
+          "typical_month": "December",
+          "stage_date": "2027-12-10",
+          "duration_minutes": 90,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "cbse9-term2-pt-checkpoint",
+              "title": "Term 2 Periodic Test & Full-Syllabus Diagnostic",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 20,
+              "marks_weight": 40,
+              "section_duration_minutes": 90,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other",
+              "syllabus_excerpt": "Second-half NCERT chapters plus cumulative problem-solving drills."
+            }
+          ]
+        },
+        {
+          "stage_key": "annual-exam",
+          "title": "Annual Examination (Final Term)",
+          "stage_kind": "hybrid",
+          "typical_month": "February - March",
+          "stage_date": "2028-02-20",
+          "duration_minutes": 180,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": true
+          },
+          "sections": [
+            {
+              "section_key": "cbse9-math",
+              "title": "Mathematics (NCERT Class 9 — 80M + 20M)",
+              "modalities": ["mcq_single", "passage_case_set", "written_short"],
+              "question_count": 38,
+              "marks_weight": 100,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "infra"
+            },
+            {
+              "section_key": "cbse9-science",
+              "title": "Science (Physics, Chemistry & Biology — 80M + 20M)",
+              "modalities": ["mcq_single", "passage_case_set", "written_short"],
+              "question_count": 39,
+              "marks_weight": 100,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "cbse9-social",
+              "title": "Social Science (History, Geography, Civics & Econ — 80M + 20M)",
+              "modalities": ["mcq_single", "passage_case_set", "written_short", "written_essay"],
+              "question_count": 37,
+              "marks_weight": 100,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "cbse9-english",
+              "title": "English Language & Literature (80M + 20M)",
+              "modalities": ["passage_case_set", "written_short", "written_essay"],
+              "question_count": 11,
+              "marks_weight": 100,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "node_key": "cbse9-math-root",
+          "parent_key": null,
+          "title": "Mathematics (NCERT Class 9)",
+          "description": "Foundational algebra, Euclidean geometry, mensuration, and statistics preparing directly for Class 10.",
+          "node_kind": "knowledge_topic",
+          "weight": 28,
+          "estimated_minutes": 240,
+          "order_index": 10,
+          "section_key": "cbse9-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "cbse9-math-algebra-geom",
+          "parent_key": "cbse9-math-root",
+          "title": "Number Systems, Polynomials, Linear Equations & Triangles",
+          "description": "Irrational numbers, algebraic identities, coordinate geometry, lines/angles, and triangle congruence.",
+          "node_kind": "knowledge_topic",
+          "weight": 15,
+          "estimated_minutes": 130,
+          "order_index": 20,
+          "section_key": "cbse9-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "analyze" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "cbse9-math-mensuration-stats",
+          "parent_key": "cbse9-math-root",
+          "title": "Quadrilaterals, Circles, Surface Areas, Volumes & Statistics",
+          "description": "Mid-point theorem, cyclic quadrilaterals, Heron's formula, cones/spheres, and graphical data representation.",
+          "node_kind": "knowledge_topic",
+          "weight": 13,
+          "estimated_minutes": 110,
+          "order_index": 30,
+          "section_key": "cbse9-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "term-2-pt", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "annual-exam", "required_modality": "passage_case_set", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "cbse9-science-root",
+          "parent_key": null,
+          "title": "Science (Physics, Chemistry & Biology)",
+          "description": "Matter, atomic structure, mechanics, sound, cell biology, and food production.",
+          "node_kind": "knowledge_topic",
+          "weight": 28,
+          "estimated_minutes": 240,
+          "order_index": 40,
+          "section_key": "cbse9-science",
+          "subject_title": "Science",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "mcq_single", "target_bloom_level": "understand" },
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "cbse9-science-chem",
+          "parent_key": "cbse9-science-root",
+          "title": "Matter in Our Surroundings, Atoms, Molecules & Atomic Structure",
+          "description": "States of matter, mixtures, mole/valency fundamentals, Dalton/Bohr atomic models, and isotopes.",
+          "node_kind": "knowledge_topic",
+          "weight": 9,
+          "estimated_minutes": 75,
+          "order_index": 50,
+          "section_key": "cbse9-science",
+          "subject_title": "Science",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "apply" }
+          ]
+        },
+        {
+          "node_key": "cbse9-science-physics",
+          "parent_key": "cbse9-science-root",
+          "title": "Motion, Force, Gravitation, Work/Energy & Sound",
+          "description": "Equations of motion, Newton's laws, Archimedes' principle, kinetic/potential energy, and wave propagation.",
+          "node_kind": "knowledge_topic",
+          "weight": 11,
+          "estimated_minutes": 95,
+          "order_index": 60,
+          "section_key": "cbse9-science",
+          "subject_title": "Science",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "term-2-pt", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "annual-exam", "required_modality": "passage_case_set", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "cbse9-science-bio",
+          "parent_key": "cbse9-science-root",
+          "title": "Fundamental Unit of Life, Tissues & Food Resources",
+          "description": "Cell organelles, osmosis/mitosis, plant & animal tissues, and crop/animal husbandry improvement.",
+          "node_kind": "knowledge_topic",
+          "weight": 8,
+          "estimated_minutes": 70,
+          "order_index": 70,
+          "section_key": "cbse9-science",
+          "subject_title": "Science",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "mcq_single", "target_bloom_level": "remember" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "understand" }
+          ]
+        },
+        {
+          "node_key": "cbse9-social-root",
+          "parent_key": null,
+          "title": "Social Science (History, Geography, Civics & Economics)",
+          "description": "Modern revolutions, Indian physiography, constitutional democracy, and rural economic fundamentals.",
+          "node_kind": "knowledge_topic",
+          "weight": 24,
+          "estimated_minutes": 180,
+          "order_index": 80,
+          "section_key": "cbse9-social",
+          "subject_title": "Social Science",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "annual-exam", "required_modality": "written_essay", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "cbse9-social-hist-pol",
+          "parent_key": "cbse9-social-root",
+          "title": "French & Russian Revolutions, Nazism, Constitutional Design & Rights",
+          "description": "Democratic movements, electoral politics, working of institutions, and fundamental rights.",
+          "node_kind": "knowledge_topic",
+          "weight": 12,
+          "estimated_minutes": 90,
+          "order_index": 90,
+          "section_key": "cbse9-social",
+          "subject_title": "Social Science",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "annual-exam", "required_modality": "written_essay", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "cbse9-social-geo-econ",
+          "parent_key": "cbse9-social-root",
+          "title": "India Physical Features, Drainage, Monsoon, Poverty & Food Security",
+          "description": "Himalayan/peninsular rivers, climate factors, human capital, poverty line, and PDS.",
+          "node_kind": "knowledge_topic",
+          "weight": 12,
+          "estimated_minutes": 90,
+          "order_index": 100,
+          "section_key": "cbse9-social",
+          "subject_title": "Social Science",
+          "stage_targets": [
+            { "stage_key": "term-2-pt", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "annual-exam", "required_modality": "passage_case_set", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "cbse9-english-root",
+          "parent_key": null,
+          "title": "English Language & Literature (Beehive & Moments)",
+          "description": "Unseen comprehension, integrated grammar editing, descriptive writing, and literary analysis.",
+          "node_kind": "skill_competency",
+          "weight": 20,
+          "estimated_minutes": 140,
+          "order_index": 110,
+          "section_key": "cbse9-english",
+          "subject_title": "English",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_essay", "target_bloom_level": "apply" },
+            { "stage_key": "annual-exam", "required_modality": "written_essay", "target_bloom_level": "create" }
+          ]
+        },
+        {
+          "node_key": "cbse9-english-comp-lit",
+          "parent_key": "cbse9-english-root",
+          "title": "Reading Comprehension, Grammar, Diary/Story Writing & Literature",
+          "description": "Tenses/modals/reported speech, extract-based RTCs, and textual character analysis.",
+          "node_kind": "skill_competency",
+          "weight": 20,
+          "estimated_minutes": 140,
+          "order_index": 120,
+          "section_key": "cbse9-english",
+          "subject_title": "English",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "annual-exam", "required_modality": "written_essay", "target_bloom_level": "evaluate" }
+          ]
+        }
+      ],
+      "edges": [
+        { "from_node_key": "cbse9-math-algebra-geom", "to_node_key": "cbse9-math-mensuration-stats", "relation_type": "prerequisite" },
+        { "from_node_key": "cbse9-math-algebra-geom", "to_node_key": "cbse9-science-physics", "relation_type": "related" },
+        { "from_node_key": "cbse9-social-hist-pol", "to_node_key": "cbse9-social-geo-econ", "relation_type": "related" }
+      ]
+    },
+    {
+      "slug": "cbse-class-10",
+      "name": "CBSE Class 10 (Board Examination)",
+      "acronym": "CBSE 10",
+      "country": "India",
+      "category": "School Board",
+      "conducting_body": "Central Board of Secondary Education (CBSE)",
+      "objective_statement": "Achieve 95%+ competency mastery across CBSE Class 10 NCERT textbooks, SQP case-based questions, Pre-Board mocks, and Final Board Examination.",
+      "aliases": [
+        "CBSE Class 10",
+        "10th CBSE",
+        "Class 10 CBSE",
+        "CBSE 10th",
+        "NCERT Class 10",
+        "Class 10",
+        "CBSE Class 10 Board",
+        "CBSE 10 Board",
+        "AISSE"
+      ],
+      "official_urls": [
+        "https://cbseacademic.nic.in/",
+        "https://ncert.nic.in/"
+      ],
+      "primary_portal_domain": "cbseacademic.nic.in",
+      "delivery_mode": "offline_pen_paper",
+      "typical_cycle": "Academic Year (April-March: UT-1 Jul, Half-Yearly Sep, Pre-Board 1 Dec, Pre-Board 2 Jan, Board Exam Feb-Mar)",
+      "default_daily_minutes": 150,
+      "include_current_affairs": false,
+      "cutoff_baselines": [
+        {
+          "stage_key": "final-board",
+          "category": "Board Pass & Distinction",
+          "label": "CBSE Class 10 Pass & Distinction Baseline",
+          "score_or_percent": "33% Pass per subject · 75%+ Distinction · 90%+ Merit Target",
+          "source_note": "80 Marks Board Theory + 20 Marks Internal Assessment per subject; competency-based questions constitute ~50% of paper."
+        }
+      ],
+      "stages": [
+        {
+          "stage_key": "unit-test-1",
+          "title": "Unit Test 1 (Periodic Test 1)",
+          "stage_kind": "hybrid",
+          "typical_month": "July",
+          "stage_date": "2027-07-20",
+          "duration_minutes": 90,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "cbse10-ut1-checkpoint",
+              "title": "Unit Test 1 — Term 1 NCERT Foundations",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 20,
+              "marks_weight": 40,
+              "section_duration_minutes": 90,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other",
+              "syllabus_excerpt": "Opening Term 1 units across Mathematics, Science, Social Science, and Languages."
+            }
+          ]
+        },
+        {
+          "stage_key": "half-yearly",
+          "title": "Half-Yearly Examination (Mid-Term)",
+          "stage_kind": "hybrid",
+          "typical_month": "September",
+          "stage_date": "2027-09-25",
+          "duration_minutes": 180,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "cbse10-half-yearly-paper",
+              "title": "Half-Yearly Mid-Term Board Pattern Assessment",
+              "modalities": ["mcq_single", "passage_case_set", "written_short", "written_essay"],
+              "question_count": 38,
+              "marks_weight": 80,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other",
+              "syllabus_excerpt": "Term 1 consolidated assessment following CBSE 80-mark competency & case-based blueprint."
+            }
+          ]
+        },
+        {
+          "stage_key": "pre-board-1",
+          "title": "Pre-Board 1 Examination",
+          "stage_kind": "hybrid",
+          "typical_month": "December",
+          "stage_date": "2027-12-10",
+          "duration_minutes": 180,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "cbse10-preboard-1-paper",
+              "title": "Pre-Board 1 Full-Syllabus Mock Series",
+              "modalities": ["mcq_single", "passage_case_set", "written_short", "written_essay"],
+              "question_count": 38,
+              "marks_weight": 80,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other",
+              "syllabus_excerpt": "First full-syllabus timed CBSE Sample Question Paper (SQP) simulation."
+            }
+          ]
+        },
+        {
+          "stage_key": "pre-board-2",
+          "title": "Pre-Board 2 Examination",
+          "stage_kind": "hybrid",
+          "typical_month": "January",
+          "stage_date": "2028-01-15",
+          "duration_minutes": 180,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "cbse10-preboard-2-paper",
+              "title": "Pre-Board 2 Remediation & PYQ Mock Series",
+              "modalities": ["mcq_single", "passage_case_set", "written_short", "written_essay"],
+              "question_count": 38,
+              "marks_weight": 80,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other",
+              "syllabus_excerpt": "High-yield remediation mock targeting Pre-Board 1 weak topics and 10-year CBSE PYQs."
+            }
+          ]
+        },
+        {
+          "stage_key": "final-board",
+          "title": "Final Board Examination (CBSE Class 10)",
+          "stage_kind": "hybrid",
+          "typical_month": "February - March",
+          "stage_date": "2028-02-20",
+          "duration_minutes": 180,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": true
+          },
+          "sections": [
+            {
+              "section_key": "cbse10-math",
+              "title": "Mathematics (Standard / Basic — 80M + 20M)",
+              "modalities": ["mcq_single", "passage_case_set", "written_short"],
+              "question_count": 38,
+              "marks_weight": 100,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "infra"
+            },
+            {
+              "section_key": "cbse10-science",
+              "title": "Science (Physics, Chemistry & Biology — 80M + 20M)",
+              "modalities": ["mcq_single", "passage_case_set", "written_short"],
+              "question_count": 39,
+              "marks_weight": 100,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "cbse10-social",
+              "title": "Social Science (History, Geography, Civics & Econ — 80M + 20M)",
+              "modalities": ["mcq_single", "passage_case_set", "written_short", "written_essay"],
+              "question_count": 37,
+              "marks_weight": 100,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "cbse10-english",
+              "title": "English Language & Literature (80M + 20M)",
+              "modalities": ["passage_case_set", "written_short", "written_essay"],
+              "question_count": 11,
+              "marks_weight": 100,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "cbse10-hindi",
+              "title": "Hindi Course A / B or Second Language (80M + 20M)",
+              "modalities": ["mcq_single", "passage_case_set", "written_short", "written_essay"],
+              "question_count": 17,
+              "marks_weight": 100,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "is_optional": true,
+              "domain_category": "other"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "node_key": "cbse10-math-root",
+          "parent_key": null,
+          "title": "Mathematics (NCERT Class 10)",
+          "description": "Number systems, algebra, geometry, trigonometry, mensuration, and statistics/probability.",
+          "node_kind": "knowledge_topic",
+          "weight": 26,
+          "estimated_minutes": 260,
+          "order_index": 10,
+          "section_key": "cbse10-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "pre-board-1", "required_modality": "written_short", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "cbse10-math-algebra",
+          "parent_key": "cbse10-math-root",
+          "title": "Real Numbers, Polynomials, Linear Equations, Quadratics & AP",
+          "description": "Fundamental Theorem of Arithmetic, quadratic roots, discriminant, and nth-term/sum of AP.",
+          "node_kind": "knowledge_topic",
+          "weight": 13,
+          "estimated_minutes": 130,
+          "order_index": 20,
+          "section_key": "cbse10-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "cbse10-math-geom-trig",
+          "parent_key": "cbse10-math-root",
+          "title": "Triangles, Coordinate Geometry, Circles & Trigonometry",
+          "description": "BPT/similarity proofs, section formula, tangent theorems, trig identities, and heights & distances.",
+          "node_kind": "knowledge_topic",
+          "weight": 8,
+          "estimated_minutes": 80,
+          "order_index": 30,
+          "section_key": "cbse10-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "pre-board-1", "required_modality": "passage_case_set", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "cbse10-math-mensuration-stats",
+          "parent_key": "cbse10-math-root",
+          "title": "Areas Related to Circles, Surface Areas/Volumes & Statistics/Probability",
+          "description": "Sectors/segments, combined solids, grouped mean/median/mode, and classical probability.",
+          "node_kind": "knowledge_topic",
+          "weight": 5,
+          "estimated_minutes": 50,
+          "order_index": 40,
+          "section_key": "cbse10-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "pre-board-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "pre-board-2", "required_modality": "passage_case_set", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "apply" }
+          ]
+        },
+        {
+          "node_key": "cbse10-science-root",
+          "parent_key": null,
+          "title": "Science (NCERT Class 10)",
+          "description": "Chemical Substances, World of Living, Effects of Current, and Natural Phenomena.",
+          "node_kind": "knowledge_topic",
+          "weight": 26,
+          "estimated_minutes": 260,
+          "order_index": 50,
+          "section_key": "cbse10-science",
+          "subject_title": "Science",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "mcq_single", "target_bloom_level": "understand" },
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "cbse10-science-chem",
+          "parent_key": "cbse10-science-root",
+          "title": "Chemical Reactions, Acids/Bases, Metals/Non-Metals & Carbon Compounds",
+          "description": "Balancing equations, pH & salts, reactivity series, metallurgy, homologous series, and esterification.",
+          "node_kind": "knowledge_topic",
+          "weight": 9,
+          "estimated_minutes": 90,
+          "order_index": 60,
+          "section_key": "cbse10-science",
+          "subject_title": "Science",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "pre-board-1", "required_modality": "mcq_single", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "cbse10-science-bio",
+          "parent_key": "cbse10-science-root",
+          "title": "Life Processes, Control & Coordination, Reproduction, Heredity & Environment",
+          "description": "Nutrition, respiration, circulation, excretion, nervous/hormonal control, Mendelian genetics, and ecosystems.",
+          "node_kind": "knowledge_topic",
+          "weight": 9,
+          "estimated_minutes": 85,
+          "order_index": 70,
+          "section_key": "cbse10-science",
+          "subject_title": "Science",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "pre-board-2", "required_modality": "passage_case_set", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "cbse10-science-physics",
+          "parent_key": "cbse10-science-root",
+          "title": "Light (Reflection/Refraction), Human Eye, Electricity & Magnetic Effects",
+          "description": "Mirror/lens formula ray diagrams, prism dispersion, Ohm's law circuits, Joule heating, and solenoids.",
+          "node_kind": "knowledge_topic",
+          "weight": 8,
+          "estimated_minutes": 85,
+          "order_index": 80,
+          "section_key": "cbse10-science",
+          "subject_title": "Science",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "pre-board-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "passage_case_set", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "cbse10-social-root",
+          "parent_key": null,
+          "title": "Social Science (History, Geography, Political Science & Economics)",
+          "description": "20 marks each across History, Geography, Democratic Politics, and Economic Development + Map Work.",
+          "node_kind": "knowledge_topic",
+          "weight": 24,
+          "estimated_minutes": 200,
+          "order_index": 90,
+          "section_key": "cbse10-social",
+          "subject_title": "Social Science",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "final-board", "required_modality": "written_essay", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "cbse10-social-hist-pol",
+          "parent_key": "cbse10-social-root",
+          "title": "Nationalism in Europe & India, Power Sharing, Federalism & Parties",
+          "description": "1848/1919-1934 movements, print culture, federalism, gender/caste, and political party reforms.",
+          "node_kind": "knowledge_topic",
+          "weight": 12,
+          "estimated_minutes": 100,
+          "order_index": 100,
+          "section_key": "cbse10-social",
+          "subject_title": "Social Science",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "pre-board-1", "required_modality": "written_essay", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_essay", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "cbse10-social-geo-econ",
+          "parent_key": "cbse10-social-root",
+          "title": "Resources, Agriculture, Minerals, Manufacturing, Money & Globalisation",
+          "description": "Soil/water/energy resources, Indian map work, sectors of economy, formal/informal credit, and WTO/MNCs.",
+          "node_kind": "knowledge_topic",
+          "weight": 12,
+          "estimated_minutes": 100,
+          "order_index": 110,
+          "section_key": "cbse10-social",
+          "subject_title": "Social Science",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "mcq_single", "target_bloom_level": "understand" },
+            { "stage_key": "pre-board-2", "required_modality": "passage_case_set", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "cbse10-english-node",
+          "parent_key": null,
+          "title": "English Language & Literature (Reading, Writing & First Flight/Footprints)",
+          "description": "Discursive/case-based comprehension, analytical paragraphs, formal letters, grammar, and literature extracts.",
+          "node_kind": "skill_competency",
+          "weight": 14,
+          "estimated_minutes": 130,
+          "order_index": 120,
+          "section_key": "cbse10-english",
+          "subject_title": "English",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_essay", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "written_essay", "target_bloom_level": "create" }
+          ]
+        },
+        {
+          "node_key": "cbse10-competency-sqp",
+          "parent_key": null,
+          "title": "CBSE Competency-Based Case Studies, Assertion-Reason & SQP Drills",
+          "description": "Targeted mastery of CBSE's 50% competency-based MCQs, assertion-reasoning, and source-based questions.",
+          "node_kind": "skill_competency",
+          "weight": 10,
+          "estimated_minutes": 90,
+          "order_index": 130,
+          "section_key": "cbse10-hindi",
+          "subject_title": "Competency & Board SQP Drills",
+          "stage_targets": [
+            { "stage_key": "pre-board-1", "required_modality": "passage_case_set", "target_bloom_level": "analyze" },
+            { "stage_key": "pre-board-2", "required_modality": "passage_case_set", "target_bloom_level": "evaluate" },
+            { "stage_key": "final-board", "required_modality": "passage_case_set", "target_bloom_level": "evaluate" }
+          ]
+        }
+      ],
+      "edges": [
+        { "from_node_key": "cbse10-math-algebra", "to_node_key": "cbse10-math-geom-trig", "relation_type": "prerequisite" },
+        { "from_node_key": "cbse10-math-geom-trig", "to_node_key": "cbse10-math-mensuration-stats", "relation_type": "prerequisite" },
+        { "from_node_key": "cbse10-math-algebra", "to_node_key": "cbse10-science-physics", "relation_type": "related" },
+        { "from_node_key": "cbse10-science-chem", "to_node_key": "cbse10-competency-sqp", "relation_type": "related" },
+        { "from_node_key": "cbse10-social-hist-pol", "to_node_key": "cbse10-social-geo-econ", "relation_type": "related" }
+      ]
+    },
+    {
+      "slug": "cbse-class-12",
+      "name": "CBSE Class 12 (Science / Commerce / Humanities)",
+      "acronym": "CBSE 12",
+      "country": "India",
+      "category": "School Board",
+      "conducting_body": "Central Board of Secondary Education (CBSE)",
+      "objective_statement": "Master NCERT Class 12 Board Examination papers across English Core and Science (PCMB), Commerce, or Humanities streams through Unit Tests, Half-Yearly, Pre-Boards, and Board Finals.",
+      "aliases": [
+        "CBSE Class 12",
+        "12th CBSE",
+        "Class 12 CBSE",
+        "CBSE 12th",
+        "NCERT Class 12",
+        "Class 12",
+        "CBSE Class 12 Board",
+        "CBSE 12 Science",
+        "CBSE 12 Commerce",
+        "CBSE 12 Humanities",
+        "AISSCE"
+      ],
+      "official_urls": [
+        "https://cbseacademic.nic.in/",
+        "https://ncert.nic.in/"
+      ],
+      "primary_portal_domain": "cbseacademic.nic.in",
+      "delivery_mode": "offline_pen_paper",
+      "typical_cycle": "Academic Year (April-March: UT-1 Jul, Half-Yearly Sep, Pre-Board 1 Dec, Pre-Board 2 Jan, Board Exam Feb-Mar)",
+      "default_daily_minutes": 180,
+      "include_current_affairs": false,
+      "cutoff_baselines": [
+        {
+          "stage_key": "final-board",
+          "category": "Board Pass & Merit",
+          "label": "CBSE Class 12 Pass & University Eligibility",
+          "score_or_percent": "33% separately in Theory & Practical · 75%+ Distinction · 90%+ Merit",
+          "source_note": "70M Theory + 30M Practical (Lab subjects) or 80M Theory + 20M Internal/Project (Math, English, Commerce, Humanities)."
+        }
+      ],
+      "stages": [
+        {
+          "stage_key": "unit-test-1",
+          "title": "Unit Test 1 (Periodic Test 1)",
+          "stage_kind": "hybrid",
+          "typical_month": "July",
+          "stage_date": "2027-07-20",
+          "duration_minutes": 90,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "cbse12-ut1-checkpoint",
+              "title": "Unit Test 1 — Term 1 Stream Foundations",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 20,
+              "marks_weight": 40,
+              "section_duration_minutes": 90,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "half-yearly",
+          "title": "Half-Yearly Examination (Mid-Term)",
+          "stage_kind": "hybrid",
+          "typical_month": "September",
+          "stage_date": "2027-09-25",
+          "duration_minutes": 180,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "cbse12-half-yearly-paper",
+              "title": "Half-Yearly Mid-Term Stream Examination",
+              "modalities": ["mcq_single", "passage_case_set", "written_short", "written_essay"],
+              "question_count": 33,
+              "marks_weight": 80,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "pre-board-1",
+          "title": "Pre-Board 1 Examination",
+          "stage_kind": "hybrid",
+          "typical_month": "December",
+          "stage_date": "2027-12-10",
+          "duration_minutes": 180,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "cbse12-preboard-1-paper",
+              "title": "Pre-Board 1 Full-Syllabus Mock Series",
+              "modalities": ["mcq_single", "passage_case_set", "written_short", "written_essay"],
+              "question_count": 35,
+              "marks_weight": 80,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "pre-board-2",
+          "title": "Pre-Board 2 Examination & Practicals",
+          "stage_kind": "hybrid",
+          "typical_month": "January",
+          "stage_date": "2028-01-15",
+          "duration_minutes": 180,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "cbse12-preboard-2-paper",
+              "title": "Pre-Board 2 + Practical / Viva Readiness",
+              "modalities": ["mcq_single", "passage_case_set", "written_short", "oral_interview_viva"],
+              "question_count": 35,
+              "marks_weight": 80,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "final-board",
+          "title": "Final Board Examination (CBSE Class 12)",
+          "stage_kind": "hybrid",
+          "typical_month": "February - March",
+          "stage_date": "2028-02-20",
+          "duration_minutes": 180,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": true
+          },
+          "sections": [
+            {
+              "section_key": "cbse12-english",
+              "title": "English Core (Flamingo & Vistas — 80M + 20M ASL)",
+              "modalities": ["passage_case_set", "written_short", "written_essay"],
+              "question_count": 13,
+              "marks_weight": 100,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "cbse12-science",
+              "title": "Science Stream — Physics, Chemistry, Mathematics / Biology",
+              "modalities": ["mcq_single", "passage_case_set", "written_short", "numerical_tolerance"],
+              "question_count": 35,
+              "marks_weight": 100,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "is_optional": true,
+              "domain_category": "infra"
+            },
+            {
+              "section_key": "cbse12-commerce",
+              "title": "Commerce Stream — Accountancy, Business Studies & Economics",
+              "modalities": ["mcq_single", "passage_case_set", "written_short", "written_essay"],
+              "question_count": 34,
+              "marks_weight": 100,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "is_optional": true,
+              "domain_category": "other"
+            },
+            {
+              "section_key": "cbse12-humanities",
+              "title": "Humanities Stream — History, Political Science, Geography & Psychology",
+              "modalities": ["mcq_single", "passage_case_set", "written_short", "written_essay"],
+              "question_count": 30,
+              "marks_weight": 100,
+              "section_duration_minutes": 180,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "is_optional": true,
+              "domain_category": "other"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "node_key": "cbse12-english-node",
+          "parent_key": null,
+          "title": "English Core (Compulsory Across Streams)",
+          "description": "Unseen comprehension, notices/invitations/letters/articles, Flamingo & Vistas extract and long responses.",
+          "node_kind": "skill_competency",
+          "weight": 16,
+          "estimated_minutes": 140,
+          "order_index": 10,
+          "section_key": "cbse12-english",
+          "subject_title": "English Core",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "half-yearly", "required_modality": "written_essay", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "written_essay", "target_bloom_level": "create" }
+          ]
+        },
+        {
+          "node_key": "cbse12-science-root",
+          "parent_key": null,
+          "title": "Science Stream (Physics, Chemistry, Mathematics / Biology)",
+          "description": "Core Class 12 NCERT Science modules aligned with Board derivations, numericals, and CUET/JEE/NEET overlap.",
+          "node_kind": "knowledge_topic",
+          "weight": 34,
+          "estimated_minutes": 320,
+          "order_index": 20,
+          "section_key": "cbse12-science",
+          "subject_title": "Science Stream (PCMB)",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "pre-board-1", "required_modality": "written_short", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "cbse12-science-physics-chem",
+          "parent_key": "cbse12-science-root",
+          "title": "Physics (Electrostatics, Magnetism, Optics) & Chemistry (Electrochem, Organic)",
+          "description": "Gauss/Kirchhoff/EMI derivations, wave optics, semiconductors, coordination chemistry, and named organic reactions.",
+          "node_kind": "knowledge_topic",
+          "weight": 18,
+          "estimated_minutes": 170,
+          "order_index": 30,
+          "section_key": "cbse12-science",
+          "subject_title": "Science Stream (PCMB)",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "pre-board-1", "required_modality": "passage_case_set", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "cbse12-science-math-bio",
+          "parent_key": "cbse12-science-root",
+          "title": "Mathematics (Calculus, Vectors, 3D, Prob) / Biology (Genetics & Biotech)",
+          "description": "Continuity, integrals, differential equations, Bayes theorem OR molecular genetics, biotechnology & ecology.",
+          "node_kind": "knowledge_topic",
+          "weight": 16,
+          "estimated_minutes": 150,
+          "order_index": 40,
+          "section_key": "cbse12-science",
+          "subject_title": "Science Stream (PCMB)",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "pre-board-2", "required_modality": "written_short", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "cbse12-commerce-root",
+          "parent_key": null,
+          "title": "Commerce Stream (Accountancy, Business Studies & Economics)",
+          "description": "Partnership & Company accounts, cash flow statements, management principles, and Macro/Indian Economics.",
+          "node_kind": "knowledge_topic",
+          "weight": 26,
+          "estimated_minutes": 240,
+          "order_index": 50,
+          "section_key": "cbse12-commerce",
+          "subject_title": "Commerce Stream",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "pre-board-1", "required_modality": "passage_case_set", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "cbse12-commerce-accounts-bst",
+          "parent_key": "cbse12-commerce-root",
+          "title": "Accountancy (Partnership, Share Capital, Ratios) & Business Studies Cases",
+          "description": "Admission/retirement/dissolution, debentures, financial analysis, and Fayol/Taylor management case studies.",
+          "node_kind": "knowledge_topic",
+          "weight": 15,
+          "estimated_minutes": 140,
+          "order_index": 60,
+          "section_key": "cbse12-commerce",
+          "subject_title": "Commerce Stream",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "pre-board-1", "required_modality": "passage_case_set", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "apply" }
+          ]
+        },
+        {
+          "node_key": "cbse12-commerce-econ",
+          "parent_key": "cbse12-commerce-root",
+          "title": "Introductory Macroeconomics & Indian Economic Development",
+          "description": "National income, money & banking, AD-AS equilibrium, government budget, BoP, and 1947-present reforms.",
+          "node_kind": "knowledge_topic",
+          "weight": 11,
+          "estimated_minutes": 100,
+          "order_index": 70,
+          "section_key": "cbse12-commerce",
+          "subject_title": "Commerce Stream",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "final-board", "required_modality": "written_essay", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "cbse12-humanities-root",
+          "parent_key": null,
+          "title": "Humanities Stream (History, Political Science & Geography)",
+          "description": "Themes in Indian History I-III, Contemporary World & Indian Politics, and Human Geography.",
+          "node_kind": "knowledge_topic",
+          "weight": 24,
+          "estimated_minutes": 200,
+          "order_index": 80,
+          "section_key": "cbse12-humanities",
+          "subject_title": "Humanities Stream",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_essay", "target_bloom_level": "understand" },
+            { "stage_key": "final-board", "required_modality": "written_essay", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "cbse12-humanities-history-pol",
+          "parent_key": "cbse12-humanities-root",
+          "title": "Themes in Indian History, Politics in India Since Independence & World Politics",
+          "description": "Harappan to Bhakti-Sufi/Mughal/1857-1947 themes, nation building, coalition politics, and UN/security.",
+          "node_kind": "knowledge_topic",
+          "weight": 14,
+          "estimated_minutes": 115,
+          "order_index": 90,
+          "section_key": "cbse12-humanities",
+          "subject_title": "Humanities Stream",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "pre-board-1", "required_modality": "written_essay", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_essay", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "cbse12-humanities-geo-psych",
+          "parent_key": "cbse12-humanities-root",
+          "title": "Human Geography, India People & Economy + Map/Source Drills",
+          "description": "Population, primary-quaternary activities, transport/trade, and CBSE source-based & map questions.",
+          "node_kind": "knowledge_topic",
+          "weight": 10,
+          "estimated_minutes": 85,
+          "order_index": 100,
+          "section_key": "cbse12-humanities",
+          "subject_title": "Humanities Stream",
+          "stage_targets": [
+            { "stage_key": "pre-board-2", "required_modality": "passage_case_set", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        }
+      ],
+      "edges": [
+        { "from_node_key": "cbse12-science-physics-chem", "to_node_key": "cbse12-science-math-bio", "relation_type": "related" },
+        { "from_node_key": "cbse12-commerce-accounts-bst", "to_node_key": "cbse12-commerce-econ", "relation_type": "related" },
+        { "from_node_key": "cbse12-humanities-history-pol", "to_node_key": "cbse12-humanities-geo-psych", "relation_type": "related" }
+      ]
+    },
+    {
+      "slug": "icse-class-9",
+      "name": "ICSE Class 9 (CISCE Foundation)",
+      "acronym": "ICSE 9",
+      "country": "India",
+      "category": "School Board",
+      "conducting_body": "Council for the Indian School Certificate Examinations (CISCE)",
+      "objective_statement": "Build thorough CISCE Class 9 mastery across English Language & Literature, Mathematics, Physics/Chemistry/Biology, History/Civics & Geography, and Group III electives.",
+      "aliases": [
+        "ICSE Class 9",
+        "9th ICSE",
+        "Class 9 ICSE",
+        "ICSE 9th",
+        "CISCE Class 9",
+        "ICSE 9",
+        "Class 9"
+      ],
+      "official_urls": [
+        "https://cisce.org/"
+      ],
+      "primary_portal_domain": "cisce.org",
+      "delivery_mode": "offline_pen_paper",
+      "typical_cycle": "Academic Year (April-March: Unit Test 1 Jul, Half-Yearly Sep, Term 2 PT Dec, Annual Feb-Mar)",
+      "default_daily_minutes": 135,
+      "include_current_affairs": false,
+      "cutoff_baselines": [
+        {
+          "stage_key": "annual-exam",
+          "category": "CISCE Pass Criteria",
+          "label": "ICSE Class 9 Promotion Baseline",
+          "score_or_percent": "35% pass standard across English + core subjects",
+          "source_note": "CISCE assessments emphasize structured derivations, exact scientific definitions, and precision essay writing."
+        }
+      ],
+      "stages": [
+        {
+          "stage_key": "unit-test-1",
+          "title": "Unit Test 1 (First Term Assessment)",
+          "stage_kind": "hybrid",
+          "typical_month": "July",
+          "stage_date": "2027-07-20",
+          "duration_minutes": 90,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 35,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "icse9-ut1-checkpoint",
+              "title": "Unit Test 1 — Term 1 CISCE Checkpoint",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 20,
+              "marks_weight": 40,
+              "section_duration_minutes": 90,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "half-yearly",
+          "title": "Half-Yearly Examination (Term 1)",
+          "stage_kind": "hybrid",
+          "typical_month": "September",
+          "stage_date": "2027-09-25",
+          "duration_minutes": 150,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 35,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "icse9-half-yearly-paper",
+              "title": "Half-Yearly Examination (Section A Compulsory + Section B Choices)",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 25,
+              "marks_weight": 80,
+              "section_duration_minutes": 150,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "term-2-pt",
+          "title": "Term 2 Assessment (Unit Test 2)",
+          "stage_kind": "hybrid",
+          "typical_month": "December",
+          "stage_date": "2027-12-10",
+          "duration_minutes": 90,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 35,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "icse9-term2-pt-checkpoint",
+              "title": "Term 2 Unit Assessment",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 20,
+              "marks_weight": 40,
+              "section_duration_minutes": 90,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "annual-exam",
+          "title": "Annual Examination (Final Term)",
+          "stage_kind": "hybrid",
+          "typical_month": "February - March",
+          "stage_date": "2028-02-20",
+          "duration_minutes": 150,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 35,
+            "counts_toward_merit": true
+          },
+          "sections": [
+            {
+              "section_key": "icse9-english",
+              "title": "English (Paper 1 Language & Paper 2 Literature — 80M + 20M)",
+              "modalities": ["passage_case_set", "written_short", "written_essay"],
+              "question_count": 10,
+              "marks_weight": 100,
+              "section_duration_minutes": 120,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "icse9-math",
+              "title": "Mathematics (2.5 Hours — 80M + 20M)",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 10,
+              "marks_weight": 100,
+              "section_duration_minutes": 150,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "infra"
+            },
+            {
+              "section_key": "icse9-science",
+              "title": "Science (Physics, Chemistry & Biology Separate Papers)",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 20,
+              "marks_weight": 100,
+              "section_duration_minutes": 120,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "icse9-hcg",
+              "title": "History, Civics & Geography (HCG Papers 1 & 2)",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 18,
+              "marks_weight": 100,
+              "section_duration_minutes": 120,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "node_key": "icse9-english-node",
+          "parent_key": null,
+          "title": "English Paper 1 (Composition/Grammar) & Paper 2 (Julius Caesar & Treasure Chest)",
+          "description": "350-word compositions, formal letters, transformation of sentences, and ICSE reference-to-context.",
+          "node_kind": "skill_competency",
+          "weight": 22,
+          "estimated_minutes": 160,
+          "order_index": 10,
+          "section_key": "icse9-english",
+          "subject_title": "English",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_essay", "target_bloom_level": "apply" },
+            { "stage_key": "annual-exam", "required_modality": "written_essay", "target_bloom_level": "create" }
+          ]
+        },
+        {
+          "node_key": "icse9-math-root",
+          "parent_key": null,
+          "title": "ICSE Class 9 Mathematics",
+          "description": "Commercial math, algebraic expansions/factorization, congruent triangles, trigonometry & coordinate geometry.",
+          "node_kind": "knowledge_topic",
+          "weight": 26,
+          "estimated_minutes": 210,
+          "order_index": 20,
+          "section_key": "icse9-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "icse9-math-algebra-commercial",
+          "parent_key": "icse9-math-root",
+          "title": "Compound Interest, Expansions, Factorization & Simultaneous Equations",
+          "description": "Rational/irrational numbers, algebraic identities, indices, logarithms, and linear word problems.",
+          "node_kind": "knowledge_topic",
+          "weight": 14,
+          "estimated_minutes": 110,
+          "order_index": 30,
+          "section_key": "icse9-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "apply" }
+          ]
+        },
+        {
+          "node_key": "icse9-math-geom-trig",
+          "parent_key": "icse9-math-root",
+          "title": "Triangles, Pythagoras Theorem, Mensuration & Trigonometric Ratios",
+          "description": "Rectilinear figures, area theorems, circle chords, surface area/volume, and standard trig angles.",
+          "node_kind": "knowledge_topic",
+          "weight": 12,
+          "estimated_minutes": 100,
+          "order_index": 40,
+          "section_key": "icse9-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "term-2-pt", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "icse9-science-root",
+          "parent_key": null,
+          "title": "ICSE Science (Physics, Chemistry & Biology)",
+          "description": "Separate CISCE paper foundations in measurements/laws of motion, chemical equations/gas laws, and cell/nutrition.",
+          "node_kind": "knowledge_topic",
+          "weight": 30,
+          "estimated_minutes": 240,
+          "order_index": 50,
+          "section_key": "icse9-science",
+          "subject_title": "Science (PCB)",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "icse9-science-physics",
+          "parent_key": "icse9-science-root",
+          "title": "Physics: Measurements, Motion, Laws of Motion, Fluids, Heat & Light",
+          "description": "Vernier calipers, kinematics graphs, Newton's laws, upthrust, anomalous expansion, and spherical mirrors.",
+          "node_kind": "knowledge_topic",
+          "weight": 11,
+          "estimated_minutes": 90,
+          "order_index": 60,
+          "section_key": "icse9-science",
+          "subject_title": "Science (PCB)",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "icse9-science-chem-bio",
+          "parent_key": "icse9-science-root",
+          "title": "Chemistry (Language of Chem, Gas Laws) & Biology (Cell, Respiration, Hygiene)",
+          "description": "Radicals/valency, Boyle's & Charles' laws, periodic table basics, floral structure, and digestive/skeletal systems.",
+          "node_kind": "knowledge_topic",
+          "weight": 19,
+          "estimated_minutes": 150,
+          "order_index": 70,
+          "section_key": "icse9-science",
+          "subject_title": "Science (PCB)",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "mcq_single", "target_bloom_level": "understand" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "apply" }
+          ]
+        },
+        {
+          "node_key": "icse9-hcg-node",
+          "parent_key": null,
+          "title": "History, Civics & Geography (HCG Papers 1 & 2)",
+          "description": "Harappan/Vedic/Renaissance history, Indian Constitution & elections, Earth structure, atmosphere & natural regions.",
+          "node_kind": "knowledge_topic",
+          "weight": 22,
+          "estimated_minutes": 150,
+          "order_index": 80,
+          "section_key": "icse9-hcg",
+          "subject_title": "History, Civics & Geography",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "annual-exam", "required_modality": "written_essay", "target_bloom_level": "analyze" }
+          ]
+        }
+      ],
+      "edges": [
+        { "from_node_key": "icse9-math-algebra-commercial", "to_node_key": "icse9-math-geom-trig", "relation_type": "prerequisite" },
+        { "from_node_key": "icse9-math-algebra-commercial", "to_node_key": "icse9-science-physics", "relation_type": "related" }
+      ]
+    },
+    {
+      "slug": "icse-class-10",
+      "name": "ICSE Class 10 (CISCE Board Examination)",
+      "acronym": "ICSE 10",
+      "country": "India",
+      "category": "School Board",
+      "conducting_body": "Council for the Indian School Certificate Examinations (CISCE)",
+      "objective_statement": "Achieve 95%+ mastery across CISCE Class 10 Group I & II subjects (English, Maths, Physics, Chemistry, Biology, History/Civics, Geography) and Group III electives across Unit Tests, Half-Yearly, Pre-Boards, and Final Board Examination.",
+      "aliases": [
+        "ICSE Class 10",
+        "10th ICSE",
+        "Class 10 ICSE",
+        "ICSE 10th",
+        "ICSE 10",
+        "CISCE Class 10",
+        "ICSE Board",
+        "Class 10"
+      ],
+      "official_urls": [
+        "https://cisce.org/"
+      ],
+      "primary_portal_domain": "cisce.org",
+      "delivery_mode": "offline_pen_paper",
+      "typical_cycle": "Academic Year (April-March: UT-1 Jul, Half-Yearly Sep, Pre-Board 1 Dec, Pre-Board 2 Jan, CISCE Board Exam Feb-Mar)",
+      "default_daily_minutes": 165,
+      "include_current_affairs": false,
+      "cutoff_baselines": [
+        {
+          "stage_key": "final-board",
+          "category": "CISCE Board Pass & Merit",
+          "label": "ICSE Class 10 Best-of-5 Baseline",
+          "score_or_percent": "35% pass per subject (English compulsory in Best of 5) · 90%+ Distinction Target",
+          "source_note": "80 Marks External Board Paper + 20 Marks Internal Assessment per core subject (100M total for Group III practical electives)."
+        }
+      ],
+      "stages": [
+        {
+          "stage_key": "unit-test-1",
+          "title": "Unit Test 1 (First Term Assessment)",
+          "stage_kind": "hybrid",
+          "typical_month": "July",
+          "stage_date": "2027-07-20",
+          "duration_minutes": 90,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 35,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "icse10-ut1-checkpoint",
+              "title": "Unit Test 1 — Term 1 CISCE Core Units",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 20,
+              "marks_weight": 40,
+              "section_duration_minutes": 90,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "half-yearly",
+          "title": "Half-Yearly Examination (Term 1)",
+          "stage_kind": "hybrid",
+          "typical_month": "September",
+          "stage_date": "2027-09-25",
+          "duration_minutes": 150,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 35,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "icse10-half-yearly-paper",
+              "title": "Half-Yearly Mid-Term CISCE Paper Pattern",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 24,
+              "marks_weight": 80,
+              "section_duration_minutes": 150,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "pre-board-1",
+          "title": "Pre-Board 1 Examination",
+          "stage_kind": "hybrid",
+          "typical_month": "December",
+          "stage_date": "2027-12-10",
+          "duration_minutes": 150,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 35,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "icse10-preboard-1-paper",
+              "title": "Pre-Board 1 Full-Syllabus CISCE Specimen Simulation",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 25,
+              "marks_weight": 80,
+              "section_duration_minutes": 150,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "pre-board-2",
+          "title": "Pre-Board 2 Examination",
+          "stage_kind": "hybrid",
+          "typical_month": "January",
+          "stage_date": "2028-01-15",
+          "duration_minutes": 150,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 35,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "icse10-preboard-2-paper",
+              "title": "Pre-Board 2 Competency & 10-Year ICSE PYQ Drill",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 25,
+              "marks_weight": 80,
+              "section_duration_minutes": 150,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "final-board",
+          "title": "Final Board Examination (ICSE Class 10 CISCE)",
+          "stage_kind": "hybrid",
+          "typical_month": "February - March",
+          "stage_date": "2028-02-20",
+          "duration_minutes": 150,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 35,
+            "counts_toward_merit": true
+          },
+          "sections": [
+            {
+              "section_key": "icse10-english",
+              "title": "English (Paper 1 Language & Paper 2 Literature — 80M + 20M)",
+              "modalities": ["passage_case_set", "written_short", "written_essay"],
+              "question_count": 10,
+              "marks_weight": 100,
+              "section_duration_minutes": 120,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "icse10-math",
+              "title": "Mathematics (2.5 Hours — 80M External + 20M Internal)",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 10,
+              "marks_weight": 100,
+              "section_duration_minutes": 150,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "infra"
+            },
+            {
+              "section_key": "icse10-physics",
+              "title": "Science Paper 1 — Physics (80M + 20M)",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 9,
+              "marks_weight": 100,
+              "section_duration_minutes": 120,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "infra"
+            },
+            {
+              "section_key": "icse10-chemistry",
+              "title": "Science Paper 2 — Chemistry (80M + 20M)",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 8,
+              "marks_weight": 100,
+              "section_duration_minutes": 120,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "icse10-biology",
+              "title": "Science Paper 3 — Biology (80M + 20M)",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 8,
+              "marks_weight": 100,
+              "section_duration_minutes": 120,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "icse10-hcg",
+              "title": "History, Civics & Geography (HCG Papers 1 & 2 — 80M + 20M)",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 18,
+              "marks_weight": 100,
+              "section_duration_minutes": 120,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "icse10-elective",
+              "title": "Second Language & Group III Elective (Computer / Commercial Apps)",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 10,
+              "marks_weight": 100,
+              "section_duration_minutes": 120,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "is_optional": true,
+              "domain_category": "other"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "node_key": "icse10-english-node",
+          "parent_key": null,
+          "title": "English Paper 1 (Grammar/Precis/Essay) & Paper 2 (Julius Caesar & Treasure Chest)",
+          "description": "Compulsory subject in Best-of-5: composition, formal/informal letters, notice/email, grammar, and Act III-V/prose.",
+          "node_kind": "skill_competency",
+          "weight": 18,
+          "estimated_minutes": 160,
+          "order_index": 10,
+          "section_key": "icse10-english",
+          "subject_title": "English (Papers 1 & 2)",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "half-yearly", "required_modality": "written_essay", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "written_essay", "target_bloom_level": "create" }
+          ]
+        },
+        {
+          "node_key": "icse10-math-root",
+          "parent_key": null,
+          "title": "ICSE Class 10 Mathematics",
+          "description": "GST/Banking/Shares, Quadratic/AP/GP/Matrices, Similarity/Circles/Loci, Mensuration, Trig & Ogives.",
+          "node_kind": "knowledge_topic",
+          "weight": 20,
+          "estimated_minutes": 210,
+          "order_index": 20,
+          "section_key": "icse10-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "icse10-math-commercial-algebra",
+          "parent_key": "icse10-math-root",
+          "title": "GST, Recurring Deposit, Shares, Inequations, Quadratics, Matrices & AP/GP",
+          "description": "Banking RD formulas, remainder/factor theorem, ratio-proportion, and matrix multiplication.",
+          "node_kind": "knowledge_topic",
+          "weight": 10,
+          "estimated_minutes": 105,
+          "order_index": 30,
+          "section_key": "icse10-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "pre-board-1", "required_modality": "written_short", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "icse10-math-geom-trig-stats",
+          "parent_key": "icse10-math-root",
+          "title": "Circles, Tangents, Coordinate Reflection, Mensuration, Trig & Ogive",
+          "description": "Cyclic properties, section/equation of line, cone/cylinder/sphere volumes, trig identities, and median via ogive.",
+          "node_kind": "knowledge_topic",
+          "weight": 10,
+          "estimated_minutes": 105,
+          "order_index": 40,
+          "section_key": "icse10-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "pre-board-2", "required_modality": "written_short", "target_bloom_level": "evaluate" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "icse10-physics-node",
+          "parent_key": null,
+          "title": "Physics (Force, Work/Energy, Refraction, Sound, Electricity & Radioactivity)",
+          "description": "Torque/equilibrium, pulleys, Snell's law & prism, echoes, household circuits, electromagnetism & calorimetry.",
+          "node_kind": "knowledge_topic",
+          "weight": 15,
+          "estimated_minutes": 150,
+          "order_index": 50,
+          "section_key": "icse10-physics",
+          "subject_title": "Physics",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "pre-board-1", "required_modality": "written_short", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "icse10-chemistry-node",
+          "parent_key": null,
+          "title": "Chemistry (Periodic Table, Bonding, Mole Concept, Electrolysis, Acids & Organic)",
+          "description": "Analytical chemistry salt colors, stoichiometry, HCl/NH3/HNO3/H2SO4 preparation, and IUPAC organic reactions.",
+          "node_kind": "knowledge_topic",
+          "weight": 15,
+          "estimated_minutes": 150,
+          "order_index": 60,
+          "section_key": "icse10-chemistry",
+          "subject_title": "Chemistry",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "mcq_single", "target_bloom_level": "understand" },
+            { "stage_key": "pre-board-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "icse10-biology-node",
+          "parent_key": null,
+          "title": "Biology (Cell Division, Genetics, Plant Physiology, Human Systems & Pollution)",
+          "description": "Mitosis/meiosis diagrams, transpiration/photosynthesis, circulatory/excretory/nervous systems & endocrine glands.",
+          "node_kind": "knowledge_topic",
+          "weight": 14,
+          "estimated_minutes": 140,
+          "order_index": 70,
+          "section_key": "icse10-biology",
+          "subject_title": "Biology",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "pre-board-2", "required_modality": "written_short", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "icse10-hcg-node",
+          "parent_key": null,
+          "title": "History, Civics & Geography (Topography Survey Maps + India Maps)",
+          "description": "1857-1947 Freedom Movement, UN/WWI/WWII, Union Parliament/Executive/Judiciary, Toposheet 4-6 figure grid & India Map.",
+          "node_kind": "knowledge_topic",
+          "weight": 18,
+          "estimated_minutes": 160,
+          "order_index": 80,
+          "section_key": "icse10-hcg",
+          "subject_title": "History, Civics & Geography",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "pre-board-1", "required_modality": "written_essay", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_essay", "target_bloom_level": "analyze" }
+          ]
+        }
+      ],
+      "edges": [
+        { "from_node_key": "icse10-math-commercial-algebra", "to_node_key": "icse10-math-geom-trig-stats", "relation_type": "prerequisite" },
+        { "from_node_key": "icse10-math-geom-trig-stats", "to_node_key": "icse10-physics-node", "relation_type": "related" },
+        { "from_node_key": "icse10-chemistry-node", "to_node_key": "icse10-biology-node", "relation_type": "related" }
+      ]
+    },
+    {
+      "slug": "rbse-class-9",
+      "name": "RBSE Class 9 (Rajasthan Board)",
+      "acronym": "RBSE 9",
+      "country": "India",
+      "category": "School Board",
+      "conducting_body": "Board of Secondary Education, Rajasthan (RBSE / BSER)",
+      "objective_statement": "Master RBSE Class 9 NCERT-aligned syllabus along with Rajasthan History, Culture & Heritage across First Test, Half-Yearly, Second Test, and Annual Examinations.",
+      "aliases": [
+        "RBSE Class 9",
+        "9th RBSE",
+        "RBSE 9th",
+        "Class 9 RBSE",
+        "Rajasthan Board Class 9",
+        "BSER Class 9",
+        "RBSE 9",
+        "Class 9"
+      ],
+      "official_urls": [
+        "https://rajeduboard.rajasthan.gov.in/"
+      ],
+      "primary_portal_domain": "rajeduboard.rajasthan.gov.in",
+      "delivery_mode": "offline_pen_paper",
+      "typical_cycle": "Academic Year (April-March: Unit Test 1 Aug, Half-Yearly Dec/Sep, Term 2 Test Feb, Annual Mar-Apr)",
+      "default_daily_minutes": 120,
+      "include_current_affairs": false,
+      "cutoff_baselines": [
+        {
+          "stage_key": "annual-exam",
+          "category": "RBSE Promotion Criteria",
+          "label": "RBSE Class 9 Promotion Baseline",
+          "score_or_percent": "33% aggregate across Periodic Tests, Half-Yearly & Annual Exam",
+          "source_note": "Follows NCERT textbooks plus RBSE Rajasthan Adhyayan (History, Freedom Struggle & Culture)."
+        }
+      ],
+      "stages": [
+        {
+          "stage_key": "unit-test-1",
+          "title": "Unit Test 1 (First Periodic Test / Pratham Parakh)",
+          "stage_kind": "hybrid",
+          "typical_month": "July",
+          "stage_date": "2027-07-20",
+          "duration_minutes": 60,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "rbse9-ut1-checkpoint",
+              "title": "First Periodic Test (Pratham Parakh)",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 20,
+              "marks_weight": 20,
+              "section_duration_minutes": 60,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "half-yearly",
+          "title": "Half-Yearly Examination (Ardhvarshik Pariksha)",
+          "stage_kind": "hybrid",
+          "typical_month": "September",
+          "stage_date": "2027-09-25",
+          "duration_minutes": 195,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "rbse9-half-yearly-paper",
+              "title": "Half-Yearly Assessment (60-70% Syllabus)",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 30,
+              "marks_weight": 70,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "term-2-pt",
+          "title": "Term 2 Assessment (Tritiya Parakh / Unit Test 2)",
+          "stage_kind": "hybrid",
+          "typical_month": "December",
+          "stage_date": "2027-12-10",
+          "duration_minutes": 60,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "rbse9-term2-pt-checkpoint",
+              "title": "Term 2 Periodic Test Checkpoint",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 20,
+              "marks_weight": 20,
+              "section_duration_minutes": 60,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "annual-exam",
+          "title": "Annual Examination (Varshik Pariksha)",
+          "stage_kind": "hybrid",
+          "typical_month": "February - March",
+          "stage_date": "2028-02-20",
+          "duration_minutes": 195,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": true
+          },
+          "sections": [
+            {
+              "section_key": "rbse9-math",
+              "title": "Mathematics (गणित — 100M Annual)",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 25,
+              "marks_weight": 100,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "infra"
+            },
+            {
+              "section_key": "rbse9-science",
+              "title": "Science (विज्ञान — 100M Annual)",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 25,
+              "marks_weight": 100,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "rbse9-social",
+              "title": "Social Science & Rajasthan Freedom Tradition (सामाजिक विज्ञान)",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 25,
+              "marks_weight": 100,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "rbse9-languages",
+              "title": "Hindi & English (हिन्दी व अंग्रेजी)",
+              "modalities": ["passage_case_set", "written_short", "written_essay"],
+              "question_count": 20,
+              "marks_weight": 100,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "node_key": "rbse9-math-root",
+          "parent_key": null,
+          "title": "Mathematics (RBSE Class 9 NCERT)",
+          "description": "Number systems, polynomials, coordinate geometry, triangles, circles, Heron's formula & mensuration.",
+          "node_kind": "knowledge_topic",
+          "weight": 26,
+          "estimated_minutes": 200,
+          "order_index": 10,
+          "section_key": "rbse9-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "rbse9-math-algebra-geom",
+          "parent_key": "rbse9-math-root",
+          "title": "Number Systems, Polynomials, Euclid Geometry & Triangles",
+          "description": "Identities, linear equations in two variables, lines/angles, and congruence proofs.",
+          "node_kind": "knowledge_topic",
+          "weight": 14,
+          "estimated_minutes": 110,
+          "order_index": 20,
+          "section_key": "rbse9-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "rbse9-math-mensuration-stats",
+          "parent_key": "rbse9-math-root",
+          "title": "Circles, Quadrilaterals, Surface Areas, Volumes & Statistics",
+          "description": "Cyclic theorems, cone/sphere/hemisphere mensuration, and bar graphs/histograms.",
+          "node_kind": "knowledge_topic",
+          "weight": 12,
+          "estimated_minutes": 90,
+          "order_index": 30,
+          "section_key": "rbse9-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "term-2-pt", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "apply" }
+          ]
+        },
+        {
+          "node_key": "rbse9-science-root",
+          "parent_key": null,
+          "title": "Science (RBSE Class 9)",
+          "description": "Matter, atoms/molecules, cell/tissues, motion, force, gravitation, work/energy & sound.",
+          "node_kind": "knowledge_topic",
+          "weight": 26,
+          "estimated_minutes": 200,
+          "order_index": 40,
+          "section_key": "rbse9-science",
+          "subject_title": "Science",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "rbse9-science-phys-chem",
+          "parent_key": "rbse9-science-root",
+          "title": "Matter, Atomic Structure, Motion, Laws of Motion & Gravitation",
+          "description": "Valency/mole calculations, uniform acceleration graphs, Newton's laws, and buoyancy.",
+          "node_kind": "knowledge_topic",
+          "weight": 16,
+          "estimated_minutes": 120,
+          "order_index": 50,
+          "section_key": "rbse9-science",
+          "subject_title": "Science",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "mcq_single", "target_bloom_level": "understand" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "apply" }
+          ]
+        },
+        {
+          "node_key": "rbse9-science-bio",
+          "parent_key": "rbse9-science-root",
+          "title": "Cell Biology, Plant/Animal Tissues & Food Resources",
+          "description": "Cell organelles, meristematic/permanent tissues, muscular/nervous tissue & crop protection.",
+          "node_kind": "knowledge_topic",
+          "weight": 10,
+          "estimated_minutes": 80,
+          "order_index": 60,
+          "section_key": "rbse9-science",
+          "subject_title": "Science",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "remember" },
+            { "stage_key": "annual-exam", "required_modality": "written_short", "target_bloom_level": "understand" }
+          ]
+        },
+        {
+          "node_key": "rbse9-social-rajasthan",
+          "parent_key": null,
+          "title": "Social Science + Rajasthan Freedom Struggle & Heritage (राजस्थान का स्वतंत्रता आंदोलन)",
+          "description": "NCERT History/Geo/Civics/Econ combined with RBSE Rajasthan 1857 revolt, peasant movements & Praja Mandal.",
+          "node_kind": "knowledge_topic",
+          "weight": 26,
+          "estimated_minutes": 170,
+          "order_index": 70,
+          "section_key": "rbse9-social",
+          "subject_title": "Social Science & Rajasthan Heritage",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "annual-exam", "required_modality": "written_essay", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "rbse9-languages-node",
+          "parent_key": null,
+          "title": "Hindi (क्षितिज/कृतिका) & English (Beehive/Moments + Grammar)",
+          "description": "Unseen passages, formal Hindi/English letters, essays, grammar, and literature chapters.",
+          "node_kind": "skill_competency",
+          "weight": 22,
+          "estimated_minutes": 140,
+          "order_index": 80,
+          "section_key": "rbse9-languages",
+          "subject_title": "Hindi & English",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_essay", "target_bloom_level": "apply" },
+            { "stage_key": "annual-exam", "required_modality": "written_essay", "target_bloom_level": "create" }
+          ]
+        }
+      ],
+      "edges": [
+        { "from_node_key": "rbse9-math-algebra-geom", "to_node_key": "rbse9-math-mensuration-stats", "relation_type": "prerequisite" },
+        { "from_node_key": "rbse9-math-algebra-geom", "to_node_key": "rbse9-science-phys-chem", "relation_type": "related" }
+      ]
+    },
+    {
+      "slug": "rbse-class-10",
+      "name": "RBSE Class 10 (Rajasthan Board Secondary)",
+      "acronym": "RBSE 10",
+      "country": "India",
+      "category": "School Board",
+      "conducting_body": "Board of Secondary Education, Rajasthan (RBSE / BSER)",
+      "objective_statement": "Excel in RBSE Class 10 Secondary Board Examinations (80M Theory + 20M Sessional) across Mathematics, Science, Social Science, Rajasthan History & Culture, English, and Hindi.",
+      "aliases": [
+        "RBSE Class 10",
+        "10th RBSE",
+        "RBSE 10th",
+        "Class 10 RBSE",
+        "Rajasthan Board Class 10",
+        "BSER Class 10",
+        "RBSE 10",
+        "RBSE Board 10th",
+        "Class 10"
+      ],
+      "official_urls": [
+        "https://rajeduboard.rajasthan.gov.in/"
+      ],
+      "primary_portal_domain": "rajeduboard.rajasthan.gov.in",
+      "delivery_mode": "offline_pen_paper",
+      "typical_cycle": "Academic Year (April-March: Unit Test 1 Jul, Half-Yearly Sep, Pre-Board 1 Dec, Pre-Board 2 Jan, RBSE Board Exam Feb-Mar)",
+      "default_daily_minutes": 150,
+      "include_current_affairs": false,
+      "cutoff_baselines": [
+        {
+          "stage_key": "final-board",
+          "category": "RBSE Secondary Board",
+          "label": "RBSE Class 10 Pass & Merit Baseline",
+          "score_or_percent": "33% aggregate (80M Board + 20M Sessional) · 75%+ Distinction · 90%+ Merit",
+          "source_note": "RBSE Board paper duration is 3 hours 15 minutes (195 mins) including 15 minutes question reading."
+        }
+      ],
+      "stages": [
+        {
+          "stage_key": "unit-test-1",
+          "title": "Unit Test 1 (Pratham Parakh)",
+          "stage_kind": "hybrid",
+          "typical_month": "July",
+          "stage_date": "2027-07-20",
+          "duration_minutes": 60,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "rbse10-ut1-checkpoint",
+              "title": "Unit Test 1 — Term 1 Foundation Test",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 20,
+              "marks_weight": 20,
+              "section_duration_minutes": 60,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "half-yearly",
+          "title": "Half-Yearly Examination (Ardhvarshik Pariksha)",
+          "stage_kind": "hybrid",
+          "typical_month": "September",
+          "stage_date": "2027-09-25",
+          "duration_minutes": 195,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "rbse10-half-yearly-paper",
+              "title": "Half-Yearly Board-Pattern Assessment",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 23,
+              "marks_weight": 70,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "pre-board-1",
+          "title": "Pre-Board 1 Examination",
+          "stage_kind": "hybrid",
+          "typical_month": "December",
+          "stage_date": "2027-12-10",
+          "duration_minutes": 195,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "rbse10-preboard-1-paper",
+              "title": "Pre-Board 1 RBSE Model Paper Simulation",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 23,
+              "marks_weight": 80,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "pre-board-2",
+          "title": "Pre-Board 2 Examination",
+          "stage_kind": "hybrid",
+          "typical_month": "January",
+          "stage_date": "2028-01-15",
+          "duration_minutes": 195,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "rbse10-preboard-2-paper",
+              "title": "Pre-Board 2 Full-Syllabus & PYQ Blueprint Drill",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 23,
+              "marks_weight": 80,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "final-board",
+          "title": "Final Board Examination (RBSE Class 10)",
+          "stage_kind": "hybrid",
+          "typical_month": "February - March",
+          "stage_date": "2028-02-20",
+          "duration_minutes": 195,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": true
+          },
+          "sections": [
+            {
+              "section_key": "rbse10-math",
+              "title": "Mathematics (गणित — 80M Theory + 20M Sessional)",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 23,
+              "marks_weight": 100,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "infra"
+            },
+            {
+              "section_key": "rbse10-science",
+              "title": "Science (विज्ञान — 80M Theory + 20M Sessional)",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 23,
+              "marks_weight": 100,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "rbse10-social",
+              "title": "Social Science & Rajasthan History/Culture (80M + 20M)",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 23,
+              "marks_weight": 100,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "rbse10-english",
+              "title": "English Compulsory (80M + 20M)",
+              "modalities": ["passage_case_set", "written_short", "written_essay"],
+              "question_count": 19,
+              "marks_weight": 100,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "rbse10-hindi",
+              "title": "Hindi Compulsory (हिन्दी — 80M + 20M) + Third Language",
+              "modalities": ["mcq_single", "passage_case_set", "written_short", "written_essay"],
+              "question_count": 22,
+              "marks_weight": 100,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "node_key": "rbse10-math-root",
+          "parent_key": null,
+          "title": "Mathematics (RBSE Class 10 Blueprint)",
+          "description": "Real numbers, polynomials, quadratics, AP, triangles, coordinate geometry, trigonometry, mensuration & stats.",
+          "node_kind": "knowledge_topic",
+          "weight": 25,
+          "estimated_minutes": 220,
+          "order_index": 10,
+          "section_key": "rbse10-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "rbse10-math-algebra-trig",
+          "parent_key": "rbse10-math-root",
+          "title": "Algebra (Polynomials, Quadratics, AP) & Trigonometry",
+          "description": "RBSE high-weightage equations, identities, heights/distances, and graphical linear solutions.",
+          "node_kind": "knowledge_topic",
+          "weight": 13,
+          "estimated_minutes": 115,
+          "order_index": 20,
+          "section_key": "rbse10-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "rbse10-math-geom-stats",
+          "parent_key": "rbse10-math-root",
+          "title": "Triangles, Circles, Mensuration, Mean/Median/Mode & Probability",
+          "description": "BPT/tangent theorems, combined solid surface area & volume, and modal class step-deviation.",
+          "node_kind": "knowledge_topic",
+          "weight": 12,
+          "estimated_minutes": 105,
+          "order_index": 30,
+          "section_key": "rbse10-math",
+          "subject_title": "Mathematics",
+          "stage_targets": [
+            { "stage_key": "pre-board-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "apply" }
+          ]
+        },
+        {
+          "node_key": "rbse10-science-root",
+          "parent_key": null,
+          "title": "Science (RBSE Class 10 NCERT)",
+          "description": "Chemical reactions, metals, carbon compounds, life processes, genetics, optics & electricity.",
+          "node_kind": "knowledge_topic",
+          "weight": 25,
+          "estimated_minutes": 210,
+          "order_index": 40,
+          "section_key": "rbse10-science",
+          "subject_title": "Science",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "rbse10-science-chem-bio",
+          "parent_key": "rbse10-science-root",
+          "title": "Chemical Reactions, Carbon, Life Processes & Heredity",
+          "description": "Equations, pH, covalent bonding, human organ systems, endocrine hormones, and inheritance.",
+          "node_kind": "knowledge_topic",
+          "weight": 15,
+          "estimated_minutes": 125,
+          "order_index": 50,
+          "section_key": "rbse10-science",
+          "subject_title": "Science",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "mcq_single", "target_bloom_level": "understand" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "rbse10-science-physics",
+          "parent_key": "rbse10-science-root",
+          "title": "Light (Ray Diagrams), Human Eye, Electricity & Magnetic Effects",
+          "description": "Sign convention numericals, myopia/hypermetropia, Ohm's law, series-parallel & Fleming's rules.",
+          "node_kind": "knowledge_topic",
+          "weight": 10,
+          "estimated_minutes": 85,
+          "order_index": 60,
+          "section_key": "rbse10-science",
+          "subject_title": "Science",
+          "stage_targets": [
+            { "stage_key": "pre-board-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "rbse10-social-rajasthan",
+          "parent_key": null,
+          "title": "Social Science + Rajasthan History, Art & Culture (राजस्थान का इतिहास एवं संस्कृति)",
+          "description": "Nationalism, resources, federalism, globalisation + RBSE Rajasthan forts, lok-devta, paintings & dialects.",
+          "node_kind": "knowledge_topic",
+          "weight": 25,
+          "estimated_minutes": 180,
+          "order_index": 70,
+          "section_key": "rbse10-social",
+          "subject_title": "Social Science & Rajasthan Culture",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "understand" },
+            { "stage_key": "final-board", "required_modality": "written_essay", "target_bloom_level": "analyze" }
+          ]
+        },
+        {
+          "node_key": "rbse10-english-hindi",
+          "parent_key": null,
+          "title": "English & Hindi Compulsory (Reading, Grammar, Essay & Textbooks)",
+          "description": "Unseen comprehension, RBSE letter/email/paragraph formats, active-passive/narration, and Kshitij/First Flight.",
+          "node_kind": "skill_competency",
+          "weight": 25,
+          "estimated_minutes": 160,
+          "order_index": 80,
+          "section_key": "rbse10-english",
+          "subject_title": "English & Hindi",
+          "stage_targets": [
+            { "stage_key": "pre-board-2", "required_modality": "written_essay", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "written_essay", "target_bloom_level": "create" }
+          ]
+        }
+      ],
+      "edges": [
+        { "from_node_key": "rbse10-math-algebra-trig", "to_node_key": "rbse10-math-geom-stats", "relation_type": "prerequisite" },
+        { "from_node_key": "rbse10-math-algebra-trig", "to_node_key": "rbse10-science-physics", "relation_type": "related" }
+      ]
+    },
+    {
+      "slug": "rbse-class-12",
+      "name": "RBSE Class 12 (Rajasthan Board Senior Secondary)",
+      "acronym": "RBSE 12",
+      "country": "India",
+      "category": "School Board",
+      "conducting_body": "Board of Secondary Education, Rajasthan (RBSE / BSER)",
+      "objective_statement": "Master RBSE Class 12 Senior Secondary Board Examinations across Compulsory Hindi & English and Science, Commerce, or Arts-Humanities stream subjects.",
+      "aliases": [
+        "RBSE Class 12",
+        "12th RBSE",
+        "RBSE 12th",
+        "Class 12 RBSE",
+        "Rajasthan Board Class 12",
+        "BSER Class 12",
+        "RBSE 12",
+        "RBSE Board 12th",
+        "Class 12"
+      ],
+      "official_urls": [
+        "https://rajeduboard.rajasthan.gov.in/"
+      ],
+      "primary_portal_domain": "rajeduboard.rajasthan.gov.in",
+      "delivery_mode": "offline_pen_paper",
+      "typical_cycle": "Academic Year (April-March: Unit Test 1 Jul, Half-Yearly Sep, Pre-Board 1 Dec, Pre-Board 2 Jan, RBSE Board Exam Feb-Mar)",
+      "default_daily_minutes": 180,
+      "include_current_affairs": false,
+      "cutoff_baselines": [
+        {
+          "stage_key": "final-board",
+          "category": "RBSE Senior Secondary",
+          "label": "RBSE Class 12 Pass & Merit Baseline",
+          "score_or_percent": "33% separately in Theory & Practical · 75%+ Distinction · 90%+ State Merit",
+          "source_note": "3 hours 15 minutes (195 mins) theory papers; 56M Theory + 30M Practical + 14M Sessional in Lab subjects."
+        }
+      ],
+      "stages": [
+        {
+          "stage_key": "unit-test-1",
+          "title": "Unit Test 1 (Pratham Parakh)",
+          "stage_kind": "hybrid",
+          "typical_month": "July",
+          "stage_date": "2027-07-20",
+          "duration_minutes": 60,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "rbse12-ut1-checkpoint",
+              "title": "Unit Test 1 — Term 1 Stream Checkpoint",
+              "modalities": ["mcq_single", "written_short"],
+              "question_count": 20,
+              "marks_weight": 20,
+              "section_duration_minutes": 60,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "half-yearly",
+          "title": "Half-Yearly Examination (Ardhvarshik Pariksha)",
+          "stage_kind": "hybrid",
+          "typical_month": "September",
+          "stage_date": "2027-09-25",
+          "duration_minutes": 195,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "rbse12-half-yearly-paper",
+              "title": "Half-Yearly Mid-Term Stream Paper",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 22,
+              "marks_weight": 70,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "pre-board-1",
+          "title": "Pre-Board 1 Examination",
+          "stage_kind": "hybrid",
+          "typical_month": "December",
+          "stage_date": "2027-12-10",
+          "duration_minutes": 195,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "rbse12-preboard-1-paper",
+              "title": "Pre-Board 1 RBSE Model Paper Series",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 22,
+              "marks_weight": 80,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "pre-board-2",
+          "title": "Pre-Board 2 & Practical Examinations",
+          "stage_kind": "hybrid",
+          "typical_month": "January",
+          "stage_date": "2028-01-15",
+          "duration_minutes": 195,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": false
+          },
+          "sections": [
+            {
+              "section_key": "rbse12-preboard-2-paper",
+              "title": "Pre-Board 2 + Practical / Viva Readiness",
+              "modalities": ["mcq_single", "written_short", "oral_interview_viva"],
+              "question_count": 22,
+              "marks_weight": 80,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            }
+          ]
+        },
+        {
+          "stage_key": "final-board",
+          "title": "Final Board Examination (RBSE Class 12)",
+          "stage_kind": "hybrid",
+          "typical_month": "February - March",
+          "stage_date": "2028-02-20",
+          "duration_minutes": 195,
+          "timer_mode": "multi_day_periods",
+          "gate_rules": {
+            "qualifying_min_percent": 33,
+            "counts_toward_merit": true
+          },
+          "sections": [
+            {
+              "section_key": "rbse12-compulsory",
+              "title": "Hindi Compulsory & English Compulsory (80M + 20M Each)",
+              "modalities": ["passage_case_set", "written_short", "written_essay"],
+              "question_count": 19,
+              "marks_weight": 100,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "domain_category": "other"
+            },
+            {
+              "section_key": "rbse12-science",
+              "title": "Science Stream — Physics, Chemistry, Mathematics / Biology",
+              "modalities": ["mcq_single", "written_short", "numerical_tolerance"],
+              "question_count": 21,
+              "marks_weight": 100,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "is_optional": true,
+              "domain_category": "infra"
+            },
+            {
+              "section_key": "rbse12-commerce",
+              "title": "Commerce Stream — Accountancy, Business Studies & Economics",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 21,
+              "marks_weight": 100,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "is_optional": true,
+              "domain_category": "other"
+            },
+            {
+              "section_key": "rbse12-arts",
+              "title": "Arts / Humanities — History, Political Science & Geography",
+              "modalities": ["mcq_single", "written_short", "written_essay"],
+              "question_count": 22,
+              "marks_weight": 100,
+              "section_duration_minutes": 195,
+              "scoring_rules": {
+                "correct_marks": 1,
+                "wrong_penalty": 0,
+                "blank_penalty": 0,
+                "scale_transform": "raw"
+              },
+              "is_optional": true,
+              "domain_category": "other"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "node_key": "rbse12-compulsory-lang",
+          "parent_key": null,
+          "title": "Compulsory Hindi (अनिवार्य हिन्दी) & English (Compulsory)",
+          "description": "Unseen passages, formal official correspondence (निविदा/विज्ञप्ति/अर्धशासकीय पत्र), essays & textbooks.",
+          "node_kind": "skill_competency",
+          "weight": 20,
+          "estimated_minutes": 150,
+          "order_index": 10,
+          "section_key": "rbse12-compulsory",
+          "subject_title": "Compulsory Languages",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_essay", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "written_essay", "target_bloom_level": "create" }
+          ]
+        },
+        {
+          "node_key": "rbse12-science-root",
+          "parent_key": null,
+          "title": "Science Stream (Physics, Chemistry, Maths / Biology)",
+          "description": "RBSE 56M Theory + 30M Practical blueprint across Electrostatics/Optics, Solutions/Organic, Calculus/Genetics.",
+          "node_kind": "knowledge_topic",
+          "weight": 32,
+          "estimated_minutes": 280,
+          "order_index": 20,
+          "section_key": "rbse12-science",
+          "subject_title": "Science Stream",
+          "stage_targets": [
+            { "stage_key": "unit-test-1", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "rbse12-science-phys-chem",
+          "parent_key": "rbse12-science-root",
+          "title": "Physics Derivations/Numericals & Chemistry Named Reactions/Electrochemistry",
+          "description": "High-weightage RBSE 4-mark derivations, ray/wave optics, chemical kinetics, and biomolecules.",
+          "node_kind": "knowledge_topic",
+          "weight": 17,
+          "estimated_minutes": 150,
+          "order_index": 30,
+          "section_key": "rbse12-science",
+          "subject_title": "Science Stream",
+          "stage_targets": [
+            { "stage_key": "pre-board-1", "required_modality": "written_short", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "rbse12-science-math-bio",
+          "parent_key": "rbse12-science-root",
+          "title": "Mathematics (Matrices, Calculus, 3D, LPP) / Biology (Genetics & Ecology)",
+          "description": "Definite integrals, differential equations, linear programming OR inheritance, biotech & biodiversity.",
+          "node_kind": "knowledge_topic",
+          "weight": 15,
+          "estimated_minutes": 130,
+          "order_index": 40,
+          "section_key": "rbse12-science",
+          "subject_title": "Science Stream",
+          "stage_targets": [
+            { "stage_key": "pre-board-2", "required_modality": "written_short", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "rbse12-commerce-node",
+          "parent_key": null,
+          "title": "Commerce Stream (Accountancy, Business Studies & Economics)",
+          "description": "Partnership & company accounting, management functions, marketing, national income & banking.",
+          "node_kind": "knowledge_topic",
+          "weight": 24,
+          "estimated_minutes": 200,
+          "order_index": 50,
+          "section_key": "rbse12-commerce",
+          "subject_title": "Commerce Stream",
+          "stage_targets": [
+            { "stage_key": "half-yearly", "required_modality": "written_short", "target_bloom_level": "apply" },
+            { "stage_key": "final-board", "required_modality": "written_short", "target_bloom_level": "evaluate" }
+          ]
+        },
+        {
+          "node_key": "rbse12-arts-node",
+          "parent_key": null,
+          "title": "Arts / Humanities (History, Political Science & Geography)",
+          "description": "Indian History themes, contemporary world & Indian politics, human geography, and RBSE map questions.",
+          "node_kind": "knowledge_topic",
+          "weight": 24,
+          "estimated_minutes": 180,
+          "order_index": 60,
+          "section_key": "rbse12-arts",
+          "subject_title": "Arts / Humanities",
+          "stage_targets": [
+            { "stage_key": "pre-board-1", "required_modality": "written_essay", "target_bloom_level": "analyze" },
+            { "stage_key": "final-board", "required_modality": "written_essay", "target_bloom_level": "analyze" }
+          ]
+        }
+      ],
+      "edges": [
+        { "from_node_key": "rbse12-science-phys-chem", "to_node_key": "rbse12-science-math-bio", "relation_type": "related" },
+        { "from_node_key": "rbse12-compulsory-lang", "to_node_key": "rbse12-arts-node", "relation_type": "related" }
+      ]
+    }
+  ]
+}

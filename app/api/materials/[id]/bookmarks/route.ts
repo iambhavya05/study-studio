@@ -15,9 +15,9 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertMaterialOwnership(id, scope);
-      const bookmarks = listVideoBookmarks(id);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertMaterialOwnership(id, scope);
+      const bookmarks = await listVideoBookmarks(id);
       return NextResponse.json({ bookmarks });
     });
   } catch (err) {
@@ -32,7 +32,7 @@ export async function POST(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertMaterialOwnership(id, scope);
+      await assertMaterialOwnership(id, scope);
 
     let body: Record<string, unknown>;
     try {
@@ -91,7 +91,7 @@ export async function POST(
       );
     }
 
-    const bookmark = createVideoBookmark({
+    const bookmark = await createVideoBookmark({
       materialId: id,
       chunkId: rawChunkId ?? null,
       timestampSec: rawTimestamp,

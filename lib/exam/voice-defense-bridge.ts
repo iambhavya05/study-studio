@@ -1,7 +1,7 @@
-import type Database from "better-sqlite3";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { completeStructuredJson, hasConfiguredApiKey } from "@/lib/ai/provider";
-import { getDb, getSetting, newId, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
+import { getSetting, newId, nowIso } from "@/lib/db";
 import { recomputeTrackSupplyCountsAndRollups } from "@/lib/exam/syllabus-graph";
 import type { MaturityLevel } from "@/types/study-studio-v6-5";
 import type { VoiceDefenseResult } from "@/types/study-studio-v6-7";
@@ -466,8 +466,8 @@ async function maybeEvaluateVoiceDefenseWithAi(params: {
   const prompt = `Grade this 2-minute oral defense transcript:\n\n${transcript}`;
 
   let raw = "";
-  const geminiKey = (getSetting("gemini_api_key") || "").trim();
-  const configuredProvider = (getSetting("ai_provider") || "gemini").trim();
+  const geminiKey = ((await getSetting("gemini_api_key")) || "").trim();
+  const configuredProvider = ((await getSetting("ai_provider")) || "gemini").trim();
 
   if (geminiKey && configuredProvider === "gemini") {
     try {
@@ -515,7 +515,7 @@ async function maybeEvaluateVoiceDefenseWithAi(params: {
     } catch {
       raw = "";
     }
-  } else if (hasConfiguredApiKey()) {
+  } else if (await hasConfiguredApiKey()) {
     try {
       raw = await completeStructuredJson({
         systemInstruction,
@@ -602,9 +602,9 @@ export async function evaluateTrackVoiceDefense(
     autoUpdateMastery?: boolean;
     useAi?: boolean;
   },
-  dbOverride?: Database.Database
+  dbOverride?: DbClient
 ): Promise<VoiceDefenseResult> {
-  const db = dbOverride ?? getDb();
+  const db = dbOverride ?? (await getDbClient());
   const trackId = (params.trackId || "").trim();
   if (!trackId) {
     throw new VoiceDefenseBridgeError(
@@ -614,9 +614,10 @@ export async function evaluateTrackVoiceDefense(
     );
   }
 
-  const trackRow = db
-    .prepare("SELECT id, title FROM goal_tracks WHERE id = ? LIMIT 1")
-    .get(trackId) as { id: string; title: string } | undefined;
+  const trackRow = await db.queryOne<{ id: string; title: string }>(
+    "SELECT id, title FROM goal_tracks WHERE id = ? LIMIT 1",
+    [trackId]
+  );
   if (!trackRow) {
     throw new VoiceDefenseBridgeError(
       "Goal track not found.",
@@ -627,9 +628,10 @@ export async function evaluateTrackVoiceDefense(
 
   const stageId = (params.stageId || "").trim() || null;
   if (stageId) {
-    const stageRow = db
-      .prepare("SELECT id FROM exam_stages WHERE id = ? AND track_id = ? LIMIT 1")
-      .get(stageId, trackId) as { id: string } | undefined;
+    const stageRow = await db.queryOne<{ id: string }>(
+      "SELECT id FROM exam_stages WHERE id = ? AND track_id = ? LIMIT 1",
+      [stageId, trackId]
+    );
     if (!stageRow) {
       throw new VoiceDefenseBridgeError(
         "Stage not found on this track.",
@@ -642,12 +644,12 @@ export async function evaluateTrackVoiceDefense(
   const syllabusNodeId = (params.syllabusNodeId || "").trim() || null;
   let nodeRow: RawNodeRow | undefined;
   if (syllabusNodeId) {
-    nodeRow = db
-      .prepare(
+    nodeRow =
+      (await db.queryOne<RawNodeRow>(
         `SELECT id, track_id, subject_id, title, description, maturity_level
-         FROM syllabus_nodes WHERE id = ? AND track_id = ? LIMIT 1`
-      )
-      .get(syllabusNodeId, trackId) as RawNodeRow | undefined;
+         FROM syllabus_nodes WHERE id = ? AND track_id = ? LIMIT 1`,
+        [syllabusNodeId, trackId]
+      )) ?? undefined;
     if (!nodeRow) {
       throw new VoiceDefenseBridgeError(
         "Syllabus node not found on this track.",
@@ -669,30 +671,28 @@ export async function evaluateTrackVoiceDefense(
   ];
 
   if (nodeRow) {
-    const linkedChunks = db
-      .prepare(
-        `SELECT c.topic_title, COALESCE(c.cleaned_text, c.content_markdown) AS body
-         FROM syllabus_node_links snl
-         JOIN chunks c ON c.id = snl.target_id
-         WHERE snl.syllabus_node_id = ? AND snl.link_type IN ('chunk', 'video_segment')
-         LIMIT 4`
-      )
-      .all(nodeRow.id) as Array<{ topic_title: string; body: string }>;
+    const linkedChunks = await db.query<{ topic_title: string; body: string }>(
+      `SELECT c.topic_title, COALESCE(c.cleaned_text, c.content_markdown) AS body
+       FROM syllabus_node_links snl
+       JOIN chunks c ON c.id = snl.target_id
+       WHERE snl.syllabus_node_id = ? AND snl.link_type IN ('chunk', 'video_segment')
+       LIMIT 4`,
+      [nodeRow.id]
+    );
     for (const c of linkedChunks) {
       referenceParts.push(`${c.topic_title}: ${c.body.slice(0, 450)}`);
     }
 
     if (nodeRow.subject_id) {
-      const hls = db
-        .prepare(
-          `SELECT exact_text, note FROM highlights
-           WHERE subject_id = ?
-           ORDER BY created_at DESC LIMIT 6`
-        )
-        .all(nodeRow.subject_id) as Array<{
+      const hls = await db.query<{
         exact_text: string;
         note: string | null;
-      }>;
+      }>(
+        `SELECT exact_text, note FROM highlights
+         WHERE subject_id = ?
+         ORDER BY created_at DESC LIMIT 6`,
+        [nodeRow.subject_id]
+      );
       for (const h of hls) {
         referenceParts.push(`${h.exact_text} ${h.note || ""}`);
       }
@@ -714,7 +714,11 @@ export async function evaluateTrackVoiceDefense(
   );
 
   let evaluation = deterministic;
-  if (params.useAi !== false && hasConfiguredApiKey() && userTurns.length > 0) {
+  if (
+    params.useAi !== false &&
+    (await hasConfiguredApiKey()) &&
+    userTurns.length > 0
+  ) {
     const aiEval = await maybeEvaluateVoiceDefenseWithAi({
       trackId,
       stageId,
@@ -743,22 +747,19 @@ export async function evaluateTrackVoiceDefense(
       evaluation.overallScore >= 85 ? 4 : 3;
     verificationEvidenceId = `vd_${newId()}`;
 
-    db.transaction(() => {
+    await db.transaction(async (tx) => {
       if (stageId) {
-        const existingTarget = db
-          .prepare(
-            `SELECT id, stage_maturity_level, stage_verified_percent
-             FROM stage_node_targets
-             WHERE stage_id = ? AND syllabus_node_id = ?
-             LIMIT 1`
-          )
-          .get(stageId, syllabusNodeId) as
-          | {
-              id: string;
-              stage_maturity_level: number;
-              stage_verified_percent: number;
-            }
-          | undefined;
+        const existingTarget = await tx.queryOne<{
+          id: string;
+          stage_maturity_level: number;
+          stage_verified_percent: number;
+        }>(
+          `SELECT id, stage_maturity_level, stage_verified_percent
+           FROM stage_node_targets
+           WHERE stage_id = ? AND syllabus_node_id = ?
+           LIMIT 1`,
+          [stageId, syllabusNodeId]
+        );
 
         if (existingTarget) {
           const nextMaturity = Math.max(
@@ -769,30 +770,32 @@ export async function evaluateTrackVoiceDefense(
             Number(existingTarget.stage_verified_percent ?? 0),
             evaluation.overallScore
           );
-          db.prepare(
+          await tx.execute(
             `UPDATE stage_node_targets
              SET stage_maturity_level = ?,
                  stage_verified_percent = ?,
                  last_verified_at = ?
-             WHERE id = ?`
-          ).run(nextMaturity, nextPercent, ts, existingTarget.id);
+             WHERE id = ?`,
+            [nextMaturity, nextPercent, ts, existingTarget.id]
+          );
         } else {
-          db.prepare(
+          await tx.execute(
             `INSERT INTO stage_node_targets (
               id, stage_id, syllabus_node_id, required_modality, target_bloom_level,
               stage_maturity_level, stage_verified_percent, last_verified_at
-            ) VALUES (?, ?, ?, 'oral_interview_viva', 'evaluate', ?, ?, ?)`
-          ).run(
-            newId(),
-            stageId,
-            syllabusNodeId,
-            targetMaturity,
-            evaluation.overallScore,
-            ts
+            ) VALUES (?, ?, ?, 'oral_interview_viva', 'evaluate', ?, ?, ?)`,
+            [
+              newId(),
+              stageId,
+              syllabusNodeId,
+              targetMaturity,
+              evaluation.overallScore,
+              ts,
+            ]
           );
         }
       } else {
-        db.prepare(
+        await tx.execute(
           `UPDATE stage_node_targets
            SET stage_maturity_level = CASE
                  WHEN stage_maturity_level < ? THEN ?
@@ -804,15 +807,16 @@ export async function evaluateTrackVoiceDefense(
                END,
                last_verified_at = ?
            WHERE syllabus_node_id = ?
-             AND stage_id IN (SELECT id FROM exam_stages WHERE track_id = ?)`
-        ).run(
-          targetMaturity,
-          targetMaturity,
-          evaluation.overallScore,
-          evaluation.overallScore,
-          ts,
-          syllabusNodeId,
-          trackId
+             AND stage_id IN (SELECT id FROM exam_stages WHERE track_id = ?)`,
+          [
+            targetMaturity,
+            targetMaturity,
+            evaluation.overallScore,
+            evaluation.overallScore,
+            ts,
+            syllabusNodeId,
+            trackId,
+          ]
         );
       }
 
@@ -821,7 +825,7 @@ export async function evaluateTrackVoiceDefense(
         Number(nodeRow!.maturity_level ?? 0),
         targetMaturity
       );
-      db.prepare(
+      await tx.execute(
         `UPDATE syllabus_nodes
          SET maturity_level = ?,
              accuracy_percent = CASE
@@ -829,53 +833,51 @@ export async function evaluateTrackVoiceDefense(
                ELSE accuracy_percent
              END,
              updated_at = ?
-         WHERE id = ? AND track_id = ?`
-      ).run(
-        nextNodeMaturity,
-        evaluation.overallScore,
-        evaluation.overallScore,
-        ts,
-        syllabusNodeId,
-        trackId
+         WHERE id = ? AND track_id = ?`,
+        [
+          nextNodeMaturity,
+          evaluation.overallScore,
+          evaluation.overallScore,
+          ts,
+          syllabusNodeId,
+          trackId,
+        ]
       );
 
-      recomputeTrackSupplyCountsAndRollups(trackId, db);
+      await recomputeTrackSupplyCountsAndRollups(trackId, tx);
 
       // Close matching open / in_progress / awaiting_verification corrective actions
       if (evaluation.overallScore >= 70) {
-        const matchingActions = (stageId
-          ? db
-              .prepare(
-                `SELECT id FROM corrective_actions
-                 WHERE track_id = ?
-                   AND syllabus_node_id = ?
-                   AND status IN ('open', 'in_progress', 'awaiting_verification')
-                   AND (stage_id = ? OR stage_id IS NULL)`
-              )
-              .all(trackId, syllabusNodeId, stageId)
-          : db
-              .prepare(
-                `SELECT id FROM corrective_actions
-                 WHERE track_id = ?
-                   AND syllabus_node_id = ?
-                   AND status IN ('open', 'in_progress', 'awaiting_verification')`
-              )
-              .all(trackId, syllabusNodeId)) as Array<{ id: string }>;
-
-        const updateActionStmt = db.prepare(
-          `UPDATE corrective_actions
-           SET status = 'verified_closed',
-               verification_evidence_id = ?,
-               closed_at = ?
-           WHERE id = ?`
-        );
+        const matchingActions = stageId
+          ? await tx.query<{ id: string }>(
+              `SELECT id FROM corrective_actions
+               WHERE track_id = ?
+                 AND syllabus_node_id = ?
+                 AND status IN ('open', 'in_progress', 'awaiting_verification')
+                 AND (stage_id = ? OR stage_id IS NULL)`,
+              [trackId, syllabusNodeId, stageId]
+            )
+          : await tx.query<{ id: string }>(
+              `SELECT id FROM corrective_actions
+               WHERE track_id = ?
+                 AND syllabus_node_id = ?
+                 AND status IN ('open', 'in_progress', 'awaiting_verification')`,
+              [trackId, syllabusNodeId]
+            );
 
         for (const act of matchingActions) {
-          updateActionStmt.run(verificationEvidenceId, ts, act.id);
+          await tx.execute(
+            `UPDATE corrective_actions
+             SET status = 'verified_closed',
+                 verification_evidence_id = ?,
+                 closed_at = ?
+             WHERE id = ?`,
+            [verificationEvidenceId, ts, act.id]
+          );
           closedCorrectiveActionIds.push(act.id);
         }
       }
-    })();
+    });
   }
 
   return {

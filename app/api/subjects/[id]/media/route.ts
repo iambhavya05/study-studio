@@ -21,7 +21,7 @@ export async function GET(
   try {
     await connection();
     const { id: subjectId } = await context.params;
-    return await withSubjectAccess(req, subjectId, () => {
+    return await withSubjectAccess(req, subjectId, async () => {
       const search = req.nextUrl.searchParams;
       const materialId = search.get("materialId")?.trim() || undefined;
       const chunkId = search.get("chunkId")?.trim() || undefined;
@@ -34,7 +34,7 @@ export async function GET(
         );
       }
 
-      const assets = listMediaAssetsBySubject(subjectId, {
+      const assets = await listMediaAssetsBySubject(subjectId, {
         materialId,
         chunkId,
         originType: rawOrigin as
@@ -101,7 +101,7 @@ export async function POST(
         ? rawChunkId.trim()
         : null;
     if (chunkId) {
-      const chunk = getChunk(chunkId);
+      const chunk = await getChunk(chunkId);
       if (!chunk || chunk.subject_id !== subjectId) {
         return NextResponse.json(
           { error: "Chunk does not belong to this subject." },
@@ -116,7 +116,7 @@ export async function POST(
         ? rawMaterialId.trim()
         : null;
     if (materialId) {
-      const material = getMaterial(materialId);
+      const material = await getMaterial(materialId);
       if (!material || material.subject_id !== subjectId) {
         return NextResponse.json(
           { error: "Material does not belong to this subject." },
@@ -137,7 +137,7 @@ export async function POST(
         ? rawAltText.trim()
         : caption;
 
-    const asset = saveMediaAssetBuffer({
+    const asset = await saveMediaAssetBuffer({
       subjectId,
       materialId,
       chunkId,

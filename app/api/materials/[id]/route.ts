@@ -14,8 +14,8 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      const material = assertMaterialOwnership(id, scope);
+    return await withUserScope(req, async ({ scope }) => {
+      const material = await assertMaterialOwnership(id, scope);
       return NextResponse.json({ material });
     });
   } catch (err) {
@@ -30,7 +30,7 @@ export async function PATCH(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertMaterialOwnership(id, scope);
+      await assertMaterialOwnership(id, scope);
       const body = (await req.json()) as {
       title?: unknown;
       is_active?: unknown;
@@ -70,7 +70,7 @@ export async function PATCH(
       }
     }
 
-    const updated = updateMaterial(id, {
+    const updated = await updateMaterial(id, {
       title,
       is_active: isActive,
     });
@@ -94,8 +94,8 @@ export async function DELETE(
 ) {
   try {
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertMaterialOwnership(id, scope);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertMaterialOwnership(id, scope);
       const rawKeep = req.nextUrl.searchParams.get("keepUserAnnotations");
     let keepUserAnnotations = true;
 
@@ -113,7 +113,7 @@ export async function DELETE(
       }
     }
 
-    const res = deleteMaterial(id, keepUserAnnotations);
+    const res = await deleteMaterial(id, keepUserAnnotations);
     if (!res) {
       return NextResponse.json(
         { error: "Study material not found." },

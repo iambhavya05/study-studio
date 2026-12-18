@@ -25,7 +25,7 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withTrackAccess(req, id, () => {
+    return await withTrackAccess(req, id, async () => {
       const statusParam = req.nextUrl.searchParams.get("status")?.trim() as
         | CorrectiveActionStatus
         | "all"
@@ -35,14 +35,17 @@ export async function GET(
         req.nextUrl.searchParams.get("error_bucket")
       )?.trim() as ErrorBucket | "all" | undefined;
 
-      const actions = listTrackCorrectiveActions(id, {
+      const actions = await listTrackCorrectiveActions(id, {
         status: statusParam || "all",
         errorBucket: bucketParam || "all",
       });
 
       const allActions =
         statusParam && statusParam !== "all"
-          ? listTrackCorrectiveActions(id, { status: "all", errorBucket: "all" })
+          ? await listTrackCorrectiveActions(id, {
+              status: "all",
+              errorBucket: "all",
+            })
           : actions;
 
       const counts = {
@@ -92,7 +95,7 @@ export async function POST(
         ? (rawPlan as Partial<CorrectiveActionRemediationPlan>)
         : undefined;
 
-      const action = openCorrectiveActionFromAutopsy({
+      const action = await openCorrectiveActionFromAutopsy({
         trackId: id,
         stageId:
           body.stageId !== undefined ? body.stageId : body.stage_id,
@@ -144,14 +147,14 @@ export async function PATCH(
         );
       }
 
-      const existing = getCorrectiveActionById(actionId);
+      const existing = await getCorrectiveActionById(actionId);
       if (!existing || existing.track_id !== id) {
         throw new EntityNotFoundError(
           "Corrective action not found for this track."
         );
       }
 
-      const action = updateCorrectiveActionStatus(
+      const action = await updateCorrectiveActionStatus(
         actionId,
         body.status as Exclude<CorrectiveActionStatus, "verified_closed">
       );

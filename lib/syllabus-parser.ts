@@ -860,7 +860,7 @@ export async function parseSyllabusText(
   if (
     !options?.useAi ||
     !rawText.trim() ||
-    !hasConfiguredApiKey()
+    !(await hasConfiguredApiKey())
   ) {
     return deterministic;
   }

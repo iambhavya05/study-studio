@@ -21,9 +21,9 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertChunkOwnership(id, scope);
-      return NextResponse.json({ doubts: listDoubtsByChunk(id) });
+    return await withUserScope(req, async ({ scope }) => {
+      await assertChunkOwnership(id, scope);
+      return NextResponse.json({ doubts: await listDoubtsByChunk(id) });
     });
   } catch (err) {
     return errorResponse(err, 401);
@@ -37,14 +37,14 @@ export async function POST(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      const chunk = assertChunkOwnership(id, scope);
-      if (!isChunkMaterialActive(chunk)) {
+      const chunk = await assertChunkOwnership(id, scope);
+      if (!(await isChunkMaterialActive(chunk))) {
         return NextResponse.json(
           { error: INACTIVE_MATERIAL_AI_ERROR },
           { status: 400 }
         );
       }
-      const subject = getSubject(chunk.subject_id, scope);
+      const subject = await getSubject(chunk.subject_id, scope);
       if (!subject) {
         return NextResponse.json({ error: "Subject not found." }, { status: 404 });
       }
@@ -58,7 +58,7 @@ export async function POST(
       );
     }
 
-    const priorHistory = listDoubtsByChunk(id);
+    const priorHistory = await listDoubtsByChunk(id);
     const reply = await aiProvider.answerDoubt({
       question,
       history: priorHistory,
@@ -70,12 +70,12 @@ export async function POST(
       domain: subject.domain_category,
     });
 
-    const userMsg = createDoubtMessage({
+    const userMsg = await createDoubtMessage({
       chunk_id: id,
       role: "user",
       message_markdown: question,
     });
-    const assistantMsg = createDoubtMessage({
+    const assistantMsg = await createDoubtMessage({
       chunk_id: id,
       role: "assistant",
       message_markdown: reply,
@@ -97,9 +97,9 @@ export async function DELETE(
 ) {
   try {
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertChunkOwnership(id, scope);
-      clearDoubtsByChunk(id);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertChunkOwnership(id, scope);
+      await clearDoubtsByChunk(id);
       return NextResponse.json({ ok: true });
     });
   } catch (err) {

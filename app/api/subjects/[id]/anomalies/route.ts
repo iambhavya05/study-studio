@@ -11,8 +11,8 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withSubjectAccess(req, id, () =>
-      NextResponse.json({ anomalies: listAnomaliesBySubject(id) })
+    return await withSubjectAccess(req, id, async () =>
+      NextResponse.json({ anomalies: await listAnomaliesBySubject(id) })
     );
   } catch (err) {
     return errorResponse(err, 401);

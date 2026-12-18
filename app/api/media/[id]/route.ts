@@ -15,9 +15,9 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertMediaAssetOwnership(id, scope);
-      const asset = getMediaAsset(id);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertMediaAssetOwnership(id, scope);
+      const asset = await getMediaAsset(id);
       if (!asset) {
         return NextResponse.json(
           { error: "Media asset not found." },
@@ -38,8 +38,8 @@ export async function PATCH(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertMediaAssetOwnership(id, scope);
-      const existing = getMediaAsset(id);
+      await assertMediaAssetOwnership(id, scope);
+      const existing = await getMediaAsset(id);
       if (!existing) {
         return NextResponse.json(
           { error: "Media asset not found." },
@@ -101,7 +101,7 @@ export async function PATCH(
         );
       }
       if (typeof rawChunkId === "string" && rawChunkId.trim()) {
-        const chunk = getChunk(rawChunkId.trim());
+        const chunk = await getChunk(rawChunkId.trim());
         if (!chunk || chunk.subject_id !== existing.subject_id) {
           return NextResponse.json(
             { error: "chunk_id does not belong to this asset's subject." },
@@ -114,7 +114,7 @@ export async function PATCH(
       }
     }
 
-    const asset = updateMediaAsset(id, patch);
+    const asset = await updateMediaAsset(id, patch);
     if (!asset) {
       return NextResponse.json(
         { error: "Media asset not found." },
@@ -135,9 +135,9 @@ export async function DELETE(
 ) {
   try {
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertMediaAssetOwnership(id, scope);
-      const deleted = deleteMediaAsset(id);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertMediaAssetOwnership(id, scope);
+      const deleted = await deleteMediaAsset(id);
       if (!deleted) {
         return NextResponse.json(
           { error: "Media asset not found." },

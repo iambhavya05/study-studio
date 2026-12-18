@@ -21,7 +21,7 @@ export async function POST(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      const note = assertNoteOwnership(id, scope);
+      const note = await assertNoteOwnership(id, scope);
       if (!note.image_path) {
         return NextResponse.json(
           { error: "Handwritten note image not found." },
@@ -42,7 +42,7 @@ export async function POST(
         );
       }
 
-      const subject = getSubject(note.subject_id, scope);
+      const subject = await getSubject(note.subject_id, scope);
       const buffer = fs.readFileSync(abs);
       const extracted = await aiProvider.ocrImageToMarkdown({
         base64Data: buffer.toString("base64"),
@@ -52,7 +52,7 @@ export async function POST(
         domain: subject?.domain_category,
       });
 
-      const updated = updateNote(id, { content_markdown: extracted });
+      const updated = await updateNote(id, { content_markdown: extracted });
       return NextResponse.json({ note: updated });
     });
   } catch (err) {

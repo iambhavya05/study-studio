@@ -1,0 +1,23 @@
+{
+  "framework": "nextjs",
+  "functions": {
+    "app/api/ca/jobs/route.ts": {
+      "maxDuration": 60
+    },
+    "app/api/ca/jobs/[id]/step/route.ts": {
+      "maxDuration": 60
+    },
+    "app/api/storage/upload-pdf/route.ts": {
+      "maxDuration": 60
+    },
+    "app/api/subjects/[id]/ingest/route.ts": {
+      "maxDuration": 60
+    },
+    "app/api/subjects/[id]/current-affairs/upload/route.ts": {
+      "maxDuration": 60
+    },
+    "app/api/feedback/generate-prompt/route.ts": {
+      "maxDuration": 60
+    }
+  }
+}

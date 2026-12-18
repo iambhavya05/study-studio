@@ -1,4 +1,5 @@
-import { getDb, getSubject, listSubjects, LOCAL_GUEST_USER_ID } from "@/lib/db";
+import { getSubject, listSubjects, LOCAL_GUEST_USER_ID } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import type { Subject } from "@/lib/types";
 import type {
   ExamMockAttempt,
@@ -44,59 +45,53 @@ export interface LinkedTrackBreadcrumb {
   role_label: string;
 }
 
-export function listTrackSummariesForUser(
+export async function listTrackSummariesForUser(
   userId: string,
   scope: string | null
-): TrackSummaryItem[] {
-  const db = getDb();
+): Promise<TrackSummaryItem[]> {
+  const db = await getDbClient();
   const scoped = scope && scope !== LOCAL_GUEST_USER_ID ? scope : null;
-  const tracks = (
-    scoped
-      ? db
-          .prepare(
-            "SELECT * FROM goal_tracks WHERE user_id = ? AND track_type = 'exam' ORDER BY updated_at DESC"
-          )
-          .all(scoped)
-      : db
-          .prepare(
-            "SELECT * FROM goal_tracks WHERE track_type = 'exam' ORDER BY updated_at DESC"
-          )
-          .all()
-  ) as GoalTrack[];
+  const tracks = scoped
+    ? await db.query<GoalTrack>(
+        "SELECT * FROM goal_tracks WHERE user_id = ? AND track_type = 'exam' ORDER BY updated_at DESC",
+        [scoped]
+      )
+    : await db.query<GoalTrack>(
+        "SELECT * FROM goal_tracks WHERE track_type = 'exam' ORDER BY updated_at DESC"
+      );
 
   if (tracks.length === 0) return [];
 
   const ids = tracks.map((t) => t.id);
   const ph = ids.map(() => "?").join(",");
 
-  const stagesCountRows = db
-    .prepare(
-      `SELECT track_id, COUNT(*) AS cnt FROM exam_stages WHERE track_id IN (${ph}) GROUP BY track_id`
-    )
-    .all(...ids) as { track_id: string; cnt: number }[];
-  const sectionsCountRows = db
-    .prepare(
-      `SELECT track_id, COUNT(*) AS cnt FROM exam_sections WHERE track_id IN (${ph}) GROUP BY track_id`
-    )
-    .all(...ids) as { track_id: string; cnt: number }[];
-  const milestonesRows = db
-    .prepare(
-      `SELECT track_id, COUNT(*) AS total_cnt, SUM(CASE WHEN is_completed = 1 THEN 1 ELSE 0 END) AS done_cnt
-       FROM track_milestones WHERE track_id IN (${ph}) GROUP BY track_id`
-    )
-    .all(...ids) as { track_id: string; total_cnt: number; done_cnt: number }[];
-  const attemptsCountRows = db
-    .prepare(
-      `SELECT track_id, COUNT(*) AS cnt FROM exam_mock_attempts WHERE track_id IN (${ph}) GROUP BY track_id`
-    )
-    .all(...ids) as { track_id: string; cnt: number }[];
-  const linkRows = db
-    .prepare(
-      `SELECT * FROM track_subjects WHERE track_id IN (${ph}) ORDER BY order_index ASC`
-    )
-    .all(...ids) as TrackSubjectLink[];
+  const stagesCountRows = await db.query<{ track_id: string; cnt: number }>(
+    `SELECT track_id, COUNT(*) AS cnt FROM exam_stages WHERE track_id IN (${ph}) GROUP BY track_id`,
+    ids
+  );
+  const sectionsCountRows = await db.query<{ track_id: string; cnt: number }>(
+    `SELECT track_id, COUNT(*) AS cnt FROM exam_sections WHERE track_id IN (${ph}) GROUP BY track_id`,
+    ids
+  );
+  const milestonesRows = await db.query<{
+    track_id: string;
+    total_cnt: number;
+    done_cnt: number;
+  }>(
+    `SELECT track_id, COUNT(*) AS total_cnt, SUM(CASE WHEN is_completed = 1 THEN 1 ELSE 0 END) AS done_cnt
+     FROM track_milestones WHERE track_id IN (${ph}) GROUP BY track_id`,
+    ids
+  );
+  const attemptsCountRows = await db.query<{ track_id: string; cnt: number }>(
+    `SELECT track_id, COUNT(*) AS cnt FROM exam_mock_attempts WHERE track_id IN (${ph}) GROUP BY track_id`,
+    ids
+  );
+  const linkRows = await db.query<TrackSubjectLink>(
+    `SELECT * FROM track_subjects WHERE track_id IN (${ph}) ORDER BY order_index ASC`,
+    ids
+  );
 
-  const userSubjects = listSubjects(scope);
+  const userSubjects = await listSubjects(scope);
   const subjectMap = new Map(userSubjects.map((s) => [s.id, s]));
 
   const linksByTrack = new Map<string, TrackSubjectLink[]>();
@@ -114,10 +109,16 @@ export function listTrackSummariesForUser(
     linksByTrack.set(l.track_id, arr);
   }
 
-  const stageCounts = new Map(stagesCountRows.map((r) => [r.track_id, r.cnt]));
-  const sectionCounts = new Map(sectionsCountRows.map((r) => [r.track_id, r.cnt]));
+  const stageCounts = new Map(
+    stagesCountRows.map((r) => [r.track_id, Number(r.cnt)])
+  );
+  const sectionCounts = new Map(
+    sectionsCountRows.map((r) => [r.track_id, Number(r.cnt)])
+  );
   const milestoneMap = new Map(milestonesRows.map((r) => [r.track_id, r]));
-  const attemptCounts = new Map(attemptsCountRows.map((r) => [r.track_id, r.cnt]));
+  const attemptCounts = new Map(
+    attemptsCountRows.map((r) => [r.track_id, Number(r.cnt)])
+  );
 
   return tracks.map((t) => {
     const m = milestoneMap.get(t.id);
@@ -125,8 +126,8 @@ export function listTrackSummariesForUser(
       ...t,
       stagesCount: stageCounts.get(t.id) ?? 0,
       sectionsCount: sectionCounts.get(t.id) ?? 0,
-      milestonesCount: m?.total_cnt ?? 0,
-      completedMilestonesCount: m?.done_cnt ?? 0,
+      milestonesCount: Number(m?.total_cnt ?? 0),
+      completedMilestonesCount: Number(m?.done_cnt ?? 0),
       attemptsCount: attemptCounts.get(t.id) ?? 0,
       approachesCount: 0,
       deliverablesCount: 0,
@@ -135,61 +136,59 @@ export function listTrackSummariesForUser(
   });
 }
 
-export function loadHydratedTrackBundle(
+export async function loadHydratedTrackBundle(
   trackId: string,
   userId: string,
   scope: string | null
-): HydratedTrackBundle | null {
-  const db = getDb();
+): Promise<HydratedTrackBundle | null> {
+  const db = await getDbClient();
   const scoped = scope && scope !== LOCAL_GUEST_USER_ID ? scope : null;
-  const track = (
-    scoped
-      ? db
-          .prepare("SELECT * FROM goal_tracks WHERE id = ? AND user_id = ?")
-          .get(trackId, scoped)
-      : db.prepare("SELECT * FROM goal_tracks WHERE id = ?").get(trackId)
-  ) as GoalTrack | undefined;
+  const track = scoped
+    ? ((await db.queryOne<GoalTrack>(
+        "SELECT * FROM goal_tracks WHERE id = ? AND user_id = ?",
+        [trackId, scoped]
+      )) ?? undefined)
+    : ((await db.queryOne<GoalTrack>(
+        "SELECT * FROM goal_tracks WHERE id = ?",
+        [trackId]
+      )) ?? undefined);
   if (!track) return null;
 
-  const stages = db
-    .prepare(
-      "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(trackId) as ExamStage[];
+  const stages = await db.query<ExamStage>(
+    "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
 
-  const rawSections = db
-    .prepare(
-      "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(trackId) as Array<
+  const rawSections = await db.query<
     Omit<ExamSection, "is_optional" | "is_exempt"> & {
       is_optional: number;
       is_exempt: number;
     }
-  >;
+  >(
+    "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
   const sections: ExamSection[] = rawSections.map((r) => ({
     ...r,
     is_optional: Boolean(r.is_optional),
     is_exempt: Boolean(r.is_exempt),
   }));
 
-  const rawMilestones = db
-    .prepare(
-      "SELECT * FROM track_milestones WHERE track_id = ? ORDER BY event_date ASC, order_index ASC"
-    )
-    .all(trackId) as Array<
+  const rawMilestones = await db.query<
     Omit<TrackMilestone, "is_completed"> & { is_completed: number }
-  >;
+  >(
+    "SELECT * FROM track_milestones WHERE track_id = ? ORDER BY event_date ASC, order_index ASC",
+    [trackId]
+  );
   const milestones: TrackMilestone[] = rawMilestones.map((m) => ({
     ...m,
     is_completed: Boolean(m.is_completed),
   }));
 
-  const rawLinks = db
-    .prepare(
-      "SELECT * FROM track_subjects WHERE track_id = ? ORDER BY order_index ASC"
-    )
-    .all(trackId) as TrackSubjectLink[];
+  const rawLinks = await db.query<TrackSubjectLink>(
+    "SELECT * FROM track_subjects WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
 
   const subjectIdSet = new Set<string>();
   for (const l of rawLinks) subjectIdSet.add(l.subject_id);
@@ -200,7 +199,7 @@ export function loadHydratedTrackBundle(
   const subjects: Subject[] = [];
   const subjectMap = new Map<string, Subject>();
   for (const sid of subjectIdSet) {
-    const subj = getSubject(sid, scope);
+    const subj = await getSubject(sid, scope);
     if (subj) {
       subjects.push(subj);
       subjectMap.set(sid, subj);
@@ -218,13 +217,12 @@ export function loadHydratedTrackBundle(
     };
   });
 
-  const rawAttempts = db
-    .prepare(
-      "SELECT * FROM exam_mock_attempts WHERE track_id = ? ORDER BY created_at DESC"
-    )
-    .all(trackId) as Array<
+  const rawAttempts = await db.query<
     Omit<ExamMockAttempt, "qualified"> & { qualified: number | null }
-  >;
+  >(
+    "SELECT * FROM exam_mock_attempts WHERE track_id = ? ORDER BY created_at DESC",
+    [trackId]
+  );
   const attempts: ExamMockAttempt[] = rawAttempts.map((a) => ({
     ...a,
     qualified: a.qualified === null ? null : Boolean(a.qualified),
@@ -244,39 +242,35 @@ export function loadHydratedTrackBundle(
   };
 }
 
-export function listLinkedTracksForSubject(
+export async function listLinkedTracksForSubject(
   subjectId: string,
   userId: string
-): LinkedTrackBreadcrumb[] {
-  const db = getDb();
+): Promise<LinkedTrackBreadcrumb[]> {
+  const db = await getDbClient();
   const scoped = userId && userId !== LOCAL_GUEST_USER_ID ? userId : null;
-  const rows = (
-    scoped
-      ? db
-          .prepare(
-            `SELECT DISTINCT gt.id, gt.track_type, gt.title,
-                    COALESCE(ts.role_label, 'core') AS role_label
-             FROM goal_tracks gt
-             LEFT JOIN track_subjects ts ON ts.track_id = gt.id AND ts.subject_id = ?
-             LEFT JOIN exam_sections es ON es.track_id = gt.id AND es.subject_id = ?
-             WHERE gt.user_id = ?
-               AND gt.track_type = 'exam'
-               AND (ts.subject_id IS NOT NULL OR es.subject_id IS NOT NULL)
-             ORDER BY gt.updated_at DESC`
-          )
-          .all(subjectId, subjectId, scoped)
-      : db
-          .prepare(
-            `SELECT DISTINCT gt.id, gt.track_type, gt.title,
-                    COALESCE(ts.role_label, 'core') AS role_label
-             FROM goal_tracks gt
-             LEFT JOIN track_subjects ts ON ts.track_id = gt.id AND ts.subject_id = ?
-             LEFT JOIN exam_sections es ON es.track_id = gt.id AND es.subject_id = ?
-             WHERE gt.track_type = 'exam'
-               AND (ts.subject_id IS NOT NULL OR es.subject_id IS NOT NULL)
-             ORDER BY gt.updated_at DESC`
-          )
-          .all(subjectId, subjectId)
-  ) as LinkedTrackBreadcrumb[];
+  const rows = scoped
+    ? await db.query<LinkedTrackBreadcrumb>(
+        `SELECT DISTINCT gt.id, gt.track_type, gt.title,
+                COALESCE(ts.role_label, 'core') AS role_label
+         FROM goal_tracks gt
+         LEFT JOIN track_subjects ts ON ts.track_id = gt.id AND ts.subject_id = ?
+         LEFT JOIN exam_sections es ON es.track_id = gt.id AND es.subject_id = ?
+         WHERE gt.user_id = ?
+           AND gt.track_type = 'exam'
+           AND (ts.subject_id IS NOT NULL OR es.subject_id IS NOT NULL)
+         ORDER BY gt.updated_at DESC`,
+        [subjectId, subjectId, scoped]
+      )
+    : await db.query<LinkedTrackBreadcrumb>(
+        `SELECT DISTINCT gt.id, gt.track_type, gt.title,
+                COALESCE(ts.role_label, 'core') AS role_label
+         FROM goal_tracks gt
+         LEFT JOIN track_subjects ts ON ts.track_id = gt.id AND ts.subject_id = ?
+         LEFT JOIN exam_sections es ON es.track_id = gt.id AND es.subject_id = ?
+         WHERE gt.track_type = 'exam'
+           AND (ts.subject_id IS NOT NULL OR es.subject_id IS NOT NULL)
+         ORDER BY gt.updated_at DESC`,
+        [subjectId, subjectId]
+      );
   return rows;
 }

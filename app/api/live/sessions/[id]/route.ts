@@ -17,9 +17,9 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertLiveSessionOwnership(id, scope);
-      const data = getLiveSessionWithTurns(id);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertLiveSessionOwnership(id, scope);
+      const data = await getLiveSessionWithTurns(id);
       if (!data) {
         return NextResponse.json(
           { error: "Live session not found." },
@@ -27,10 +27,10 @@ export async function GET(
         );
       }
 
-      const subject = getSubject(data.session.subject_id, scope);
+      const subject = await getSubject(data.session.subject_id, scope);
   let systemPrompt = "";
   if (subject) {
-    const allChunks = listChunksBySubject(subject.id);
+    const allChunks = await listChunksBySubject(subject.id);
     const grounded = allChunks.filter((c) =>
       data.session.syllabus_chunk_ids.includes(c.id)
     );
@@ -62,7 +62,7 @@ export async function PATCH(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertLiveSessionOwnership(id, scope);
+      await assertLiveSessionOwnership(id, scope);
       const body = (await req.json()) as {
       actual_duration_sec?: number;
       drive_file_id?: string | null;
@@ -116,7 +116,7 @@ export async function PATCH(
       }
     }
 
-    const updated = updateLiveSession(id, {
+    const updated = await updateLiveSession(id, {
       actual_duration_sec: body.actual_duration_sec,
       drive_file_id: body.drive_file_id,
       drive_web_view_link: sanitizedDriveLink,

@@ -9,9 +9,9 @@ export async function DELETE(
 ) {
   try {
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertVideoBookmarkOwnership(id, scope);
-      const ok = deleteVideoBookmark(id);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertVideoBookmarkOwnership(id, scope);
+      const ok = await deleteVideoBookmark(id);
       if (!ok) {
         return NextResponse.json(
           { error: "Video bookmark not found." },

@@ -22,12 +22,12 @@ import { errorResponse } from "@/lib/api-helpers";
 import { assertLiveSessionOwnership, withUserScope } from "@/lib/auth/guards";
 import type { LiveSession, Subject } from "@/lib/types";
 
-function buildActiveSessionPrompt(
+async function buildActiveSessionPrompt(
   subject: Subject,
   session: LiveSession
-): string | null {
-  const allChunks = listChunksBySubject(subject.id);
-  const activeChunks = filterActiveChunksForSubject(subject.id, allChunks);
+): Promise<string | null> {
+  const allChunks = await listChunksBySubject(subject.id);
+  const activeChunks = await filterActiveChunksForSubject(subject.id, allChunks);
   const grounded = activeChunks.filter((c) =>
     session.syllabus_chunk_ids.includes(c.id)
   );
@@ -36,12 +36,12 @@ function buildActiveSessionPrompt(
   }
   const rawRole = String(session.simulation_role || "");
   if (rawRole === "teach_to_master" || rawRole.startsWith("teach_to_master:")) {
-    const profile = getActiveOrDefaultExamProfile();
+    const profile = await getActiveOrDefaultExamProfile();
     const teachNodeId = rawRole.startsWith("teach_to_master:")
       ? rawRole.slice("teach_to_master:".length)
       : null;
     const node =
-      (teachNodeId ? getLearningNodeById(teachNodeId) : null) ?? {
+      (teachNodeId ? await getLearningNodeById(teachNodeId) : null) ?? {
         id: grounded[0]?.id ?? subject.id,
         exam_profile_id: profile?.id ?? "",
         parent_id: null,
@@ -54,7 +54,7 @@ function buildActiveSessionPrompt(
         estimated_minutes: 15,
         sort_order: 0,
       };
-    const provBlocks = teachNodeId ? getProvenanceBlocksForNode(teachNodeId) : [];
+    const provBlocks = teachNodeId ? await getProvenanceBlocksForNode(teachNodeId) : [];
     const refSummary =
       provBlocks.length > 0
         ? provBlocks
@@ -89,8 +89,8 @@ export async function POST(
   try {
     const { id: sessionId } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertLiveSessionOwnership(sessionId, scope);
-      const data = getLiveSessionWithTurns(sessionId);
+      await assertLiveSessionOwnership(sessionId, scope);
+      const data = await getLiveSessionWithTurns(sessionId);
     if (!data) {
       return NextResponse.json(
         { error: "Live session not found." },
@@ -123,7 +123,7 @@ export async function POST(
         );
       }
 
-      const subject = getSubject(data.session.subject_id, scope);
+      const subject = await getSubject(data.session.subject_id, scope);
       if (!subject) {
         return NextResponse.json(
           { error: "Subject not found." },
@@ -131,7 +131,7 @@ export async function POST(
         );
       }
 
-      const systemPrompt = buildActiveSessionPrompt(subject, data.session);
+      const systemPrompt = await buildActiveSessionPrompt(subject, data.session);
       if (!systemPrompt) {
         return NextResponse.json(
           {
@@ -150,13 +150,13 @@ export async function POST(
         generateTtsReply: wantTts,
       });
 
-      const userTurn = appendLiveTurn({
+      const userTurn = await appendLiveTurn({
         session_id: sessionId,
         speaker: "user",
         transcript_text: reply.user_transcript,
         timestamp_sec: timestampSec,
       });
-      const aiTurn = appendLiveTurn({
+      const aiTurn = await appendLiveTurn({
         session_id: sessionId,
         speaker: "ai",
         transcript_text: reply.ai_reply_markdown,
@@ -194,7 +194,7 @@ export async function POST(
         );
       }
 
-      const subject = getSubject(data.session.subject_id, scope);
+      const subject = await getSubject(data.session.subject_id, scope);
       if (!subject) {
         return NextResponse.json(
           { error: "Subject not found." },
@@ -202,7 +202,7 @@ export async function POST(
         );
       }
 
-      const systemPrompt = buildActiveSessionPrompt(subject, data.session);
+      const systemPrompt = await buildActiveSessionPrompt(subject, data.session);
       if (!systemPrompt) {
         return NextResponse.json(
           {
@@ -221,13 +221,13 @@ export async function POST(
       });
 
       const ts = Number(body.timestamp_sec || 0);
-      const userTurn = appendLiveTurn({
+      const userTurn = await appendLiveTurn({
         session_id: sessionId,
         speaker: "user",
         transcript_text: reply.user_transcript,
         timestamp_sec: ts,
       });
-      const aiTurn = appendLiveTurn({
+      const aiTurn = await appendLiveTurn({
         session_id: sessionId,
         speaker: "ai",
         transcript_text: reply.ai_reply_markdown,
@@ -255,7 +255,7 @@ export async function POST(
       );
     }
     const speaker = body.speaker === "ai" ? "ai" : "user";
-    const turn = appendLiveTurn({
+    const turn = await appendLiveTurn({
       session_id: sessionId,
       speaker,
       transcript_text: transcript,

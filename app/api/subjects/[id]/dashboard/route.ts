@@ -11,8 +11,8 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withSubjectAccess(req, id, ({ subject }) => {
-      const dashboard = getSubjectDashboardData(id);
+    return await withSubjectAccess(req, id, async ({ subject }) => {
+      const dashboard = await getSubjectDashboardData(id);
       return NextResponse.json({ subject, dashboard });
     });
   } catch (err) {

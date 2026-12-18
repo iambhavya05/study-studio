@@ -15,7 +15,7 @@ export async function PATCH(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertHighlightOwnership(id, scope);
+      await assertHighlightOwnership(id, scope);
       const body = (await req.json()) as {
         color?: VibgyorColor;
         note?: string | null;
@@ -28,7 +28,7 @@ export async function PATCH(
         );
       }
 
-      const updated = updateHighlight(id, {
+      const updated = await updateHighlight(id, {
         color: body.color,
         note: body.note,
       });
@@ -55,9 +55,9 @@ export async function DELETE(
 ) {
   try {
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertHighlightOwnership(id, scope);
-      const ok = deleteHighlight(id);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertHighlightOwnership(id, scope);
+      const ok = await deleteHighlight(id);
       if (!ok) {
         return NextResponse.json(
           { error: "Highlight not found." },

@@ -59,7 +59,7 @@ export async function POST(
   try {
     const user = await requireUser(req);
     const { id: subjectId, sessionId } = await context.params;
-    const subject = getSubject(subjectId, getDbUserScope(user.id));
+    const subject = await getSubject(subjectId, getDbUserScope(user.id));
     if (!subject) {
       return NextResponse.json(
         { error: "Subject not found.", code: "NOT_FOUND" },
@@ -67,7 +67,7 @@ export async function POST(
       );
     }
 
-    const existing = getTutorSession(sessionId, user.id);
+    const existing = await getTutorSession(sessionId, user.id);
     if (!existing || existing.subject_id !== subjectId) {
       return NextResponse.json(
         { error: "Tutor session not found.", code: "NOT_FOUND" },
@@ -176,7 +176,7 @@ export async function POST(
 
     if (action === "save_whiteboard") {
       const title = typeof body.title === "string" ? body.title : undefined;
-      const out = saveWhiteboardToStudio({
+      const out = await saveWhiteboardToStudio({
         sessionId,
         userId: user.id,
         title,

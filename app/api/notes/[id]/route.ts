@@ -10,9 +10,9 @@ export async function PATCH(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertNoteOwnership(id, scope);
+      await assertNoteOwnership(id, scope);
       const body = (await req.json()) as { content_markdown?: string };
-      const updated = updateNote(id, {
+      const updated = await updateNote(id, {
         content_markdown: body.content_markdown,
       });
       if (!updated) {
@@ -31,9 +31,9 @@ export async function DELETE(
 ) {
   try {
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertNoteOwnership(id, scope);
-      const ok = deleteNote(id);
+    return await withUserScope(req, async ({ scope }) => {
+      await assertNoteOwnership(id, scope);
+      const ok = await deleteNote(id);
       if (!ok) {
         return NextResponse.json({ error: "Note not found." }, { status: 404 });
       }

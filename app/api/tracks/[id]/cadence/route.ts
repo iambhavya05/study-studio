@@ -19,7 +19,7 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withTrackAccess(req, id, () => {
+    return await withTrackAccess(req, id, async () => {
       const horizonParam =
         (req.nextUrl.searchParams.get("horizon")?.trim() as
           | CadenceHorizon
@@ -28,7 +28,7 @@ export async function GET(
       const autoParam = req.nextUrl.searchParams.get("autoGenerate");
       const autoGenerateIfEmpty = autoParam !== "false";
 
-      const blocks = listTrackCadenceBlocks(id, {
+      const blocks = await listTrackCadenceBlocks(id, {
         horizon: horizonParam,
         autoGenerateIfEmpty,
       });
@@ -56,7 +56,7 @@ export async function POST(
       };
 
       if (body.action === "rollover") {
-        const result = rolloverIncompleteDailyBlocks(
+        const result = await rolloverIncompleteDailyBlocks(
           id,
           body.asOfDate ?? body.baseDate
         );
@@ -67,7 +67,7 @@ export async function POST(
         });
       }
 
-      const blocks = generateCadenceBlocks({
+      const blocks = await generateCadenceBlocks({
         trackId: id,
         horizon: body.horizon ?? "all",
         baseDate: body.baseDate,
@@ -109,7 +109,7 @@ export async function PATCH(
           ? body.actualMinutes
           : body.actual_minutes;
 
-      const block = updateCadenceBlockStatus(
+      const block = await updateCadenceBlockStatus(
         id,
         blockId,
         status,

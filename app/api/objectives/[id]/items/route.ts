@@ -15,7 +15,7 @@ export async function POST(
   try {
     const { id: objectiveId } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      assertObjectiveOwnership(objectiveId, scope);
+      await assertObjectiveOwnership(objectiveId, scope);
       const body = (await req.json()) as {
       item_type?: unknown;
       chunk_id?: unknown;
@@ -24,7 +24,7 @@ export async function POST(
       end_sec?: unknown;
     };
 
-    const item = addObjectiveItem(objectiveId, {
+    const item = await addObjectiveItem(objectiveId, {
       item_type: body.item_type as ObjectiveItemType,
       chunk_id:
         body.chunk_id !== undefined

@@ -1,0 +1,1738 @@
+"use client";
+
+import Link from "next/link";
+import { usePathname } from "next/navigation";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
+import {
+  Activity,
+  Check,
+  CheckCircle2,
+  Crosshair,
+  HelpCircle,
+  Inbox,
+  ListChecks,
+  Loader2,
+  MessageSquarePlus,
+  MinusCircle,
+  PlusCircle,
+  RefreshCw,
+  Send,
+  SquareDashed,
+  StickyNote,
+  Trash2,
+  X,
+} from "lucide-react";
+
+type FeedbackMark = "clear" | "confusing" | "missing_needed" | "unwanted";
+type FeedbackTargetKind = "element" | "empty_space" | "session";
+type FeedbackSeverity = "low" | "medium" | "high";
+type FeedbackItemStatus =
+  | "open"
+  | "triaged"
+  | "prompted"
+  | "resolved"
+  | "dismissed";
+
+interface FeedbackInteractionEvent {
+  type: "route" | "click" | "error" | "api_error" | "mark";
+  label: string;
+  route: string;
+  ts: string;
+  meta?: Record<string, string | number | boolean | null>;
+}
+
+interface FeedbackItemRecord {
+  id: string;
+  user_id: string;
+  author_name: string | null;
+  author_email: string | null;
+  session_id: string | null;
+  route: string;
+  element_mark: FeedbackMark;
+  target_kind: FeedbackTargetKind;
+  element_label: string | null;
+  element_selector: string | null;
+  element_tag: string | null;
+  feature_key: string | null;
+  bbox_json: string | null;
+  point_json: string | null;
+  note: string | null;
+  severity: FeedbackSeverity;
+  viewport_json: string | null;
+  recent_events_json: string | null;
+  status: FeedbackItemStatus;
+  owner_note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface FeedbackCounts {
+  total: number;
+  clear: number;
+  confusing: number;
+  missing_needed: number;
+  unwanted: number;
+  open: number;
+}
+
+interface PinTarget {
+  targetKind: FeedbackTargetKind;
+  elementLabel: string | null;
+  elementSelector: string | null;
+  elementTag: string | null;
+  featureKey: string | null;
+  bbox: { x: number; y: number; width: number; height: number } | null;
+  point: { x: number; y: number } | null;
+}
+
+interface HoverPreview {
+  targetKind: "element" | "empty_space";
+  label: string;
+  rect: { left: number; top: number; width: number; height: number };
+}
+
+type WidgetPanel = "closed" | "menu" | "composer" | "mine";
+
+const MAX_EVENTS = 40;
+const MAX_LABEL_LEN = 60;
+const SESSION_STORAGE_KEY = "study_studio_feedback_session_id";
+const EMPTY_SPACE_MIN_AREA = 25000;
+const EMPTY_SPACE_MAX_DIRECT_TEXT = 20;
+const STRUCTURAL_TAGS = new Set([
+  "MAIN",
+  "BODY",
+  "SECTION",
+  "DIV",
+  "ARTICLE",
+  "ASIDE",
+  "HTML",
+]);
+const INTERACTIVE_SELECTOR =
+  "a,button,input,select,textarea,[role='button'],[role='link'],[role='tab'],[role='menuitem'],[role='checkbox'],[role='switch'],summary,label";
+const SENSITIVE_TAG_NAMES = new Set(["INPUT", "TEXTAREA", "SELECT"]);
+
+const MARK_OPTIONS: ReadonlyArray<{
+  value: FeedbackMark;
+  label: string;
+  hint: string;
+  icon: typeof CheckCircle2;
+  idleClass: string;
+  activeClass: string;
+  badgeClass: string;
+  dotClass: string;
+}> = [
+  {
+    value: "clear",
+    label: "Clear",
+    hint: "Easy to understand",
+    icon: CheckCircle2,
+    idleClass:
+      "border-emerald-200/90 bg-white text-emerald-900 hover:bg-emerald-50/70",
+    activeClass:
+      "border-emerald-600 bg-emerald-50 text-emerald-950 ring-2 ring-emerald-600/25",
+    badgeClass: "border-emerald-200 bg-emerald-50 text-emerald-800",
+    dotClass: "bg-emerald-600",
+  },
+  {
+    value: "confusing",
+    label: "Confusing",
+    hint: "Hard to parse or locate",
+    icon: HelpCircle,
+    idleClass: "border-amber-200/90 bg-white text-amber-900 hover:bg-amber-50/70",
+    activeClass:
+      "border-amber-600 bg-amber-50 text-amber-950 ring-2 ring-amber-600/25",
+    badgeClass: "border-amber-200 bg-amber-50 text-amber-800",
+    dotClass: "bg-amber-500",
+  },
+  {
+    value: "missing_needed",
+    label: "Missing / Needed",
+    hint: "Something belongs here",
+    icon: PlusCircle,
+    idleClass: "border-sky-200/90 bg-white text-sky-900 hover:bg-sky-50/70",
+    activeClass: "border-sky-600 bg-sky-50 text-sky-950 ring-2 ring-sky-600/25",
+    badgeClass: "border-sky-200 bg-sky-50 text-sky-800",
+    dotClass: "bg-sky-600",
+  },
+  {
+    value: "unwanted",
+    label: "Unwanted",
+    hint: "Clutter or remove this",
+    icon: MinusCircle,
+    idleClass: "border-rose-200/90 bg-white text-rose-900 hover:bg-rose-50/70",
+    activeClass:
+      "border-rose-600 bg-rose-50 text-rose-950 ring-2 ring-rose-600/25",
+    badgeClass: "border-rose-200 bg-rose-50 text-rose-800",
+    dotClass: "bg-rose-600",
+  },
+];
+
+const SEVERITY_OPTIONS: ReadonlyArray<{
+  value: FeedbackSeverity;
+  label: string;
+}> = [
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+];
+
+const MARK_META = Object.fromEntries(
+  MARK_OPTIONS.map((item) => [item.value, item])
+) as Record<FeedbackMark, (typeof MARK_OPTIONS)[number]>;
+
+function isSuppressedPath(pathname: string | null): boolean {
+  if (!pathname) return false;
+  return (
+    pathname === "/signin" ||
+    pathname.startsWith("/signin/") ||
+    pathname === "/verify-email" ||
+    pathname.startsWith("/verify-email/")
+  );
+}
+
+function sanitizeText(raw: string, maxLen = MAX_LABEL_LEN): string {
+  const cleaned = raw
+    .replace(/\s+/g, " ")
+    .replace(/\b[^\s@]+@[^\s@]+\.[^\s@]+\b/g, "[email]")
+    .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [redacted]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.?[A-Za-z0-9_-]*/g, "[token]")
+    .replace(/([?&](?:token|key|secret|code|password|api_key|apikey)=)[^&\s]+/gi, "$1[redacted]")
+    .trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
+}
+
+function sanitizeRouteOrPath(raw: string): string {
+  try {
+    const url = new URL(raw, window.location.origin);
+    const segments = url.pathname
+      .split("/")
+      .map((seg) =>
+        /^[A-Za-z0-9_-]{28,}$/.test(seg) ? "[id]" : seg
+      );
+    return sanitizeText(segments.join("/") || "/", 120);
+  } catch {
+    const withoutQuery = raw.split("?")[0]?.split("#")[0] || "/";
+    return sanitizeText(withoutQuery, 120);
+  }
+}
+
+function getOrCreateSessionId(): string {
+  const fallback = `fb_${Date.now().toString(36)}_${Math.random()
+    .toString(36)
+    .slice(2, 10)}`;
+  try {
+    const existing = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+    if (existing && existing.trim().length > 0) {
+      return existing.trim();
+    }
+    const created =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : fallback;
+    window.sessionStorage.setItem(SESSION_STORAGE_KEY, created);
+    return created;
+  } catch {
+    return fallback;
+  }
+}
+
+function persistSessionId(sessionId: string): void {
+  try {
+    window.sessionStorage.setItem(SESSION_STORAGE_KEY, sessionId);
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+function getDirectTextLength(el: Element): number {
+  let len = 0;
+  for (const node of el.childNodes) {
+    if (node.nodeType === Node.TEXT_NODE && node.nodeValue) {
+      len += node.nodeValue.trim().length;
+    }
+  }
+  return len;
+}
+
+function hasInteractiveChildAtPoint(
+  container: Element,
+  clientX: number,
+  clientY: number
+): boolean {
+  const children = container.querySelectorAll(INTERACTIVE_SELECTOR);
+  const limit = Math.min(children.length, 60);
+  for (let i = 0; i < limit; i++) {
+    const child = children[i];
+    const rect = child.getBoundingClientRect();
+    if (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      clientX >= rect.left &&
+      clientX <= rect.right &&
+      clientY >= rect.top &&
+      clientY <= rect.bottom
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function escapeCssIdent(value: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(value);
+  }
+  return value.replace(/[^a-zA-Z0-9_-]/g, "\\$&");
+}
+
+function isUsefulClassToken(token: string): boolean {
+  if (!token || token.length > 32) return false;
+  if (token.includes(":") || token.includes("[") || token.includes("/")) {
+    return false;
+  }
+  if (/^(p|m|px|py|pt|pb|pl|pr|mx|my|mt|mb|ml|mr|w|h|min|max|text|bg|border|rounded|flex|grid|gap|items|justify|font|leading|tracking|shadow|z|top|left|right|bottom|inset|overflow|opacity|transition|duration|cursor|select|pointer)-/.test(token)) {
+    return false;
+  }
+  return /^[a-z][a-z0-9_-]*$/i.test(token);
+}
+
+function buildElementSelector(el: Element): string {
+  const feedbackId = el.getAttribute("data-feedback-id");
+  if (feedbackId) {
+    return `[data-feedback-id="${escapeCssIdent(feedbackId)}"]`;
+  }
+  if (el.id && !/^:r[0-9a-z]+:?$/i.test(el.id) && el.id.length <= 40) {
+    return `#${escapeCssIdent(el.id)}`;
+  }
+
+  const parts: string[] = [];
+  let current: Element | null = el;
+  let depth = 0;
+
+  while (current && current.nodeType === Node.ELEMENT_NODE && depth < 4) {
+    const tag = current.tagName.toLowerCase();
+    if (tag === "html") break;
+
+    const currentFeedbackId = current.getAttribute("data-feedback-id");
+    if (currentFeedbackId) {
+      parts.unshift(`[data-feedback-id="${escapeCssIdent(currentFeedbackId)}"]`);
+      break;
+    }
+
+    if (
+      current.id &&
+      !/^:r[0-9a-z]+:?$/i.test(current.id) &&
+      current.id.length <= 40
+    ) {
+      parts.unshift(`#${escapeCssIdent(current.id)}`);
+      break;
+    }
+
+    let seg = tag;
+    const classes = Array.from(current.classList)
+      .filter(isUsefulClassToken)
+      .slice(0, 2);
+    if (classes.length > 0) {
+      seg += classes.map((c) => `.${escapeCssIdent(c)}`).join("");
+    } else if (current.parentElement) {
+      const siblings = Array.from(current.parentElement.children).filter(
+        (s) => s.tagName === current?.tagName
+      );
+      if (siblings.length > 1) {
+        seg += `:nth-of-type(${siblings.indexOf(current) + 1})`;
+      }
+    }
+    parts.unshift(seg);
+    current = current.parentElement;
+    depth += 1;
+  }
+
+  return sanitizeText(parts.join(" > ") || el.tagName.toLowerCase(), 180);
+}
+
+function getSafeElementLabel(el: Element): string {
+  const explicitLabel =
+    el.getAttribute("data-feedback-label") ||
+    el.getAttribute("data-feedback-id") ||
+    el.getAttribute("aria-label") ||
+    el.getAttribute("title");
+  if (explicitLabel && explicitLabel.trim()) {
+    return sanitizeText(explicitLabel, MAX_LABEL_LEN);
+  }
+
+  if (SENSITIVE_TAG_NAMES.has(el.tagName) || (el as HTMLElement).isContentEditable) {
+    const placeholder = el.getAttribute("placeholder");
+    const nameAttr = el.getAttribute("name");
+    const inputType = el.getAttribute("type");
+    if (placeholder) return sanitizeText(placeholder, MAX_LABEL_LEN);
+    if (nameAttr) return sanitizeText(`${el.tagName.toLowerCase()}[${nameAttr}]`, MAX_LABEL_LEN);
+    if (inputType && inputType.toLowerCase() !== "password") {
+      return `${el.tagName.toLowerCase()} (${sanitizeText(inputType, 20)})`;
+    }
+    return el.tagName.toLowerCase();
+  }
+
+  const text = el.textContent || "";
+  const cleaned = sanitizeText(text, MAX_LABEL_LEN);
+  if (cleaned) return cleaned;
+
+  const alt = el.getAttribute("alt");
+  if (alt && alt.trim()) return sanitizeText(alt, MAX_LABEL_LEN);
+
+  return el.tagName.toLowerCase();
+}
+
+function inspectElementAtPoint(
+  el: Element,
+  clientX: number,
+  clientY: number
+): { target: PinTarget; hover: HoverPreview } {
+  const rect = el.getBoundingClientRect();
+  const area = rect.width * rect.height;
+  const interactiveAncestor = el.closest(INTERACTIVE_SELECTOR);
+  const directTextLen = getDirectTextLength(el);
+
+  const isEmptySpace =
+    STRUCTURAL_TAGS.has(el.tagName) &&
+    area > EMPTY_SPACE_MIN_AREA &&
+    directTextLen < EMPTY_SPACE_MAX_DIRECT_TEXT &&
+    !interactiveAncestor &&
+    !hasInteractiveChildAtPoint(el, clientX, clientY);
+
+  if (isEmptySpace) {
+    const featureNode = el.closest("[data-feedback-id],[data-feature]");
+    const featureKey =
+      featureNode?.getAttribute("data-feedback-id") ||
+      featureNode?.getAttribute("data-feature") ||
+      null;
+    return {
+      target: {
+        targetKind: "empty_space",
+        elementLabel: `Empty space in <${el.tagName.toLowerCase()}>`,
+        elementSelector: buildElementSelector(el),
+        elementTag: el.tagName.toLowerCase(),
+        featureKey,
+        bbox: {
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        },
+        point: {
+          x: Math.round(clientX),
+          y: Math.round(clientY),
+        },
+      },
+      hover: {
+        targetKind: "empty_space",
+        label: "Empty space · Click to mark Missing / Needed",
+        rect: {
+          left: Math.max(0, rect.left),
+          top: Math.max(0, rect.top),
+          width: Math.min(window.innerWidth, rect.width),
+          height: Math.min(window.innerHeight, rect.height),
+        },
+      },
+    };
+  }
+
+  const chosen = interactiveAncestor ?? el;
+  const chosenRect = chosen.getBoundingClientRect();
+  const label = getSafeElementLabel(chosen);
+  const tag = chosen.tagName.toLowerCase();
+  const featureNode = chosen.closest("[data-feedback-id],[data-feature]");
+  const featureKey =
+    featureNode?.getAttribute("data-feedback-id") ||
+    featureNode?.getAttribute("data-feature") ||
+    null;
+
+  return {
+    target: {
+      targetKind: "element",
+      elementLabel: label,
+      elementSelector: buildElementSelector(chosen),
+      elementTag: tag,
+      featureKey,
+      bbox: {
+        x: Math.round(chosenRect.left),
+        y: Math.round(chosenRect.top),
+        width: Math.round(chosenRect.width),
+        height: Math.round(chosenRect.height),
+      },
+      point: {
+        x: Math.round(clientX),
+        y: Math.round(clientY),
+      },
+    },
+    hover: {
+      targetKind: "element",
+      label: `${label} · ${tag}`,
+      rect: {
+        left: Math.max(0, chosenRect.left),
+        top: Math.max(0, chosenRect.top),
+        width: Math.min(window.innerWidth, chosenRect.width),
+        height: Math.min(window.innerHeight, chosenRect.height),
+      },
+    },
+  };
+}
+
+function getViewportPayload(): string {
+  return JSON.stringify({
+    width: window.innerWidth,
+    height: window.innerHeight,
+    dpr: Number((window.devicePixelRatio || 1).toFixed(2)),
+  });
+}
+
+function formatShortTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function FeedbackWidget() {
+  const pathname = usePathname();
+  const suppressed = isSuppressedPath(pathname);
+  const noteInputId = useId();
+  const headingId = useId();
+
+  const [authState, setAuthState] = useState<"checking" | "ready" | "hidden">(
+    "checking"
+  );
+  const [isOwner, setIsOwner] = useState(false);
+  const [ownerLabel, setOwnerLabel] = useState("Bhavya Choudhary");
+  const [counts, setCounts] = useState<FeedbackCounts>({
+    total: 0,
+    clear: 0,
+    confusing: 0,
+    missing_needed: 0,
+    unwanted: 0,
+    open: 0,
+  });
+  const [myItems, setMyItems] = useState<FeedbackItemRecord[]>([]);
+  const [loadingMine, setLoadingMine] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const [panel, setPanel] = useState<WidgetPanel>("closed");
+  const [inspecting, setInspecting] = useState(false);
+  const [hoverPreview, setHoverPreview] = useState<HoverPreview | null>(null);
+  const [pinnedTarget, setPinnedTarget] = useState<PinTarget | null>(null);
+  const [popoverAnchor, setPopoverAnchor] = useState<{
+    left: number;
+    top: number;
+  } | null>(null);
+
+  const [selectedMark, setSelectedMark] = useState<FeedbackMark | null>(null);
+  const [severity, setSeverity] = useState<FeedbackSeverity>("medium");
+  const [note, setNote] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [eventsExpanded, setEventsExpanded] = useState(false);
+  const [recentEventsPreview, setRecentEventsPreview] = useState<
+    FeedbackInteractionEvent[]
+  >([]);
+
+  const [syncingSession, setSyncingSession] = useState(false);
+  const [sessionSyncNotice, setSessionSyncNotice] = useState<string | null>(
+    null
+  );
+  const [toast, setToast] = useState<string | null>(null);
+  const [eventCount, setEventCount] = useState(0);
+
+  const eventsRef = useRef<FeedbackInteractionEvent[]>([]);
+  const sessionIdRef = useRef<string>("");
+  const lastPathRef = useRef<string>("");
+  const pathRef = useRef<string>(pathname || "/");
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    pathRef.current = pathname || "/";
+  }, [pathname]);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const recordEvent = useCallback(
+    (
+      event: Omit<FeedbackInteractionEvent, "ts" | "route"> & {
+        route?: string;
+      }
+    ) => {
+      const nextEvent: FeedbackInteractionEvent = {
+        type: event.type,
+        label: sanitizeText(event.label, 80),
+        route: sanitizeRouteOrPath(event.route ?? pathRef.current),
+        ts: new Date().toISOString(),
+        ...(event.meta ? { meta: event.meta } : {}),
+      };
+      const next = [...eventsRef.current, nextEvent].slice(-MAX_EVENTS);
+      eventsRef.current = next;
+      setEventCount(next.length);
+    },
+    []
+  );
+
+  // Initialize session ID lazily on client.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    sessionIdRef.current = getOrCreateSessionId();
+  }, []);
+
+  // Load caller feedback metadata & detect 401/owner status.
+  const refreshMetadata = useCallback(
+    async (withLoading = false) => {
+      if (suppressed) return;
+      if (withLoading) setLoadingMine(true);
+      try {
+        const res = await fetch("/api/feedback?scope=mine", {
+          cache: "no-store",
+        });
+        if (res.status === 401) {
+          setAuthState("hidden");
+          setPanel("closed");
+          setInspecting(false);
+          return;
+        }
+        if (!res.ok) {
+          // Do not crash or spam errors if backend isn't ready yet.
+          setAuthState((prev) => (prev === "checking" ? "hidden" : prev));
+          return;
+        }
+        const data = (await res.json()) as {
+          items?: FeedbackItemRecord[];
+          isOwner?: boolean;
+          ownerLabel?: string;
+          counts?: FeedbackCounts;
+        };
+        setIsOwner(Boolean(data.isOwner));
+        if (data.ownerLabel) setOwnerLabel(data.ownerLabel);
+        if (data.counts) setCounts(data.counts);
+        if (Array.isArray(data.items)) setMyItems(data.items);
+        setAuthState("ready");
+      } catch {
+        setAuthState((prev) => (prev === "checking" ? "hidden" : prev));
+      } finally {
+        if (withLoading) setLoadingMine(false);
+      }
+    },
+    [suppressed]
+  );
+
+  useEffect(() => {
+    if (suppressed) return;
+    let active = true;
+    void (async () => {
+      await Promise.resolve();
+      if (!active) return;
+      await refreshMetadata(false);
+    })();
+    return () => {
+      active = false;
+    };
+  }, [suppressed, pathname, refreshMetadata]);
+
+  // Record route changes cleanly in ring buffer.
+  useEffect(() => {
+    if (suppressed || !pathname) return;
+    if (lastPathRef.current !== pathname) {
+      lastPathRef.current = pathname;
+      recordEvent({
+        type: "route",
+        label: `Visited ${sanitizeRouteOrPath(pathname)}`,
+        route: pathname,
+      });
+    }
+  }, [pathname, suppressed, recordEvent]);
+
+  // Lightweight sanitized client-side telemetry listeners (clicks, errors, non-OK fetch).
+  useEffect(() => {
+    if (suppressed || authState !== "ready" || typeof window === "undefined") {
+      return;
+    }
+
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as Element | null;
+      if (!target || typeof target.closest !== "function") return;
+      if (target.closest("[data-feedback-ignore='true']")) return;
+
+      const interactive = target.closest(INTERACTIVE_SELECTOR);
+      if (!interactive) return;
+      if (SENSITIVE_TAG_NAMES.has(interactive.tagName)) return;
+
+      const label = getSafeElementLabel(interactive);
+      recordEvent({
+        type: "click",
+        label: `Clicked ${interactive.tagName.toLowerCase()}: ${label}`,
+        meta: {
+          tag: interactive.tagName.toLowerCase(),
+        },
+      });
+    };
+
+    const onError = (e: ErrorEvent) => {
+      const msg = e.message ? sanitizeText(e.message, 80) : "Runtime error";
+      recordEvent({
+        type: "error",
+        label: `Error: ${msg}`,
+      });
+    };
+
+    const onUnhandledRejection = (e: PromiseRejectionEvent) => {
+      const reason = e.reason;
+      const raw =
+        reason instanceof Error
+          ? reason.message
+          : typeof reason === "string"
+          ? reason
+          : "Unhandled rejection";
+      recordEvent({
+        type: "error",
+        label: `Rejection: ${sanitizeText(raw, 80)}`,
+      });
+    };
+
+    const originalFetch = window.fetch.bind(window);
+    const wrappedFetch: typeof window.fetch = async (input, init) => {
+      const rawUrl =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+          ? input.href
+          : input.url;
+      const method = (
+        init?.method ||
+        (input instanceof Request ? input.method : "GET")
+      ).toUpperCase();
+
+      const res = await originalFetch(input, init);
+      try {
+        const parsedPath = sanitizeRouteOrPath(rawUrl);
+        if (!res.ok && !parsedPath.startsWith("/api/feedback")) {
+          recordEvent({
+            type: "api_error",
+            label: `${method} ${parsedPath} -> ${res.status}`,
+            meta: {
+              method,
+              path: parsedPath,
+              status: res.status,
+            },
+          });
+        }
+      } catch {
+        // Never interfere with app fetches.
+      }
+      return res;
+    };
+
+    document.addEventListener("click", onClick, true);
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onUnhandledRejection);
+    window.fetch = wrappedFetch;
+
+    return () => {
+      document.removeEventListener("click", onClick, true);
+      window.removeEventListener("error", onError);
+      window.removeEventListener("unhandledrejection", onUnhandledRejection);
+      if (window.fetch === wrappedFetch) {
+        window.fetch = originalFetch;
+      }
+    };
+  }, [suppressed, authState, recordEvent]);
+
+  const computePopoverAnchor = useCallback((x: number, y: number) => {
+    const width = 368;
+    const height = 430;
+    const margin = 16;
+    const maxLeft = Math.max(margin, window.innerWidth - width - margin);
+    const maxTop = Math.max(margin, window.innerHeight - height - margin);
+    const preferredLeft = x + 16 > maxLeft ? x - width - 16 : x + 16;
+    const preferredTop = y - 24;
+    return {
+      left: Math.min(Math.max(margin, preferredLeft), maxLeft),
+      top: Math.min(Math.max(margin, preferredTop), maxTop),
+    };
+  }, []);
+
+  const resetComposer = useCallback(() => {
+    setPinnedTarget(null);
+    setHoverPreview(null);
+    setPopoverAnchor(null);
+    setSelectedMark(null);
+    setSeverity("medium");
+    setNote("");
+    setSubmitError(null);
+    setEventsExpanded(false);
+  }, []);
+
+  const openSessionComposer = useCallback(() => {
+    setInspecting(false);
+    setHoverPreview(null);
+    setPinnedTarget({
+      targetKind: "session",
+      elementLabel: null,
+      elementSelector: null,
+      elementTag: null,
+      featureKey: null,
+      bbox: null,
+      point: null,
+    });
+    setPopoverAnchor(null);
+    setSelectedMark(null);
+    setSeverity("medium");
+    setNote("");
+    setSubmitError(null);
+    setEventsExpanded(false);
+    setPanel("composer");
+  }, []);
+
+  const enterInspectMode = useCallback(() => {
+    resetComposer();
+    setPanel("closed");
+    setInspecting(true);
+  }, [resetComposer]);
+
+  // Pin / Inspect Mode pointer hover & capture-phase click blocking.
+  useEffect(() => {
+    if (!inspecting || suppressed) {
+      document.body.classList.remove("feedback-inspecting");
+      return;
+    }
+
+    document.body.classList.add("feedback-inspecting");
+    let rafId: number | null = null;
+    let lastX = 0;
+    let lastY = 0;
+
+    const updateHover = () => {
+      rafId = null;
+      const el = document.elementFromPoint(lastX, lastY);
+      if (!el || el.closest("[data-feedback-ignore='true']")) {
+        setHoverPreview(null);
+        return;
+      }
+      const { hover } = inspectElementAtPoint(el, lastX, lastY);
+      setHoverPreview(hover);
+    };
+
+    const onMouseMove = (e: MouseEvent) => {
+      lastX = e.clientX;
+      lastY = e.clientY;
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(updateHover);
+      }
+    };
+
+    const onClickCapture = (e: MouseEvent) => {
+      const targetEl = e.target as Element | null;
+      if (targetEl?.closest("[data-feedback-ignore='true']")) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+
+      const hit = document.elementFromPoint(e.clientX, e.clientY) ?? targetEl;
+      if (!hit || hit.closest("[data-feedback-ignore='true']")) return;
+
+      const { target, hover } = inspectElementAtPoint(
+        hit,
+        e.clientX,
+        e.clientY
+      );
+      setInspecting(false);
+      setHoverPreview(hover);
+      setPinnedTarget(target);
+      setPopoverAnchor(computePopoverAnchor(e.clientX, e.clientY));
+      setSelectedMark(
+        target.targetKind === "empty_space" ? "missing_needed" : null
+      );
+      setSeverity("medium");
+      setNote("");
+      setSubmitError(null);
+      setEventsExpanded(false);
+      setPanel("composer");
+    };
+
+    const onSubmitCapture = (e: Event) => {
+      const targetEl = e.target as Element | null;
+      if (targetEl?.closest("[data-feedback-ignore='true']")) return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+
+    document.addEventListener("mousemove", onMouseMove, true);
+    window.addEventListener("click", onClickCapture, true);
+    window.addEventListener("submit", onSubmitCapture, true);
+
+    return () => {
+      document.body.classList.remove("feedback-inspecting");
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      document.removeEventListener("mousemove", onMouseMove, true);
+      window.removeEventListener("click", onClickCapture, true);
+      window.removeEventListener("submit", onSubmitCapture, true);
+    };
+  }, [inspecting, suppressed, computePopoverAnchor]);
+
+  // Global Esc shortcut for Pin Mode and popovers.
+  useEffect(() => {
+    if (!inspecting && panel === "closed") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      if (panel === "composer") {
+        resetComposer();
+        setPanel("closed");
+      } else if (inspecting) {
+        setInspecting(false);
+        setHoverPreview(null);
+      } else if (panel !== "closed") {
+        setPanel("closed");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [inspecting, panel, resetComposer]);
+
+  const syncSessionToServer = useCallback(
+    async (silent = true): Promise<string | null> => {
+      const currentId = sessionIdRef.current || getOrCreateSessionId();
+      sessionIdRef.current = currentId;
+      if (!silent) {
+        setSyncingSession(true);
+        setSessionSyncNotice(null);
+      }
+      try {
+        const res = await fetch("/api/feedback/session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: currentId,
+            currentRoute: sanitizeRouteOrPath(pathRef.current),
+            userAgent:
+              typeof navigator !== "undefined"
+                ? navigator.userAgent.slice(0, 200)
+                : undefined,
+            viewportJson: getViewportPayload(),
+            events: eventsRef.current.slice(-MAX_EVENTS),
+          }),
+        });
+        if (!res.ok) {
+          if (!silent) setSessionSyncNotice("Sync failed");
+          return null;
+        }
+        const data = (await res.json()) as {
+          sessionId?: string;
+          eventCount?: number;
+        };
+        if (data.sessionId) {
+          sessionIdRef.current = data.sessionId;
+          persistSessionId(data.sessionId);
+        }
+        if (!silent) {
+          setSessionSyncNotice(
+            `Synced ${data.eventCount ?? eventsRef.current.length} events`
+          );
+          window.setTimeout(() => setSessionSyncNotice(null), 2500);
+        }
+        return data.sessionId ?? currentId;
+      } catch {
+        if (!silent) setSessionSyncNotice("Sync unavailable");
+        return null;
+      } finally {
+        if (!silent) setSyncingSession(false);
+      }
+    },
+    []
+  );
+
+  const handleSubmit = useCallback(async () => {
+    if (!pinnedTarget || !selectedMark || submitting) return;
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      const syncedSessionId = await syncSessionToServer(true);
+      const res = await fetch("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          route: sanitizeRouteOrPath(pathRef.current),
+          elementMark: selectedMark,
+          targetKind: pinnedTarget.targetKind,
+          elementLabel: pinnedTarget.elementLabel ?? undefined,
+          elementSelector: pinnedTarget.elementSelector ?? undefined,
+          elementTag: pinnedTarget.elementTag ?? undefined,
+          featureKey: pinnedTarget.featureKey ?? undefined,
+          bboxJson: pinnedTarget.bbox
+            ? JSON.stringify(pinnedTarget.bbox)
+            : undefined,
+          pointJson: pinnedTarget.point
+            ? JSON.stringify(pinnedTarget.point)
+            : undefined,
+          note: note.trim() || undefined,
+          severity,
+          viewportJson: getViewportPayload(),
+          sessionId: syncedSessionId ?? (sessionIdRef.current || undefined),
+          recentEvents: eventsRef.current.slice(-MAX_EVENTS),
+        }),
+      });
+      if (res.status === 401) {
+        setAuthState("hidden");
+        resetComposer();
+        setPanel("closed");
+        return;
+      }
+      if (!res.ok) {
+        const errPayload = (await res.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        setSubmitError(errPayload?.error || "Could not send feedback.");
+        return;
+      }
+      const data = (await res.json()) as { ownerLabel?: string };
+      const resolvedOwner = data.ownerLabel || ownerLabel;
+      if (data.ownerLabel) setOwnerLabel(data.ownerLabel);
+
+      recordEvent({
+        type: "mark",
+        label: `Marked ${selectedMark} on ${
+          pinnedTarget.elementLabel || pinnedTarget.targetKind
+        }`,
+      });
+      resetComposer();
+      setPanel("closed");
+      showToast(`Sent to ${resolvedOwner}`);
+      void refreshMetadata(false);
+    } catch {
+      setSubmitError("Network error while sending feedback.");
+    } finally {
+      setSubmitting(false);
+    }
+  }, [
+    pinnedTarget,
+    selectedMark,
+    submitting,
+    syncSessionToServer,
+    note,
+    severity,
+    ownerLabel,
+    recordEvent,
+    resetComposer,
+    showToast,
+    refreshMetadata,
+  ]);
+
+  const handleDeleteMine = useCallback(
+    async (id: string) => {
+      setDeletingId(id);
+      try {
+        const res = await fetch(`/api/feedback/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+        });
+        if (res.ok) {
+          setMyItems((prev) => prev.filter((item) => item.id !== id));
+          showToast("Feedback deleted");
+          void refreshMetadata(false);
+        }
+      } finally {
+        setDeletingId(null);
+      }
+    },
+    [refreshMetadata, showToast]
+  );
+
+  const openMinePanel = useCallback(
+    (e: ReactMouseEvent<HTMLButtonElement>) => {
+      e.stopPropagation();
+      setPanel("mine");
+      void refreshMetadata(true);
+    },
+    [refreshMetadata]
+  );
+
+  if (suppressed || authState !== "ready") {
+    return null;
+  }
+
+  return (
+    <div data-feedback-ignore="true">
+      {/* Force crisp crosshair cursor across interactive elements while inspecting */}
+      {inspecting && (
+        <style>{`
+          body.feedback-inspecting,
+          body.feedback-inspecting * {
+            cursor: crosshair !important;
+          }
+          body.feedback-inspecting [data-feedback-ignore="true"],
+          body.feedback-inspecting [data-feedback-ignore="true"] * {
+            cursor: pointer !important;
+          }
+        `}</style>
+      )}
+
+      {/* Hover / Pinned highlight overlay */}
+      {(inspecting || panel === "composer") && hoverPreview && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-[60]"
+        >
+          <div
+            className={`fixed rounded-md transition-all duration-75 ${
+              hoverPreview.targetKind === "empty_space"
+                ? "border-2 border-dashed border-sky-600 bg-sky-500/10"
+                : "border-2 border-[#9a3412] bg-[#9a3412]/10"
+            }`}
+            style={{
+              left: `${hoverPreview.rect.left}px`,
+              top: `${hoverPreview.rect.top}px`,
+              width: `${Math.max(4, hoverPreview.rect.width)}px`,
+              height: `${Math.max(4, hoverPreview.rect.height)}px`,
+            }}
+          >
+            <span
+              className={`absolute left-1.5 inline-flex max-w-[300px] items-center gap-1.5 truncate rounded px-2 py-0.5 font-mono text-[11px] font-medium shadow-sm ${
+                hoverPreview.rect.top > 30 ? "-top-7" : "top-1.5"
+              } ${
+                hoverPreview.targetKind === "empty_space"
+                  ? "bg-sky-700 text-white"
+                  : "bg-[#1c1917] text-[#faf8f5]"
+              }`}
+            >
+              {hoverPreview.targetKind === "empty_space" ? (
+                <SquareDashed className="h-3 w-3 shrink-0" />
+              ) : (
+                <Crosshair className="h-3 w-3 shrink-0" />
+              )}
+              <span className="truncate">{hoverPreview.label}</span>
+            </span>
+          </div>
+          {pinnedTarget?.point && panel === "composer" && (
+            <span
+              className={`fixed h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white shadow-md ${
+                pinnedTarget.targetKind === "empty_space"
+                  ? "bg-sky-600"
+                  : "bg-[#9a3412]"
+              }`}
+              style={{
+                left: `${pinnedTarget.point.x}px`,
+                top: `${pinnedTarget.point.y}px`,
+              }}
+            />
+          )}
+        </div>
+      )}
+
+      {/* Inspect Mode HUD */}
+      {inspecting && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed left-1/2 top-4 z-[70] flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-3 rounded-full border border-[#d6cbbd] bg-[#1c1917] px-4 py-2 text-xs text-[#faf8f5] shadow-xl"
+        >
+          <Crosshair className="h-3.5 w-3.5 shrink-0 text-[#fdba74]" />
+          <span className="truncate font-medium">
+            Pin Mode · Click an element or empty space ·{" "}
+            <kbd className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10px]">
+              Esc
+            </kbd>{" "}
+            to cancel
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setInspecting(false);
+              setHoverPreview(null);
+            }}
+            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/25"
+          >
+            <X className="h-3 w-3" />
+            Exit
+          </button>
+        </div>
+      )}
+
+      {/* Composer Popover (anchored inside viewport for pins, bottom-right/center for session note) */}
+      {panel === "composer" && pinnedTarget && (
+        <div
+          role="dialog"
+          aria-modal="false"
+          aria-labelledby={headingId}
+          className={`fixed z-[75] w-[min(368px,calc(100vw-2rem))] rounded-2xl border border-[#e5dfd5] bg-[#faf8f5] shadow-2xl shadow-[#1c1917]/20 ${
+            popoverAnchor ? "" : "bottom-16 right-5"
+          }`}
+          style={
+            popoverAnchor
+              ? {
+                  left: `${popoverAnchor.left}px`,
+                  top: `${popoverAnchor.top}px`,
+                }
+              : undefined
+          }
+        >
+          <div className="flex items-start justify-between gap-2 border-b border-[#e5dfd5] bg-white px-4 py-3 rounded-t-2xl">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                    pinnedTarget.targetKind === "empty_space"
+                      ? "border-sky-200 bg-sky-50 text-sky-800"
+                      : pinnedTarget.targetKind === "session"
+                      ? "border-[#e5dfd5] bg-[#f3efe9] text-[#57534e]"
+                      : "border-[#fed7aa] bg-[#fff7ed] text-[#9a3412]"
+                  }`}
+                >
+                  {pinnedTarget.targetKind === "empty_space" ? (
+                    <SquareDashed className="h-2.5 w-2.5" />
+                  ) : pinnedTarget.targetKind === "session" ? (
+                    <StickyNote className="h-2.5 w-2.5" />
+                  ) : (
+                    <Crosshair className="h-2.5 w-2.5" />
+                  )}
+                  {pinnedTarget.targetKind === "empty_space"
+                    ? "Empty space"
+                    : pinnedTarget.targetKind === "session"
+                    ? "Session note"
+                    : "Element"}
+                </span>
+              </div>
+              <h2
+                id={headingId}
+                className="mt-1 truncate text-sm font-semibold text-[#1c1917]"
+              >
+                {pinnedTarget.targetKind === "session"
+                  ? `General feedback on ${sanitizeRouteOrPath(pathname || "/")}`
+                  : pinnedTarget.elementLabel || "Pinned target"}
+              </h2>
+              {pinnedTarget.elementSelector && (
+                <p className="mt-0.5 truncate font-mono text-[10px] text-[#78716c]">
+                  {pinnedTarget.elementSelector}
+                  {pinnedTarget.point
+                    ? ` · (${pinnedTarget.point.x}, ${pinnedTarget.point.y})`
+                    : ""}
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                resetComposer();
+                setPanel("closed");
+              }}
+              aria-label="Close feedback composer"
+              className="rounded-lg p-1 text-[#78716c] hover:bg-[#f3efe9] hover:text-[#1c1917]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="space-y-3 p-4">
+            {/* 4 exact one-tap marks */}
+            <div>
+              <p className="mb-1.5 text-[11px] font-medium uppercase tracking-wider text-[#57534e]">
+                Mark this{" "}
+                {pinnedTarget.targetKind === "empty_space"
+                  ? "space"
+                  : pinnedTarget.targetKind === "session"
+                  ? "screen"
+                  : "element"}
+              </p>
+              <div className="grid grid-cols-2 gap-1.5">
+                {MARK_OPTIONS.map((opt) => {
+                  const Icon = opt.icon;
+                  const active = selectedMark === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => {
+                        setSelectedMark(opt.value);
+                        setSubmitError(null);
+                      }}
+                      className={`flex items-start gap-2 rounded-xl border px-2.5 py-2 text-left transition ${
+                        active ? opt.activeClass : opt.idleClass
+                      }`}
+                    >
+                      <Icon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span className="min-w-0">
+                        <span className="block text-xs font-semibold leading-tight">
+                          {opt.label}
+                        </span>
+                        <span className="block truncate text-[10px] opacity-75">
+                          {opt.hint}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Optional note */}
+            <div>
+              <label
+                htmlFor={noteInputId}
+                className="mb-1 block text-[11px] font-medium text-[#57534e]"
+              >
+                Note <span className="font-normal text-[#78716c]">(optional)</span>
+              </label>
+              <textarea
+                id={noteInputId}
+                rows={2}
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                placeholder={
+                  pinnedTarget.targetKind === "empty_space"
+                    ? "What feature, control, or detail would help here?"
+                    : "Share quick context so Bhavya can act on it…"
+                }
+                maxLength={1500}
+                className="w-full resize-none rounded-xl border border-[#e5dfd5] bg-white px-3 py-2 text-xs text-[#1c1917] placeholder:text-[#a8a29e] focus:border-[#9a3412] focus:outline-none focus:ring-2 focus:ring-[#9a3412]/15"
+              />
+            </div>
+
+            {/* Severity toggle */}
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-[#57534e]">
+                Severity
+              </span>
+              <div
+                role="group"
+                aria-label="Severity"
+                className="inline-flex rounded-lg border border-[#e5dfd5] bg-white p-0.5"
+              >
+                {SEVERITY_OPTIONS.map((opt) => {
+                  const active = severity === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setSeverity(opt.value)}
+                      className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                        active
+                          ? "bg-[#1c1917] text-[#faf8f5]"
+                          : "text-[#57534e] hover:text-[#1c1917]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Interaction attachment summary */}
+            <div className="rounded-xl border border-[#e5dfd5] bg-[#f3efe9]/65 px-2.5 py-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEventsExpanded((v) => {
+                    const next = !v;
+                    if (next) {
+                      setRecentEventsPreview(
+                        eventsRef.current.slice(-6).reverse()
+                      );
+                    }
+                    return next;
+                  });
+                }}
+                className="flex w-full items-center justify-between gap-2 text-left text-[11px] text-[#57534e]"
+              >
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  <Activity className="h-3 w-3 shrink-0 text-[#9a3412]" />
+                  <span className="truncate">
+                    Attaching {eventCount} recent interaction
+                    {eventCount === 1 ? "" : "s"} ·{" "}
+                    <span className="font-mono text-[#1c1917]">
+                      {sanitizeRouteOrPath(pathname || "/")}
+                    </span>
+                  </span>
+                </span>
+                <span className="shrink-0 text-[10px] font-medium text-[#9a3412]">
+                  {eventsExpanded ? "Hide" : "Preview"}
+                </span>
+              </button>
+              {eventsExpanded && (
+                <ul className="mt-2 max-h-24 space-y-1 overflow-y-auto border-t border-[#e5dfd5] pt-2 font-mono text-[10px] text-[#57534e]">
+                  {recentEventsPreview.length === 0 ? (
+                    <li>No events recorded yet.</li>
+                  ) : (
+                    recentEventsPreview.map((ev, idx) => (
+                      <li key={`${ev.ts}-${idx}`} className="truncate">
+                        <span className="font-semibold text-[#1c1917]">
+                          {ev.type}
+                        </span>{" "}
+                        · {ev.label}
+                      </li>
+                    ))
+                  )}
+                </ul>
+              )}
+            </div>
+
+            {submitError && (
+              <p
+                role="alert"
+                className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800"
+              >
+                {submitError}
+              </p>
+            )}
+
+            <button
+              type="button"
+              disabled={!selectedMark || submitting}
+              onClick={() => void handleSubmit()}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#9a3412] px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-[#7c2d12] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {submitting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {selectedMark
+                  ? `Send to ${ownerLabel}`
+                  : "Pick a mark to send"}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Compact Popover Menu */}
+      {panel === "menu" && (
+        <div
+          role="menu"
+          aria-label="Beta feedback menu"
+          className="fixed bottom-16 right-5 z-50 w-72 overflow-hidden rounded-2xl border border-[#e5dfd5] bg-white shadow-2xl shadow-[#1c1917]/15"
+        >
+          <div className="flex items-center justify-between border-b border-[#e5dfd5] bg-[#faf8f5] px-3.5 py-2.5">
+            <div>
+              <p className="text-xs font-semibold text-[#1c1917]">
+                Beta Feedback
+              </p>
+              <p className="text-[11px] text-[#78716c]">
+                Direct to {ownerLabel}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPanel("closed")}
+              aria-label="Close menu"
+              className="rounded-lg p-1 text-[#78716c] hover:bg-[#f3efe9] hover:text-[#1c1917]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="p-1.5">
+            <button
+              type="button"
+              role="menuitem"
+              onClick={enterInspectMode}
+              className="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-[#faf8f5]"
+            >
+              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#fed7aa] bg-[#fff7ed] text-[#9a3412]">
+                <Crosshair className="h-3.5 w-3.5" />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-xs font-semibold text-[#1c1917]">
+                  Pin an Element / Empty Space
+                </span>
+                <span className="block text-[11px] text-[#78716c]">
+                  Inspect &amp; tag UI or missing spots
+                </span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={openSessionComposer}
+              className="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-[#faf8f5]"
+            >
+              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#e5dfd5] bg-[#f3efe9] text-[#57534e]">
+                <StickyNote className="h-3.5 w-3.5" />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-xs font-semibold text-[#1c1917]">
+                  Send Session Note
+                </span>
+                <span className="block text-[11px] text-[#78716c]">
+                  General note with current route
+                </span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={openMinePanel}
+              className="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-[#faf8f5]"
+            >
+              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#e5dfd5] bg-white text-[#57534e]">
+                <ListChecks className="h-3.5 w-3.5" />
+              </span>
+              <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                <span>
+                  <span className="block text-xs font-semibold text-[#1c1917]">
+                    My Feedback
+                  </span>
+                  <span className="block text-[11px] text-[#78716c]">
+                    Review or delete your notes
+                  </span>
+                </span>
+                {myItems.length > 0 && (
+                  <span className="rounded-full bg-[#f3efe9] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#57534e]">
+                    {myItems.length}
+                  </span>
+                )}
+              </span>
+            </button>
+
+            {isOwner && (
+              <Link
+                href="/feedback"
+                role="menuitem"
+                onClick={() => setPanel("closed")}
+                className="mt-0.5 flex w-full items-start gap-2.5 rounded-xl border border-[#e5dfd5] bg-[#faf8f5] px-2.5 py-2 text-left transition hover:border-[#9a3412]/40 hover:bg-[#fff7ed]/60"
+              >
+                <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#9a3412] text-white">
+                  <Inbox className="h-3.5 w-3.5" />
+                </span>
+                <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                  <span>
+                    <span className="block text-xs font-semibold text-[#1c1917]">
+                      Owner Inbox
+                    </span>
+                    <span className="block text-[11px] text-[#78716c]">
+                      Triage &amp; generate Helium prompt
+                    </span>
+                  </span>
+                  {counts.open > 0 && (
+                    <span className="rounded-full bg-[#9a3412] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white">
+                      {counts.open}
+                    </span>
+                  )}
+                </span>
+              </Link>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-2 border-t border-[#e5dfd5] bg-[#faf8f5] px-3 py-2 text-[10px] text-[#78716c]">
+            <span className="truncate font-mono">
+              {sessionSyncNotice ?? `${eventCount}/${MAX_EVENTS} events`}
+            </span>
+            <button
+              type="button"
+              disabled={syncingSession}
+              onClick={() => void syncSessionToServer(false)}
+              className="inline-flex shrink-0 items-center gap-1 font-medium text-[#57534e] hover:text-[#9a3412] disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-2.5 w-2.5 ${syncingSession ? "animate-spin" : ""}`}
+              />
+              Sync session
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* My Feedback Panel */}
+      {panel === "mine" && (
+        <div
+          role="dialog"
+          aria-modal="false"
+          aria-label="My submitted feedback"
+          className="fixed bottom-16 right-5 z-50 flex max-h-[min(460px,calc(100vh-6rem))] w-[min(340px,calc(100vw-2rem))] flex-col overflow-hidden rounded-2xl border border-[#e5dfd5] bg-white shadow-2xl shadow-[#1c1917]/15"
+        >
+          <div className="flex items-center justify-between border-b border-[#e5dfd5] bg-[#faf8f5] px-3.5 py-2.5">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPanel("menu")}
+                className="rounded px-1.5 py-0.5 text-[11px] font-medium text-[#57534e] hover:bg-[#f3efe9]"
+              >
+                ← Back
+              </button>
+              <p className="text-xs font-semibold text-[#1c1917]">My Feedback</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPanel("closed")}
+              aria-label="Close my feedback"
+              className="rounded-lg p-1 text-[#78716c] hover:bg-[#f3efe9] hover:text-[#1c1917]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-3">
+            {loadingMine ? (
+              <div className="flex items-center justify-center gap-2 py-8 text-xs text-[#78716c]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Loading submissions…
+              </div>
+            ) : myItems.length === 0 ? (
+              <div className="py-8 text-center">
+                <p className="text-xs font-medium text-[#1c1917]">
+                  No feedback sent yet
+                </p>
+                <p className="mt-1 text-[11px] text-[#78716c]">
+                  Pin an element or drop a session note anytime.
+                </p>
+              </div>
+            ) : (
+              <ul className="space-y-2">
+                {myItems.map((item) => {
+                  const meta =
+                    MARK_META[item.element_mark] ?? MARK_META.confusing;
+                  return (
+                    <li
+                      key={item.id}
+                      className="rounded-xl border border-[#e5dfd5] bg-[#faf8f5]/70 p-2.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${meta.badgeClass}`}
+                          >
+                            {meta.label}
+                          </span>
+                          <span className="rounded-full bg-[#f3efe9] px-1.5 py-0.5 font-mono text-[10px] capitalize text-[#57534e]">
+                            {item.status}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={deletingId === item.id}
+                          onClick={() => void handleDeleteMine(item.id)}
+                          aria-label="Delete feedback item"
+                          className="rounded p-1 text-[#78716c] hover:bg-rose-50 hover:text-rose-700 disabled:opacity-40"
+                        >
+                          {deletingId === item.id ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-3 w-3" />
+                          )}
+                        </button>
+                      </div>
+                      <p className="mt-1.5 truncate text-xs font-medium text-[#1c1917]">
+                        {item.element_label ||
+                          (item.target_kind === "session"
+                            ? "Session note"
+                            : "Pinned element")}
+                      </p>
+                      <p className="truncate font-mono text-[10px] text-[#78716c]">
+                        {item.route} · {formatShortTime(item.created_at)}
+                      </p>
+                      {item.note && (
+                        <p className="mt-1.5 text-[11px] leading-snug text-[#44403c]">
+                          {item.note}
+                        </p>
+                      )}
+                      {item.owner_note && (
+                        <p className="mt-1.5 rounded-lg border border-[#e5dfd5] bg-white px-2 py-1 text-[10px] text-[#57534e]">
+                          <span className="font-semibold text-[#1c1917]">
+                            {ownerLabel}:
+                          </span>{" "}
+                          {item.owner_note}
+                        </p>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Toast */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-16 right-5 z-[80] flex items-center gap-2 rounded-full border border-emerald-700/20 bg-[#1c1917] px-3.5 py-2 text-xs font-medium text-[#faf8f5] shadow-lg"
+        >
+          <Check className="h-3.5 w-3.5 text-emerald-400" />
+          <span>{toast}</span>
+        </div>
+      )}
+
+      {/* Sleek Floating Pill anchored bottom-right */}
+      <button
+        type="button"
+        onClick={() => {
+          if (inspecting) {
+            setInspecting(false);
+            setHoverPreview(null);
+            return;
+          }
+          if (panel === "composer") {
+            resetComposer();
+            setPanel("closed");
+            return;
+          }
+          setPanel((prev) => (prev === "closed" ? "menu" : "closed"));
+        }}
+        aria-expanded={panel !== "closed"}
+        aria-label={
+          inspecting ? "Exit feedback pin mode" : "Open beta feedback menu"
+        }
+        className={`fixed bottom-5 right-5 z-40 inline-flex items-center gap-2 rounded-full border px-3 py-2 text-xs font-medium shadow-md shadow-[#1c1917]/10 backdrop-blur transition ${
+          inspecting
+            ? "border-[#9a3412] bg-[#9a3412] text-white"
+            : panel !== "closed"
+            ? "border-[#1c1917] bg-[#1c1917] text-[#faf8f5]"
+            : "border-[#e5dfd5] bg-white/95 text-[#1c1917] hover:border-[#9a3412]/50 hover:text-[#9a3412]"
+        }`}
+      >
+        {inspecting ? (
+          <Crosshair className="h-3.5 w-3.5" />
+        ) : (
+          <MessageSquarePlus className="h-3.5 w-3.5 text-[#9a3412]" />
+        )}
+        <span className="hidden sm:inline">
+          {inspecting ? "Pinning…" : "Feedback"}
+        </span>
+        {isOwner && counts.open > 0 && !inspecting && panel === "closed" && (
+          <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#9a3412] px-1 font-mono text-[10px] font-semibold text-white">
+            {counts.open > 99 ? "99+" : counts.open}
+          </span>
+        )}
+      </button>
+    </div>
+  );
+}

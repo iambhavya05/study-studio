@@ -1,5 +1,5 @@
 import { Suspense } from "react";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { connection } from "next/server";
 import {
   getPublicSettings,
@@ -13,7 +13,13 @@ import {
   LOCAL_GUEST_USER_ID,
   runWithUserScope,
 } from "@/lib/db";
-import { getDbUserScope, requireUser } from "@/lib/auth/session";
+import { ReconsentRequiredError } from "@/lib/auth/google-tokens";
+import {
+  getDbUserScope,
+  isLocalGuestAllowed,
+  requireUser,
+  UnauthorizedError,
+} from "@/lib/auth/session";
 import { listMaterialsBySubject } from "@/lib/materials/store";
 import { listHighlights } from "@/lib/highlights/store";
 import {
@@ -32,34 +38,78 @@ async function SubjectWorkspaceContent({
   searchParams: Promise<{ chunk?: string }>;
 }) {
   await connection();
-  const user = await requireUser();
-  const scope = getDbUserScope(user.id);
-  const effectiveUserId = scope ?? LOCAL_GUEST_USER_ID;
-
   const { id } = await params;
   const { chunk } = await searchParams;
 
-  const data = runWithUserScope(scope, () => {
-    const subject = getSubject(id, scope);
+  let user;
+  try {
+    user = await requireUser();
+  } catch (err) {
+    const callbackUrl = encodeURIComponent(
+      chunk ? `/subjects/${id}?chunk=${encodeURIComponent(chunk)}` : `/subjects/${id}`
+    );
+    if (err instanceof ReconsentRequiredError) {
+      redirect(`/signin?reason=reconsent&callbackUrl=${callbackUrl}`);
+    }
+    if (err instanceof UnauthorizedError && !isLocalGuestAllowed()) {
+      redirect(`/signin?callbackUrl=${callbackUrl}`);
+    }
+    throw err;
+  }
+  const scope = getDbUserScope(user.id);
+  const effectiveUserId = scope ?? LOCAL_GUEST_USER_ID;
+
+  const data = await runWithUserScope(scope, async () => {
+    const subject = await getSubject(id, scope);
     if (!subject) {
       return null;
     }
 
+    const [
+      sources,
+      chunks,
+      anomalies,
+      notes,
+      evaluations,
+      dashboard,
+      settings,
+      materials,
+      highlights,
+      videoStates,
+      videoBookmarks,
+      objectives,
+      linkedTracks,
+    ] = await Promise.all([
+      listSourcesBySubject(id),
+      listChunksBySubject(id),
+      listAnomaliesBySubject(id),
+      listNotesBySubject(id),
+      listEvaluationsBySubject(id),
+      getSubjectDashboardData(id),
+      getPublicSettings(scope),
+      listMaterialsBySubject(id),
+      listHighlights({ subjectId: id }),
+      listVideoWatchStatesBySubject(id),
+      listVideoBookmarksBySubject(id),
+      listObjectivesWithMetrics(id),
+      listLinkedTracksForSubject(id, effectiveUserId),
+    ]);
+
     return {
       subject,
-      sources: listSourcesBySubject(id),
-      chunks: listChunksBySubject(id),
-      anomalies: listAnomaliesBySubject(id),
-      notes: listNotesBySubject(id),
-      evaluations: listEvaluationsBySubject(id),
-      dashboard: getSubjectDashboardData(id),
-      settings: getPublicSettings(scope),
-      materials: listMaterialsBySubject(id),
-      highlights: listHighlights({ subjectId: id }),
-      videoStates: listVideoWatchStatesBySubject(id),
-      videoBookmarks: listVideoBookmarksBySubject(id),
-      objectives: listObjectivesWithMetrics(id),
-      linkedTracks: listLinkedTracksForSubject(id, effectiveUserId),
+      sources,
+      chunks,
+      anomalies,
+      notes,
+      evaluations,
+      dashboard,
+      settings,
+      materials,
+      highlights,
+      videoStates,
+      videoBookmarks,
+      objectives,
+      linkedTracks,
     };
   });
 

@@ -273,7 +273,7 @@ export async function POST(req: NextRequest) {
       const intakeKind = rawIntakeKind as IntakeKind;
 
       if (trackId) {
-        assertTrackOwnership(trackId, ctx.scope ?? LOCAL_GUEST_USER_ID);
+        await assertTrackOwnership(trackId, ctx.scope ?? LOCAL_GUEST_USER_ID);
       }
 
       let sourceType: IntakeSourceType | null = explicitSourceType;

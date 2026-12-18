@@ -1,5 +1,5 @@
-import type Database from "better-sqlite3";
-import { getDb, newId, nowIso } from "@/lib/db";
+import { getDbClient, type DbClient } from "@/lib/db/client";
+import { newId, nowIso } from "@/lib/db";
 import type { ExamMockAttempt, ExamSection, ExamStage, GoalTrack } from "@/types/study-studio-v6";
 import type {
   AttemptAggregationRule,
@@ -355,21 +355,20 @@ function parseStageMixJson(raw: string | null | undefined): Record<string, numbe
   }
 }
 
-function queryAttemptWindowsForStages(
-  db: Database.Database,
+async function queryAttemptWindowsForStages(
+  db: DbClient,
   stageIds: string[]
-): AttemptWindowDateInput[] {
+): Promise<AttemptWindowDateInput[]> {
   if (stageIds.length === 0) return [];
   const ph = stageIds.map(() => "?").join(",");
   try {
-    return db
-      .prepare(
-        `SELECT stage_id, exam_date, order_index
-         FROM attempt_windows
-         WHERE stage_id IN (${ph})
-         ORDER BY order_index ASC`
-      )
-      .all(...stageIds) as AttemptWindowDateInput[];
+    return await db.query<AttemptWindowDateInput>(
+      `SELECT stage_id, exam_date, order_index
+       FROM attempt_windows
+       WHERE stage_id IN (${ph})
+       ORDER BY order_index ASC`,
+      stageIds
+    );
   } catch {
     return [];
   }
@@ -577,9 +576,9 @@ function splitIntervalProportionally(
  * Deterministically builds backward prep phases from ordered stage dates + attempt_windows
  * (falling back to targetDate when stage dates are absent).
  */
-export function generateStaggeredPrepPhases(
+export async function generateStaggeredPrepPhases(
   params: GenerateStaggeredPrepPhasesParams
-): PrepPhase[] {
+): Promise<PrepPhase[]> {
   const asOfIso = normalizeIsoDate(params.asOfDate) ?? todayIsoUtc();
   const startIso = normalizeIsoDate(params.startDate) ?? asOfIso;
   const orderedStages = [...(params.stages ?? [])].sort(
@@ -591,7 +590,7 @@ export function generateStaggeredPrepPhases(
   const attemptWindows =
     params.attemptWindows !== undefined
       ? params.attemptWindows
-      : queryAttemptWindowsForStages(getDb(), stageIds);
+      : await queryAttemptWindowsForStages(await getDbClient(), stageIds);
 
   const { effectiveDateByStageId, hasExplicitSchedule } =
     resolveEffectiveStageDates({
@@ -933,38 +932,38 @@ export function generateStaggeredPrepPhases(
 }
 
 /**
- * Atomically saves/replaces prep_phases for trackId inside a SQLite transaction.
+ * Atomically saves/replaces prep_phases for trackId inside a DB transaction.
  */
-export function persistTrackPrepPhases(
+export async function persistTrackPrepPhases(
   params: PersistTrackPrepPhasesParams,
-  dbOverride?: Database.Database
-): PrepPhase[] {
-  const db = dbOverride ?? getDb();
-  const track = db
-    .prepare("SELECT * FROM goal_tracks WHERE id = ?")
-    .get(params.trackId) as GoalTrack | undefined;
+  dbOverride?: DbClient
+): Promise<PrepPhase[]> {
+  const db = dbOverride ?? (await getDbClient());
+  const track = await db.queryOne<GoalTrack>(
+    "SELECT * FROM goal_tracks WHERE id = ?",
+    [params.trackId]
+  );
   if (!track) {
     throw new PrepPlannerError("Goal track not found.", 404, "TRACK_NOT_FOUND");
   }
 
   const stages: PrepStageInput[] =
     params.stages ??
-    (db
-      .prepare(
-        `SELECT id, title, stage_kind, stage_date, order_index
-         FROM exam_stages
-         WHERE track_id = ?
-         ORDER BY order_index ASC`
-      )
-      .all(params.trackId) as PrepStageInput[]);
+    (await db.query<PrepStageInput>(
+      `SELECT id, title, stage_kind, stage_date, order_index
+       FROM exam_stages
+       WHERE track_id = ?
+       ORDER BY order_index ASC`,
+      [params.trackId]
+    ));
 
   const stageIds = stages.map((s) => s.id);
   const attemptWindows =
-    params.attemptWindows ?? queryAttemptWindowsForStages(db, stageIds);
+    params.attemptWindows ?? (await queryAttemptWindowsForStages(db, stageIds));
   const targetDate =
     params.targetDate !== undefined ? params.targetDate : track.target_date;
 
-  const generated = generateStaggeredPrepPhases({
+  const generated = await generateStaggeredPrepPhases({
     trackId: params.trackId,
     stages,
     targetDate,
@@ -973,31 +972,32 @@ export function persistTrackPrepPhases(
     attemptWindows,
   });
 
-  const tx = db.transaction(() => {
-    db.prepare("DELETE FROM prep_phases WHERE track_id = ?").run(params.trackId);
-    const insertStmt = db.prepare(
-      `INSERT INTO prep_phases (
-        id, track_id, title, phase_kind, deadline_mode, focus_stage_id,
-        start_date, end_date, stage_mix_json, order_index
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
+  await db.transaction(async (tx) => {
+    await tx.execute("DELETE FROM prep_phases WHERE track_id = ?", [
+      params.trackId,
+    ]);
 
     for (const phase of generated) {
-      insertStmt.run(
-        phase.id,
-        phase.track_id,
-        phase.title,
-        phase.phase_kind,
-        phase.deadline_mode,
-        phase.focus_stage_id,
-        phase.start_date,
-        phase.end_date,
-        phase.stage_mix_json,
-        phase.order_index
+      await tx.execute(
+        `INSERT INTO prep_phases (
+          id, track_id, title, phase_kind, deadline_mode, focus_stage_id,
+          start_date, end_date, stage_mix_json, order_index
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          phase.id,
+          phase.track_id,
+          phase.title,
+          phase.phase_kind,
+          phase.deadline_mode,
+          phase.focus_stage_id,
+          phase.start_date,
+          phase.end_date,
+          phase.stage_mix_json,
+          phase.order_index,
+        ]
       );
     }
   });
-  tx();
 
   return generated;
 }
@@ -1028,37 +1028,38 @@ function selectActivePhase(phases: PrepPhase[], asOfIso: string): PrepPhase | nu
  * Returns the track's prep phase timeline, active phase, live deadline mode,
  * countdown days remaining, active stage title, and current stage time-split mix.
  */
-export function getTrackPrepOverview(
+export async function getTrackPrepOverview(
   trackId: string,
   opts?: { asOfDate?: string; autoSeed?: boolean },
-  dbOverride?: Database.Database
-): TrackPrepOverview {
-  const db = dbOverride ?? getDb();
-  const track = db
-    .prepare("SELECT * FROM goal_tracks WHERE id = ?")
-    .get(trackId) as GoalTrack | undefined;
+  dbOverride?: DbClient
+): Promise<TrackPrepOverview> {
+  const db = dbOverride ?? (await getDbClient());
+  const track = await db.queryOne<GoalTrack>(
+    "SELECT * FROM goal_tracks WHERE id = ?",
+    [trackId]
+  );
   if (!track) {
     throw new PrepPlannerError("Goal track not found.", 404, "TRACK_NOT_FOUND");
   }
 
   const asOfIso = normalizeIsoDate(opts?.asOfDate) ?? todayIsoUtc();
-  const stages = db
-    .prepare("SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC")
-    .all(trackId) as ExamStage[];
+  const stages = await db.query<ExamStage>(
+    "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
   const stageById = new Map(stages.map((s) => [s.id, s]));
-  const attemptWindows = queryAttemptWindowsForStages(
+  const attemptWindows = await queryAttemptWindowsForStages(
     db,
     stages.map((s) => s.id)
   );
 
-  let rawRows = db
-    .prepare(
-      "SELECT * FROM prep_phases WHERE track_id = ? ORDER BY order_index ASC, start_date ASC"
-    )
-    .all(trackId) as PrepPhase[];
+  let rawRows = await db.query<PrepPhase>(
+    "SELECT * FROM prep_phases WHERE track_id = ? ORDER BY order_index ASC, start_date ASC",
+    [trackId]
+  );
 
   if (rawRows.length === 0 && opts?.autoSeed) {
-    rawRows = persistTrackPrepPhases(
+    rawRows = await persistTrackPrepPhases(
       {
         trackId,
         stages,
@@ -1220,14 +1221,15 @@ function parseGateRulesExemption(gateRulesJson: string | undefined): {
  * Seeds an initial attempt_windows row per stage if none exist for that stage.
  * Reads optional exemption_threshold from stage gate_rules_json.
  */
-export function seedDefaultAttemptWindows(
+export async function seedDefaultAttemptWindows(
   params: SeedDefaultAttemptWindowsParams,
-  dbOverride?: Database.Database
-): AttemptWindow[] {
-  const db = dbOverride ?? getDb();
-  const track = db
-    .prepare("SELECT id FROM goal_tracks WHERE id = ?")
-    .get(params.trackId) as { id: string } | undefined;
+  dbOverride?: DbClient
+): Promise<AttemptWindow[]> {
+  const db = dbOverride ?? (await getDbClient());
+  const track = await db.queryOne<{ id: string }>(
+    "SELECT id FROM goal_tracks WHERE id = ?",
+    [params.trackId]
+  );
   if (!track) {
     throw new PrepPlannerError("Goal track not found.", 404, "TRACK_NOT_FOUND");
   }
@@ -1236,48 +1238,44 @@ export function seedDefaultAttemptWindows(
     (a, b) => Number(a.order_index ?? 0) - Number(b.order_index ?? 0)
   );
 
-  const tx = db.transaction(() => {
-    const countStmt = db.prepare(
-      "SELECT COUNT(*) AS cnt FROM attempt_windows WHERE stage_id = ?"
-    );
-    const insertStmt = db.prepare(
-      `INSERT INTO attempt_windows (
-        id, stage_id, label, registration_start, registration_end, exam_date,
-        aggregation_rule, exemption_min_percent, exemption_valid_attempts, order_index
-      ) VALUES (?, ?, ?, NULL, NULL, ?, 'latest', ?, ?, 0)`
-    );
-
+  await db.transaction(async (tx) => {
     for (const stage of orderedStages) {
-      const existing = countStmt.get(stage.id) as { cnt: number };
-      if (existing.cnt > 0) continue;
+      const existing = await tx.queryOne<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM attempt_windows WHERE stage_id = ?",
+        [stage.id]
+      );
+      if (Number(existing?.cnt ?? 0) > 0) continue;
       const { exemptionMinPercent, exemptionValidAttempts } =
         parseGateRulesExemption(stage.gate_rules_json);
 
-      insertStmt.run(
-        newId(),
-        stage.id,
-        `${stage.title} — Attempt 1`,
-        normalizeIsoDate(stage.stage_date ?? null),
-        exemptionMinPercent,
-        exemptionValidAttempts
+      await tx.execute(
+        `INSERT INTO attempt_windows (
+          id, stage_id, label, registration_start, registration_end, exam_date,
+          aggregation_rule, exemption_min_percent, exemption_valid_attempts, order_index
+        ) VALUES (?, ?, ?, NULL, NULL, ?, 'latest', ?, ?, 0)`,
+        [
+          newId(),
+          stage.id,
+          `${stage.title} — Attempt 1`,
+          normalizeIsoDate(stage.stage_date ?? null),
+          exemptionMinPercent,
+          exemptionValidAttempts,
+        ]
       );
     }
   });
-  tx();
 
   if (orderedStages.length === 0) return [];
   const stageIds = orderedStages.map((s) => s.id);
   const ph = stageIds.map(() => "?").join(",");
-  const rows = db
-    .prepare(
-      `SELECT aw.*, es.title AS stage_title
-       FROM attempt_windows aw
-       JOIN exam_stages es ON es.id = aw.stage_id
-       WHERE aw.stage_id IN (${ph})
-       ORDER BY es.order_index ASC, aw.order_index ASC`
-    )
-    .all(...stageIds) as AttemptWindow[];
-  return rows;
+  return db.query<AttemptWindow>(
+    `SELECT aw.*, es.title AS stage_title
+     FROM attempt_windows aw
+     JOIN exam_stages es ON es.id = aw.stage_id
+     WHERE aw.stage_id IN (${ph})
+     ORDER BY es.order_index ASC, aw.order_index ASC`,
+    stageIds
+  );
 }
 
 interface ParsedSectionBreakdownEntry {
@@ -1665,49 +1663,51 @@ function evaluateStageExemptions(params: {
  * Lists all attempt windows for a track and computes multi-attempt aggregation
  * ('latest', 'best_of', 'superscore') + paper exemption validity per stage.
  */
-export function listTrackAttemptWindows(
+export async function listTrackAttemptWindows(
   trackId: string,
   opts?: { autoSeed?: boolean },
-  dbOverride?: Database.Database
-): TrackAttemptWindowsPayload {
-  const db = dbOverride ?? getDb();
-  const track = db
-    .prepare("SELECT id FROM goal_tracks WHERE id = ?")
-    .get(trackId) as { id: string } | undefined;
+  dbOverride?: DbClient
+): Promise<TrackAttemptWindowsPayload> {
+  const db = dbOverride ?? (await getDbClient());
+  const track = await db.queryOne<{ id: string }>(
+    "SELECT id FROM goal_tracks WHERE id = ?",
+    [trackId]
+  );
   if (!track) {
     throw new PrepPlannerError("Goal track not found.", 404, "TRACK_NOT_FOUND");
   }
 
-  const stages = db
-    .prepare("SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC")
-    .all(trackId) as ExamStage[];
+  const stages = await db.query<ExamStage>(
+    "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
 
   if (opts?.autoSeed && stages.length > 0) {
-    seedDefaultAttemptWindows({ trackId, stages }, db);
+    await seedDefaultAttemptWindows({ trackId, stages }, db);
   }
 
   const stageIds = stages.map((s) => s.id);
   const windows: AttemptWindow[] =
     stageIds.length > 0
-      ? (db
-          .prepare(
-            `SELECT aw.*, es.title AS stage_title
-             FROM attempt_windows aw
-             JOIN exam_stages es ON es.id = aw.stage_id
-             WHERE aw.stage_id IN (${stageIds.map(() => "?").join(",")})
-             ORDER BY es.order_index ASC, aw.order_index ASC`
-          )
-          .all(...stageIds) as AttemptWindow[])
+      ? await db.query<AttemptWindow>(
+          `SELECT aw.*, es.title AS stage_title
+           FROM attempt_windows aw
+           JOIN exam_stages es ON es.id = aw.stage_id
+           WHERE aw.stage_id IN (${stageIds.map(() => "?").join(",")})
+           ORDER BY es.order_index ASC, aw.order_index ASC`,
+          stageIds
+        )
       : [];
 
-  const rawSections = db
-    .prepare("SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC")
-    .all(trackId) as Array<
+  const rawSections = await db.query<
     Omit<ExamSection, "is_optional" | "is_exempt"> & {
       is_optional: number;
       is_exempt: number;
     }
-  >;
+  >(
+    "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC",
+    [trackId]
+  );
   const sections: ExamSection[] = rawSections.map((s) => ({
     ...s,
     is_optional: Boolean(s.is_optional),
@@ -1715,15 +1715,15 @@ export function listTrackAttemptWindows(
   }));
   const knownSectionTitles = new Map(sections.map((s) => [s.id, s.title]));
 
-  const rawAttempts = db
-    .prepare(
-      `SELECT * FROM exam_mock_attempts
-       WHERE track_id = ?
-       ORDER BY created_at DESC, rowid DESC`
-    )
-    .all(trackId) as Array<
+  const tieBreaker = db.dialect === "sqlite" ? "rowid" : "id";
+  const rawAttempts = await db.query<
     Omit<ExamMockAttempt, "qualified"> & { qualified: number | null }
-  >;
+  >(
+    `SELECT * FROM exam_mock_attempts
+     WHERE track_id = ?
+     ORDER BY created_at DESC, ${tieBreaker} DESC`,
+    [trackId]
+  );
   const attempts: ExamMockAttempt[] = rawAttempts.map((a) => ({
     ...a,
     qualified: a.qualified === null ? null : Boolean(a.qualified),
@@ -1839,15 +1839,16 @@ function normalizeOptionalDateInput(
 /**
  * Inserts or updates an attempt_windows row and optionally syncs aggregation_rule across the stage.
  */
-export function upsertAttemptWindow(
+export async function upsertAttemptWindow(
   input: UpsertAttemptWindowInput,
-  dbOverride?: Database.Database
-): AttemptWindow {
-  const db = dbOverride ?? getDb();
+  dbOverride?: DbClient
+): Promise<AttemptWindow> {
+  const db = dbOverride ?? (await getDbClient());
 
-  const stage = db
-    .prepare("SELECT * FROM exam_stages WHERE id = ?")
-    .get(input.stageId) as ExamStage | undefined;
+  const stage = await db.queryOne<ExamStage>(
+    "SELECT * FROM exam_stages WHERE id = ?",
+    [input.stageId]
+  );
   if (!stage) {
     throw new PrepPlannerError("Exam stage not found.", 404, "STAGE_NOT_FOUND");
   }
@@ -1861,9 +1862,11 @@ export function upsertAttemptWindow(
 
   let existing: AttemptWindow | undefined;
   if (input.id) {
-    existing = db
-      .prepare("SELECT * FROM attempt_windows WHERE id = ?")
-      .get(input.id) as AttemptWindow | undefined;
+    existing =
+      (await db.queryOne<AttemptWindow>(
+        "SELECT * FROM attempt_windows WHERE id = ?",
+        [input.id]
+      )) ?? undefined;
     if (!existing) {
       throw new PrepPlannerError(
         "Attempt window not found.",
@@ -1871,9 +1874,10 @@ export function upsertAttemptWindow(
         "WINDOW_NOT_FOUND"
       );
     }
-    const existingStage = db
-      .prepare("SELECT track_id FROM exam_stages WHERE id = ?")
-      .get(existing.stage_id) as { track_id: string } | undefined;
+    const existingStage = await db.queryOne<{ track_id: string }>(
+      "SELECT track_id FROM exam_stages WHERE id = ?",
+      [existing.stage_id]
+    );
     if (input.trackId && existingStage?.track_id !== input.trackId) {
       throw new PrepPlannerError(
         "Attempt window does not belong to this track.",
@@ -1960,103 +1964,109 @@ export function upsertAttemptWindow(
 
   let windowId = existing?.id ?? newId();
 
-  const tx = db.transaction(() => {
+  await db.transaction(async (tx) => {
     if (existing) {
       const nextOrderIndex =
         typeof input.orderIndex === "number" && Number.isFinite(input.orderIndex)
           ? Math.floor(input.orderIndex)
           : existing.order_index;
 
-      db.prepare(
+      await tx.execute(
         `UPDATE attempt_windows
          SET stage_id = ?, label = ?, registration_start = ?, registration_end = ?,
              exam_date = ?, aggregation_rule = ?, exemption_min_percent = ?,
              exemption_valid_attempts = ?, order_index = ?
-         WHERE id = ?`
-      ).run(
-        stage.id,
-        label,
-        nextRegStart,
-        nextRegEnd,
-        nextExamDate,
-        aggregationRule,
-        nextExemptionMin,
-        nextValidAttempts,
-        nextOrderIndex,
-        existing.id
+         WHERE id = ?`,
+        [
+          stage.id,
+          label,
+          nextRegStart,
+          nextRegEnd,
+          nextExamDate,
+          aggregationRule,
+          nextExemptionMin,
+          nextValidAttempts,
+          nextOrderIndex,
+          existing.id,
+        ]
       );
       windowId = existing.id;
     } else {
-      const maxOrderRow = db
-        .prepare(
-          "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM attempt_windows WHERE stage_id = ?"
-        )
-        .get(stage.id) as { max_idx: number };
+      const maxOrderRow = await tx.queryOne<{ max_idx: number }>(
+        "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM attempt_windows WHERE stage_id = ?",
+        [stage.id]
+      );
       const orderIndex =
         typeof input.orderIndex === "number" && Number.isFinite(input.orderIndex)
           ? Math.floor(input.orderIndex)
-          : Number(maxOrderRow.max_idx) + 1;
+          : Number(maxOrderRow?.max_idx ?? -1) + 1;
 
-      db.prepare(
+      await tx.execute(
         `INSERT INTO attempt_windows (
           id, stage_id, label, registration_start, registration_end, exam_date,
           aggregation_rule, exemption_min_percent, exemption_valid_attempts, order_index
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        windowId,
-        stage.id,
-        label,
-        nextRegStart,
-        nextRegEnd,
-        nextExamDate,
-        aggregationRule,
-        nextExemptionMin,
-        nextValidAttempts,
-        orderIndex
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          windowId,
+          stage.id,
+          label,
+          nextRegStart,
+          nextRegEnd,
+          nextExamDate,
+          aggregationRule,
+          nextExemptionMin,
+          nextValidAttempts,
+          orderIndex,
+        ]
       );
     }
 
     if (input.applyRuleToStage && input.aggregationRule !== undefined) {
-      db.prepare(
-        "UPDATE attempt_windows SET aggregation_rule = ? WHERE stage_id = ?"
-      ).run(aggregationRule, stage.id);
+      await tx.execute(
+        "UPDATE attempt_windows SET aggregation_rule = ? WHERE stage_id = ?",
+        [aggregationRule, stage.id]
+      );
     }
 
-    db.prepare("UPDATE goal_tracks SET updated_at = ? WHERE id = ?").run(
+    await tx.execute("UPDATE goal_tracks SET updated_at = ? WHERE id = ?", [
       nowIso(),
-      stage.track_id
-    );
+      stage.track_id,
+    ]);
   });
-  tx();
 
-  const saved = db
-    .prepare(
-      `SELECT aw.*, es.title AS stage_title
-       FROM attempt_windows aw
-       JOIN exam_stages es ON es.id = aw.stage_id
-       WHERE aw.id = ?`
-    )
-    .get(windowId) as AttemptWindow;
+  const saved = await db.queryOne<AttemptWindow>(
+    `SELECT aw.*, es.title AS stage_title
+     FROM attempt_windows aw
+     JOIN exam_stages es ON es.id = aw.stage_id
+     WHERE aw.id = ?`,
+    [windowId]
+  );
+  if (!saved) {
+    throw new PrepPlannerError(
+      "Failed to retrieve saved attempt window.",
+      500,
+      "PERSISTENCE_ERROR"
+    );
+  }
   return saved;
 }
 
 /**
  * Deletes an attempt window owned by trackId.
  */
-export function deleteAttemptWindow(
+export async function deleteAttemptWindow(
   windowId: string,
   trackId: string,
-  dbOverride?: Database.Database
-): { deleted: boolean; windowId: string } {
-  const db = dbOverride ?? getDb();
-  const existing = db
-    .prepare(
-      `SELECT aw.id
-       FROM attempt_windows aw
-       JOIN exam_stages es ON es.id = aw.stage_id
-       WHERE aw.id = ? AND es.track_id = ?`
-    )
-    .get(windowId, trackId) as { id: string } | undefined;
+  dbOverride?: DbClient
+): Promise<{ deleted: boolean; windowId: string }> {
+  const db = dbOverride ?? (await getDbClient());
+  const existing = await db.queryOne<{ id: string }>(
+    `SELECT aw.id
+     FROM attempt_windows aw
+     JOIN exam_stages es ON es.id = aw.stage_id
+     WHERE aw.id = ? AND es.track_id = ?`,
+    [windowId, trackId]
+  );
 
   if (!existing) {
     throw new PrepPlannerError(
@@ -2066,8 +2076,8 @@ export function deleteAttemptWindow(
     );
   }
 
-  const res = db
-    .prepare("DELETE FROM attempt_windows WHERE id = ?")
-    .run(windowId);
+  const res = await db.execute("DELETE FROM attempt_windows WHERE id = ?", [
+    windowId,
+  ]);
   return { deleted: res.changes > 0, windowId };
 }

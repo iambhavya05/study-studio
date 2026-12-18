@@ -11,9 +11,9 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withUserScope(req, ({ scope }) => {
-      assertChunkOwnership(id, scope);
-      return NextResponse.json({ anomalies: listAnomaliesByChunk(id) });
+    return await withUserScope(req, async ({ scope }) => {
+      await assertChunkOwnership(id, scope);
+      return NextResponse.json({ anomalies: await listAnomaliesByChunk(id) });
     });
   } catch (err) {
     return errorResponse(err, 401);
@@ -27,7 +27,7 @@ export async function POST(
   try {
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
-      const chunk = assertChunkOwnership(id, scope);
+      const chunk = await assertChunkOwnership(id, scope);
       const body = (await req.json()) as {
         quoted_text?: string;
         user_note?: string;
@@ -41,7 +41,7 @@ export async function POST(
         );
       }
 
-      const anomaly = createAnomaly({
+      const anomaly = await createAnomaly({
         subject_id: chunk.subject_id,
         chunk_id: id,
         quoted_text: quotedText,

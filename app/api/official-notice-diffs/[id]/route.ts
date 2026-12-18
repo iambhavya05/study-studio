@@ -19,12 +19,12 @@ export async function PATCH(
     const { id } = await context.params;
     return await withUserScope(req, async ({ scope }) => {
       const effectiveUserId = scope ?? LOCAL_GUEST_USER_ID;
-      const existing = getOfficialNoticeDiffById(id);
+      const existing = await getOfficialNoticeDiffById(id);
       if (!existing) {
         throw new EntityNotFoundError("Official notice diff not found.");
       }
 
-      assertTrackOwnership(existing.track_id, effectiveUserId);
+      await assertTrackOwnership(existing.track_id, effectiveUserId);
 
       const body = (await req.json().catch(() => ({}))) as {
         action?: unknown;
@@ -36,7 +36,7 @@ export async function PATCH(
         );
       }
 
-      const result = resolveNoticeDiff({
+      const result = await resolveNoticeDiff({
         diffId: id,
         action: body.action,
         userId: effectiveUserId,

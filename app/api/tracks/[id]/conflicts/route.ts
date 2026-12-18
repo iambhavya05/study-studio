@@ -20,10 +20,10 @@ export async function GET(
   try {
     await connection();
     const { id } = await context.params;
-    return await withTrackAccess(req, id, () => {
+    return await withTrackAccess(req, id, async () => {
       const includeRaw = req.nextUrl.searchParams.get("includeResolved")?.trim();
       const includeResolved = includeRaw === "1" || includeRaw === "true";
-      const conflicts = listTrackSourceConflicts(id, includeResolved);
+      const conflicts = await listTrackSourceConflicts(id, includeResolved);
       return NextResponse.json({ conflicts });
     });
   } catch (err) {
@@ -63,7 +63,7 @@ export async function PATCH(
         );
       }
 
-      const result = resolveSyllabusSourceConflict({
+      const result = await resolveSyllabusSourceConflict({
         trackId: id,
         linkId,
         resolution,
@@ -76,7 +76,7 @@ export async function PATCH(
         );
       }
 
-      const conflicts = listTrackSourceConflicts(id, false);
+      const conflicts = await listTrackSourceConflicts(id, false);
       return NextResponse.json({ ...result, conflicts });
     });
   } catch (err) {

@@ -3,7 +3,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { hasConfiguredApiKey } from "@/lib/ai/provider";
-import { getDb, getSetting, newId, nowIso } from "@/lib/db";
+import { getSetting, newId, nowIso } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import { computeCutoffRoiSummary } from "@/lib/exam/cutoff-roi";
 import { proposeDynamicPivots } from "@/lib/exam/dynamic-pivot";
 import { evaluateCriticalRisks } from "@/lib/exam/effort-ledger";
@@ -21,7 +22,7 @@ import {
   type ErrorBucket,
 } from "@/types/study-studio-v6-7";
 
-const FAST_GEMINI_MODEL = "gemini-4-hydrogen";
+const FAST_GEMINI_MODEL = "gemini-helium";
 const REASONING_GEMINI_MODEL = "gemini-4-carbon";
 
 const VALID_SLUGS = new Set<CoachingSkillSlug>(COACHING_SKILL_SLUGS);
@@ -540,34 +541,34 @@ function safeParseStringArray(raw: string | null | undefined): string[] {
     : [];
 }
 
-function loadTrackOrThrow(trackId: string): GoalTrackRow {
+async function loadTrackOrThrow(trackId: string): Promise<GoalTrackRow> {
   const cleanId = (trackId || "").trim();
   if (!cleanId) {
     throw new CoachingSkillError("trackId is required.", 400, "MISSING_TRACK_ID");
   }
-  const db = getDb();
-  const track = db
-    .prepare("SELECT * FROM goal_tracks WHERE id = ? LIMIT 1")
-    .get(cleanId) as GoalTrackRow | undefined;
+  const db = await getDbClient();
+  const track = await db.queryOne<GoalTrackRow>(
+    "SELECT * FROM goal_tracks WHERE id = ? LIMIT 1",
+    [cleanId]
+  );
   if (!track) {
     throw new CoachingSkillError("Goal track not found.", 404, "TRACK_NOT_FOUND");
   }
   return track;
 }
 
-function getTrackSubjectIds(trackId: string): string[] {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT DISTINCT subject_id FROM (
+async function getTrackSubjectIds(trackId: string): Promise<string[]> {
+  const db = await getDbClient();
+  const rows = await db.query<{ subject_id: string }>(
+    `SELECT DISTINCT subject_id FROM (
         SELECT subject_id FROM track_subjects WHERE track_id = ?
         UNION
         SELECT subject_id FROM exam_sections WHERE track_id = ? AND subject_id IS NOT NULL
         UNION
         SELECT subject_id FROM syllabus_nodes WHERE track_id = ? AND subject_id IS NOT NULL
-      )`
-    )
-    .all(trackId, trackId, trackId) as Array<{ subject_id: string }>;
+      )`,
+    [trackId, trackId, trackId]
+  );
   return rows.map((r) => r.subject_id).filter(Boolean);
 }
 
@@ -587,11 +588,11 @@ function buildLeafNodes(allNodes: SyllabusNodeRow[]): {
   return { leafNodes: leafNodes.length > 0 ? leafNodes : allNodes, nodeById };
 }
 
-function runCutoffNavigatorDeterministic(
+async function runCutoffNavigatorDeterministic(
   track: GoalTrackRow,
   manifest: CoachingSkillManifest,
   overrides: Record<string, unknown>
-): { output: CoachingSkillOutput; snapshot: Record<string, unknown> } {
+): Promise<{ output: CoachingSkillOutput; snapshot: Record<string, unknown> }> {
   const focusStageId =
     typeof overrides.focusStageId === "string" && overrides.focusStageId.trim()
       ? overrides.focusStageId.trim()
@@ -601,11 +602,13 @@ function runCutoffNavigatorDeterministic(
       ? overrides.asOfDate.trim()
       : undefined;
 
-  const summary = computeCutoffRoiSummary(track.id, {
-    focusStageId,
-    asOfDate,
-  });
-  const risks = evaluateCriticalRisks(track.id, { asOfDate });
+  const [summary, risks] = await Promise.all([
+    computeCutoffRoiSummary(track.id, {
+      focusStageId,
+      asOfDate,
+    }),
+    evaluateCriticalRisks(track.id, { asOfDate }),
+  ]);
   const openRisks = risks.filter((r) => r.status === "open");
   const openRiskByNodeId = new Map<string, string[]>();
   for (const risk of openRisks) {
@@ -745,10 +748,10 @@ function runCutoffNavigatorDeterministic(
   };
 }
 
-function parseFairFactorsFromOverridesOrDb(
+async function parseFairFactorsFromOverridesOrDb(
   trackId: string,
   overrides: Record<string, unknown>
-): Partial<FairReviewFactors> {
+): Promise<Partial<FairReviewFactors>> {
   if (
     overrides.fairReviewFactors &&
     typeof overrides.fairReviewFactors === "object" &&
@@ -756,17 +759,16 @@ function parseFairFactorsFromOverridesOrDb(
   ) {
     return overrides.fairReviewFactors as Partial<FairReviewFactors>;
   }
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT orv.fair_review_factors_json
+  const db = await getDbClient();
+  const row = await db.queryOne<{ fair_review_factors_json: string }>(
+    `SELECT orv.fair_review_factors_json
        FROM objective_revisions orv
        JOIN objectives obj ON obj.id = orv.objective_id
        WHERE obj.track_id = ?
        ORDER BY orv.approved_at DESC
-       LIMIT 1`
-    )
-    .get(trackId) as { fair_review_factors_json: string } | undefined;
+       LIMIT 1`,
+    [trackId]
+  );
   return safeJsonParse<Partial<FairReviewFactors>>(
     row?.fair_review_factors_json,
     {}
@@ -781,18 +783,20 @@ function isFactorFlagged(val: unknown): boolean {
   return false;
 }
 
-function runDynamicPivotCoachDeterministic(
+async function runDynamicPivotCoachDeterministic(
   track: GoalTrackRow,
   manifest: CoachingSkillManifest,
   overrides: Record<string, unknown>
-): { output: CoachingSkillOutput; snapshot: Record<string, unknown> } {
+): Promise<{ output: CoachingSkillOutput; snapshot: Record<string, unknown> }> {
   const triggerReason =
     typeof overrides.triggerReason === "string" ? overrides.triggerReason : undefined;
   const asOfDate =
     typeof overrides.asOfDate === "string" ? overrides.asOfDate : undefined;
 
-  const bundle = proposeDynamicPivots(track.id, { triggerReason, asOfDate });
-  const fairFactors = parseFairFactorsFromOverridesOrDb(track.id, overrides);
+  const [bundle, fairFactors] = await Promise.all([
+    proposeDynamicPivots(track.id, { triggerReason, asOfDate }),
+    parseFairFactorsFromOverridesOrDb(track.id, overrides),
+  ]);
   const flaggedFactors = (
     [
       ["effort", "Effort & Consistency"],
@@ -925,35 +929,32 @@ function runDynamicPivotCoachDeterministic(
   };
 }
 
-function runPaperCraftStrategistDeterministic(
+async function runPaperCraftStrategistDeterministic(
   track: GoalTrackRow,
   manifest: CoachingSkillManifest
-): { output: CoachingSkillOutput; snapshot: Record<string, unknown> } {
-  const db = getDb();
-  const sessions = db
-    .prepare(
+): Promise<{ output: CoachingSkillOutput; snapshot: Record<string, unknown> }> {
+  const db = await getDbClient();
+  const [sessions, stages, sections] = await Promise.all([
+    db.query<PaperCraftRow>(
       `SELECT * FROM paper_craft_sessions
        WHERE track_id = ?
        ORDER BY created_at DESC, rowid DESC
-       LIMIT 5`
-    )
-    .all(track.id) as PaperCraftRow[];
-
-  const stages = db
-    .prepare(
+       LIMIT 5`,
+      [track.id]
+    ),
+    db.query<ExamStageRow>(
       `SELECT id, title, stage_kind, stage_date, duration_minutes, gate_rules_json, order_index
-       FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC`
-    )
-    .all(track.id) as ExamStageRow[];
-
-  const sections = db
-    .prepare(
+       FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC`,
+      [track.id]
+    ),
+    db.query<ExamSectionRow>(
       `SELECT id, stage_id, subject_id, title, modalities_json, question_count,
               marks_weight, section_duration_minutes, scoring_rules_json,
               is_optional, is_exempt, order_index
-       FROM exam_sections WHERE track_id = ? AND is_exempt = 0 ORDER BY order_index ASC`
-    )
-    .all(track.id) as ExamSectionRow[];
+       FROM exam_sections WHERE track_id = ? AND is_exempt = 0 ORDER BY order_index ASC`,
+      [track.id]
+    ),
+  ]);
 
   let correctMarks = 1;
   let wrongPenalty = 0.25;
@@ -1179,17 +1180,18 @@ function tokenizeKeywords(text: string): Set<string> {
   );
 }
 
-function runGrowingSyllabusCuratorDeterministic(
+async function runGrowingSyllabusCuratorDeterministic(
   track: GoalTrackRow,
   manifest: CoachingSkillManifest
-): { output: CoachingSkillOutput; snapshot: Record<string, unknown> } {
-  const db = getDb();
-  const subjectIds = getTrackSubjectIds(track.id);
-  const allNodes = db
-    .prepare(
-      `SELECT * FROM syllabus_nodes WHERE track_id = ? ORDER BY weight DESC, order_index ASC`
-    )
-    .all(track.id) as SyllabusNodeRow[];
+): Promise<{ output: CoachingSkillOutput; snapshot: Record<string, unknown> }> {
+  const db = await getDbClient();
+  const [subjectIds, allNodes] = await Promise.all([
+    getTrackSubjectIds(track.id),
+    db.query<SyllabusNodeRow>(
+      `SELECT * FROM syllabus_nodes WHERE track_id = ? ORDER BY weight DESC, order_index ASC`,
+      [track.id]
+    ),
+  ]);
   const { leafNodes } = buildLeafNodes(allNodes);
 
   let entries: CaEntryRow[] = [];
@@ -1197,8 +1199,8 @@ function runGrowingSyllabusCuratorDeterministic(
 
   if (subjectIds.length > 0) {
     const ph = subjectIds.map(() => "?").join(",");
-    entries = db
-      .prepare(
+    [entries, threads] = await Promise.all([
+      db.query<CaEntryRow>(
         `SELECT DISTINCT id, subject_id, issue_thread_id, event_date, publication_name,
                 headline, theme, summary_markdown, relevance, status
          FROM ca_entries
@@ -1209,23 +1211,21 @@ function runGrowingSyllabusCuratorDeterministic(
               WHERE sn.track_id = ? AND snl.link_type = 'ca_entry'
             )
          ORDER BY event_date DESC
-         LIMIT 60`
-      )
-      .all(...subjectIds, track.id) as CaEntryRow[];
-
-    threads = db
-      .prepare(
+         LIMIT 60`,
+        [...subjectIds, track.id]
+      ),
+      db.query<CaThreadRow>(
         `SELECT id, subject_id, title, theme, first_date, latest_date, entry_count
          FROM ca_issue_threads
          WHERE subject_id IN (${ph})
          ORDER BY latest_date DESC, entry_count DESC
-         LIMIT 20`
-      )
-      .all(...subjectIds) as CaThreadRow[];
+         LIMIT 20`,
+        subjectIds
+      ),
+    ]);
   } else {
-    entries = db
-      .prepare(
-        `SELECT DISTINCT ce.id, ce.subject_id, ce.issue_thread_id, ce.event_date,
+    entries = await db.query<CaEntryRow>(
+      `SELECT DISTINCT ce.id, ce.subject_id, ce.issue_thread_id, ce.event_date,
                 ce.publication_name, ce.headline, ce.theme, ce.summary_markdown,
                 ce.relevance, ce.status
          FROM ca_entries ce
@@ -1233,19 +1233,21 @@ function runGrowingSyllabusCuratorDeterministic(
          JOIN syllabus_nodes sn ON sn.id = snl.syllabus_node_id
          WHERE sn.track_id = ?
          ORDER BY ce.event_date DESC
-         LIMIT 60`
-      )
-      .all(track.id) as CaEntryRow[];
+         LIMIT 60`,
+      [track.id]
+    );
   }
 
-  const linkRows = db
-    .prepare(
-      `SELECT snl.syllabus_node_id, snl.target_id
+  const linkRows = await db.query<{
+    syllabus_node_id: string;
+    target_id: string;
+  }>(
+    `SELECT snl.syllabus_node_id, snl.target_id
        FROM syllabus_node_links snl
        JOIN syllabus_nodes sn ON sn.id = snl.syllabus_node_id
-       WHERE sn.track_id = ? AND snl.link_type = 'ca_entry'`
-    )
-    .all(track.id) as Array<{ syllabus_node_id: string; target_id: string }>;
+       WHERE sn.track_id = ? AND snl.link_type = 'ca_entry'`,
+    [track.id]
+  );
 
   const linkedNodeIdsByEntry = new Map<string, string[]>();
   const linkedNodeSet = new Set<string>();
@@ -1392,23 +1394,24 @@ function runGrowingSyllabusCuratorDeterministic(
   };
 }
 
-function runSpacedRevisionArchitectDeterministic(
+async function runSpacedRevisionArchitectDeterministic(
   track: GoalTrackRow,
   manifest: CoachingSkillManifest,
   overrides: Record<string, unknown>
-): { output: CoachingSkillOutput; snapshot: Record<string, unknown> } {
-  const db = getDb();
+): Promise<{ output: CoachingSkillOutput; snapshot: Record<string, unknown> }> {
+  const db = await getDbClient();
   const asOfDate =
     typeof overrides.asOfDate === "string" && overrides.asOfDate.trim()
       ? overrides.asOfDate.trim()
       : undefined;
 
-  const prep = getTrackPrepOverview(track.id, { asOfDate });
-  const allNodes = db
-    .prepare(
-      `SELECT * FROM syllabus_nodes WHERE track_id = ? ORDER BY weight DESC, order_index ASC`
-    )
-    .all(track.id) as SyllabusNodeRow[];
+  const [prep, allNodes] = await Promise.all([
+    getTrackPrepOverview(track.id, { asOfDate }),
+    db.query<SyllabusNodeRow>(
+      `SELECT * FROM syllabus_nodes WHERE track_id = ? ORDER BY weight DESC, order_index ASC`,
+      [track.id]
+    ),
+  ]);
   const { leafNodes } = buildLeafNodes(allNodes);
 
   const trackCfg = safeJsonParse<Record<string, unknown>>(track.config_json, {});
@@ -1427,37 +1430,36 @@ function runSpacedRevisionArchitectDeterministic(
           ? trackCfg.catalogSlug.trim()
           : "";
     if (slugCandidate) {
-      const ep = db
-        .prepare("SELECT id FROM exam_profiles WHERE slug = ? LIMIT 1")
-        .get(slugCandidate) as { id: string } | undefined;
+      const ep = await db.queryOne<{ id: string }>(
+        "SELECT id FROM exam_profiles WHERE slug = ? LIMIT 1",
+        [slugCandidate]
+      );
       if (ep) profileId = ep.id;
     }
   }
 
   let fsrsRows: FsrsJoinedRow[] = [];
   if (profileId) {
-    fsrsRows = db
-      .prepare(
-        `SELECT nmf.node_id, ln.title, nmf.state, nmf.stability, nmf.difficulty,
+    fsrsRows = await db.query<FsrsJoinedRow>(
+      `SELECT nmf.node_id, ln.title, nmf.state, nmf.stability, nmf.difficulty,
                 nmf.reps, nmf.lapses, nmf.last_review_at, nmf.next_review_at
          FROM node_mastery_fsrs nmf
          JOIN learning_nodes ln ON ln.id = nmf.node_id
          WHERE ln.exam_profile_id = ?
-         ORDER BY nmf.lapses DESC, nmf.next_review_at ASC`
-      )
-      .all(profileId) as FsrsJoinedRow[];
+         ORDER BY nmf.lapses DESC, nmf.next_review_at ASC`,
+      [profileId]
+    );
   }
 
-  const cadenceRows = db
-    .prepare(
-      `SELECT id, horizon, block_kind, effort_bucket, scheduled_date,
+  const cadenceRows = await db.query<CadenceBlockRow>(
+    `SELECT id, horizon, block_kind, effort_bucket, scheduled_date,
               planned_minutes, actual_minutes, syllabus_node_ids_json,
               status, yield_delta_json
        FROM cadence_blocks
        WHERE track_id = ?
-       ORDER BY scheduled_date ASC`
-    )
-    .all(track.id) as CadenceBlockRow[];
+       ORDER BY scheduled_date ASC`,
+    [track.id]
+  );
 
   const pendingRevisionBlocks = cadenceRows.filter(
     (b) =>
@@ -1597,14 +1599,14 @@ function runSpacedRevisionArchitectDeterministic(
   };
 }
 
-function runErrorAutopsyMentorDeterministic(
+async function runErrorAutopsyMentorDeterministic(
   track: GoalTrackRow,
   manifest: CoachingSkillManifest
-): { output: CoachingSkillOutput; snapshot: Record<string, unknown> } {
-  const db = getDb();
+): Promise<{ output: CoachingSkillOutput; snapshot: Record<string, unknown> }> {
+  const db = await getDbClient();
 
-  const actions = db
-    .prepare(
+  const [actions, latestPaperCraft, recentMocks] = await Promise.all([
+    db.query<CorrectiveActionRow>(
       `SELECT ca.*, sn.title AS node_title
        FROM corrective_actions ca
        LEFT JOIN syllabus_nodes sn ON sn.id = ca.syllabus_node_id
@@ -1615,34 +1617,31 @@ function runErrorAutopsyMentorDeterministic(
                   WHEN 'open' THEN 2
                   ELSE 3
                 END,
-                ca.created_at DESC`
-    )
-    .all(track.id) as CorrectiveActionRow[];
-
-  const nonClosedActions = actions.filter((a) => a.status !== "verified_closed");
-  const awaitingVerificationCount = actions.filter(
-    (a) => a.status === "awaiting_verification"
-  ).length;
-
-  const latestPaperCraft = db
-    .prepare(
+                ca.created_at DESC`,
+      [track.id]
+    ),
+    db.queryOne<PaperCraftRow>(
       `SELECT * FROM paper_craft_sessions
        WHERE track_id = ?
        ORDER BY created_at DESC, rowid DESC
-       LIMIT 1`
-    )
-    .get(track.id) as PaperCraftRow | undefined;
-
-  const recentMocks = db
-    .prepare(
+       LIMIT 1`,
+      [track.id]
+    ),
+    db.query<MockAttemptRow>(
       `SELECT id, stage_id, mode, raw_score, scaled_score, max_score,
               qualified, section_breakdown_json, duration_used_sec, created_at
        FROM exam_mock_attempts
        WHERE track_id = ?
        ORDER BY created_at DESC, rowid DESC
-       LIMIT 5`
-    )
-    .all(track.id) as MockAttemptRow[];
+       LIMIT 5`,
+      [track.id]
+    ),
+  ]);
+
+  const nonClosedActions = actions.filter((a) => a.status !== "verified_closed");
+  const awaitingVerificationCount = actions.filter(
+    (a) => a.status === "awaiting_verification"
+  ).length;
 
   interface ParsedErrorLog {
     sectionTitle?: string;
@@ -1698,32 +1697,31 @@ function runErrorAutopsyMentorDeterministic(
   let primaryNodeId = primaryAction?.syllabus_node_id ?? null;
 
   if (primaryNodeId) {
-    const chunkRow = db
-      .prepare(
-        `SELECT c.topic_title, c.chapter_title
+    const chunkRow = await db.queryOne<{
+      topic_title: string;
+      chapter_title: string;
+    }>(
+      `SELECT c.topic_title, c.chapter_title
          FROM syllabus_node_links snl
          JOIN chunks c ON c.id = snl.target_id
          WHERE snl.syllabus_node_id = ? AND snl.link_type = 'chunk'
          ORDER BY snl.relevance_score DESC
-         LIMIT 1`
-      )
-      .get(primaryNodeId) as
-      | { topic_title: string; chapter_title: string }
-      | undefined;
+         LIMIT 1`,
+      [primaryNodeId]
+    );
     if (chunkRow) {
       targetChunkLabel = `${targetChunkLabel} (${chunkRow.chapter_title} — ${chunkRow.topic_title})`;
     }
   } else if (mockErrorLogs[0]?.promptExcerpt || mockErrorLogs[0]?.sectionTitle) {
     targetChunkLabel = `${mockErrorLogs[0].sectionTitle ?? "Mock Section"}: ${mockErrorLogs[0].promptExcerpt || "Error Log Item"}`;
   } else {
-    const fallbackNode = db
-      .prepare(
-        `SELECT id, title FROM syllabus_nodes
+    const fallbackNode = await db.queryOne<{ id: string; title: string }>(
+      `SELECT id, title FROM syllabus_nodes
          WHERE track_id = ?
          ORDER BY maturity_level ASC, weight DESC
-         LIMIT 1`
-      )
-      .get(track.id) as { id: string; title: string } | undefined;
+         LIMIT 1`,
+      [track.id]
+    );
     if (fallbackNode) {
       primaryNodeId = fallbackNode.id;
       targetChunkLabel = fallbackNode.title;
@@ -1830,9 +1828,13 @@ async function maybeEnrichWithGemini(params: {
   baseline: CoachingSkillOutput;
   snapshot: Record<string, unknown>;
 }): Promise<CoachingSkillOutput> {
-  if (!hasConfiguredApiKey()) return params.baseline;
-  const geminiKey = (getSetting("gemini_api_key") || "").trim();
-  const activeProvider = (getSetting("ai_provider") || "gemini").trim();
+  if (!(await hasConfiguredApiKey())) return params.baseline;
+  const [rawGeminiKey, rawActiveProvider] = await Promise.all([
+    getSetting("gemini_api_key"),
+    getSetting("ai_provider"),
+  ]);
+  const geminiKey = (rawGeminiKey || "").trim();
+  const activeProvider = (rawActiveProvider || "gemini").trim();
   if (!geminiKey || activeProvider !== "gemini") return params.baseline;
 
   const targetModel =
@@ -2008,7 +2010,7 @@ export async function runCoachingSkill(params: {
     );
   }
 
-  const track = loadTrackOrThrow(params.trackId);
+  const track = await loadTrackOrThrow(params.trackId);
   const manifest = loadCoachingSkillManifest(params.slug);
   const overrides = params.contextOverrides ?? {};
 
@@ -2019,26 +2021,26 @@ export async function runCoachingSkill(params: {
 
   switch (params.slug) {
     case "cutoff-navigator":
-      deterministic = runCutoffNavigatorDeterministic(track, manifest, overrides);
+      deterministic = await runCutoffNavigatorDeterministic(track, manifest, overrides);
       break;
     case "dynamic-pivot-coach":
-      deterministic = runDynamicPivotCoachDeterministic(track, manifest, overrides);
+      deterministic = await runDynamicPivotCoachDeterministic(track, manifest, overrides);
       break;
     case "paper-craft-strategist":
-      deterministic = runPaperCraftStrategistDeterministic(track, manifest);
+      deterministic = await runPaperCraftStrategistDeterministic(track, manifest);
       break;
     case "growing-syllabus-curator":
-      deterministic = runGrowingSyllabusCuratorDeterministic(track, manifest);
+      deterministic = await runGrowingSyllabusCuratorDeterministic(track, manifest);
       break;
     case "spaced-revision-architect":
-      deterministic = runSpacedRevisionArchitectDeterministic(
+      deterministic = await runSpacedRevisionArchitectDeterministic(
         track,
         manifest,
         overrides
       );
       break;
     case "error-autopsy-mentor":
-      deterministic = runErrorAutopsyMentorDeterministic(track, manifest);
+      deterministic = await runErrorAutopsyMentorDeterministic(track, manifest);
       break;
   }
 
@@ -2052,7 +2054,7 @@ export async function runCoachingSkill(params: {
         })
       : deterministic.output;
 
-  const db = getDb();
+  const db = await getDbClient();
   const runId = newId();
   const triggerEvent =
     typeof params.triggerEvent === "string" && params.triggerEvent.trim()
@@ -2062,20 +2064,21 @@ export async function runCoachingSkill(params: {
   const outputJson = JSON.stringify(finalOutput);
   const createdAt = nowIso();
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO coaching_skill_runs (
       id, track_id, skill_slug, trigger_event, input_snapshot_json,
       output_json, model_used, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    runId,
-    track.id,
-    params.slug,
-    triggerEvent,
-    inputSnapshotJson,
-    outputJson,
-    finalOutput.modelUsed,
-    createdAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      runId,
+      track.id,
+      params.slug,
+      triggerEvent,
+      inputSnapshotJson,
+      outputJson,
+      finalOutput.modelUsed,
+      createdAt,
+    ]
   );
 
   return {
@@ -2123,15 +2126,15 @@ function hydrateSkillRunRow(row: RawSkillRunRow): CoachingSkillRunRecord {
   };
 }
 
-export function listCoachingSkillRuns(
+export async function listCoachingSkillRuns(
   trackId: string,
   opts?: { slug?: CoachingSkillSlug; limit?: number }
-): {
+): Promise<{
   manifests: CoachingSkillManifest[];
   latestBySlug: Partial<Record<CoachingSkillSlug, CoachingSkillRunRecord>>;
   recentRuns: CoachingSkillRunRecord[];
-} {
-  const track = loadTrackOrThrow(trackId);
+}> {
+  const track = await loadTrackOrThrow(trackId);
   if (opts?.slug !== undefined && !isCoachingSkillSlug(opts.slug)) {
     throw new CoachingSkillError(
       `Invalid coaching skill slug "${String(opts.slug)}".`,
@@ -2145,36 +2148,30 @@ export function listCoachingSkillRuns(
       ? Math.min(100, Math.max(1, Math.round(opts.limit)))
       : 30;
 
-  const db = getDb();
-  const rows = (
-    opts?.slug
-      ? db
-          .prepare(
-            `SELECT * FROM coaching_skill_runs
+  const db = await getDbClient();
+  const rows = opts?.slug
+    ? await db.query<RawSkillRunRow>(
+        `SELECT * FROM coaching_skill_runs
              WHERE track_id = ? AND skill_slug = ?
              ORDER BY created_at DESC, rowid DESC
-             LIMIT ?`
-          )
-          .all(track.id, opts.slug, limit)
-      : db
-          .prepare(
-            `SELECT * FROM coaching_skill_runs
+             LIMIT ?`,
+        [track.id, opts.slug, limit]
+      )
+    : await db.query<RawSkillRunRow>(
+        `SELECT * FROM coaching_skill_runs
              WHERE track_id = ?
              ORDER BY created_at DESC, rowid DESC
-             LIMIT ?`
-          )
-          .all(track.id, limit)
-  ) as RawSkillRunRow[];
+             LIMIT ?`,
+        [track.id, limit]
+      );
 
   const recentRuns = rows.map(hydrateSkillRunRow);
 
   // Also ensure latestBySlug captures the newest run per slug even if limit < total runs
-  const latestRows = (
-    opts?.slug
-      ? rows.slice(0, 1)
-      : (db
-          .prepare(
-            `SELECT r.*
+  const latestRows = opts?.slug
+    ? rows.slice(0, 1)
+    : await db.query<RawSkillRunRow>(
+        `SELECT r.*
              FROM coaching_skill_runs r
              WHERE r.track_id = ?
                AND r.rowid = (
@@ -2184,10 +2181,9 @@ export function listCoachingSkillRuns(
                  ORDER BY r2.created_at DESC, r2.rowid DESC
                  LIMIT 1
                )
-             ORDER BY r.created_at DESC, r.rowid DESC`
-          )
-          .all(track.id) as RawSkillRunRow[])
-  );
+             ORDER BY r.created_at DESC, r.rowid DESC`,
+        [track.id]
+      );
 
   const latestBySlug: Partial<Record<CoachingSkillSlug, CoachingSkillRunRecord>> = {};
   for (const row of latestRows) {

@@ -231,7 +231,7 @@ export async function evaluateTeachToMasterSession(
 
   let evaluation: TeachToMasterEvaluation | null = null;
 
-  if (hasConfiguredApiKey() && userTurns.length > 0) {
+  if ((await hasConfiguredApiKey()) && userTurns.length > 0) {
     try {
       const transcript = turns
         .map((t, idx) => {

@@ -18,7 +18,7 @@ export async function GET(
   try {
     await connection();
     const { id: subjectId } = await context.params;
-    return await withSubjectAccess(req, subjectId, ({ scope }) => {
+    return await withSubjectAccess(req, subjectId, async ({ scope }) => {
       const effectiveUserId = scope ?? LOCAL_GUEST_USER_ID;
       const search = req.nextUrl.searchParams;
       const date = search.get("date")?.trim() || undefined;
@@ -62,7 +62,7 @@ export async function GET(
         status = rawStatus;
       }
 
-      const entries = listCaEntries(subjectId, {
+      const entries = await listCaEntries(subjectId, {
         date,
         dateFrom,
         dateTo,
@@ -76,7 +76,7 @@ export async function GET(
         userId: effectiveUserId,
       });
 
-      const allSources = listCaSources(subjectId, effectiveUserId);
+      const allSources = await listCaSources(subjectId, effectiveUserId);
       const entrySourceIds = new Set(entries.map((e) => e.ca_source_id));
       const sources = date
         ? allSources.filter(

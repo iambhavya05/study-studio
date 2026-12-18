@@ -1,19 +1,28 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import {
   AlertTriangle,
+  ArrowLeft,
   Award,
   BookOpen,
   Camera,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   FileText,
   Flag,
   HelpCircle,
   History,
+  LayoutGrid,
   Loader2,
+  Maximize2,
+  Minimize2,
+  PanelLeftOpen,
+  PanelRightClose,
   PenTool,
   Play,
   RotateCcw,
@@ -21,6 +30,7 @@ import {
   Send,
   Settings2,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
@@ -50,6 +60,21 @@ export interface NlsatMockRunnerProps {
   subjectId?: string;
   onAttemptCompleted?: () => void;
   onOpenSettings?: () => void;
+  linkedTracks?: Array<{
+    id: string;
+    track_type?: string;
+    title: string;
+    role_label?: string;
+  }>;
+  onBackToReader?: () => void;
+  onOpenBlueprintSetup?: () => void;
+  paletteOpen?: boolean;
+  onPaletteOpenChange?: (open: boolean) => void;
+  focusMode?: boolean;
+  onToggleFocusMode?: () => void;
+  onMockRunningChange?: (running: boolean) => void;
+  sidebarOpen?: boolean;
+  onToggleSidebar?: () => void;
 }
 
 type MockMode = "part_a" | "part_b" | "full";
@@ -344,6 +369,16 @@ export function NlsatMockRunner({
   subjectId,
   onAttemptCompleted,
   onOpenSettings,
+  linkedTracks,
+  onBackToReader,
+  onOpenBlueprintSetup,
+  paletteOpen,
+  onPaletteOpenChange,
+  focusMode,
+  onToggleFocusMode,
+  onMockRunningChange,
+  sidebarOpen,
+  onToggleSidebar,
 }: NlsatMockRunnerProps) {
   const config = useMemo(() => resolveConfig(profile), [profile]);
   const partASections = useMemo(
@@ -370,6 +405,89 @@ export function NlsatMockRunner({
   const [serverTemplates, setServerTemplates] = useState<
     SubjectiveTemplateDefault[]
   >(config.subjective_templates ?? []);
+
+  // Toolbar popover & collapsible palette state
+  const [internalPaletteOpen, setInternalPaletteOpen] = useState(true);
+  const isPaletteOpen =
+    paletteOpen !== undefined ? paletteOpen : internalPaletteOpen;
+  const setPaletteOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved = typeof next === "function" ? next(isPaletteOpen) : next;
+      if (paletteOpen === undefined) {
+        setInternalPaletteOpen(resolved);
+      }
+      onPaletteOpenChange?.(resolved);
+    },
+    [isPaletteOpen, onPaletteOpenChange, paletteOpen]
+  );
+
+  const [scoringOpen, setScoringOpen] = useState(false);
+  const [sessionOpen, setSessionOpen] = useState(false);
+  const scoringContainerRef = useRef<HTMLDivElement | null>(null);
+  const scoringTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const sessionContainerRef = useRef<HTMLDivElement | null>(null);
+  const sessionTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const scoringPanelId = useId();
+  const sessionPanelId = useId();
+  const paletteAsideId = useId();
+
+  const onMockRunningChangeRef = useRef(onMockRunningChange);
+  useEffect(() => {
+    onMockRunningChangeRef.current = onMockRunningChange;
+  }, [onMockRunningChange]);
+
+  useEffect(() => {
+    onMockRunningChangeRef.current?.(phase === "part_a" || phase === "part_b");
+  }, [phase]);
+
+  useEffect(() => {
+    return () => {
+      onMockRunningChangeRef.current?.(false);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!scoringOpen && !sessionOpen) return;
+
+    function handlePointerDown(event: PointerEvent) {
+      const target = event.target as Node | null;
+      if (
+        scoringOpen &&
+        scoringContainerRef.current &&
+        target &&
+        !scoringContainerRef.current.contains(target)
+      ) {
+        setScoringOpen(false);
+      }
+      if (
+        sessionOpen &&
+        sessionContainerRef.current &&
+        target &&
+        !sessionContainerRef.current.contains(target)
+      ) {
+        setSessionOpen(false);
+      }
+    }
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      if (scoringOpen) {
+        setScoringOpen(false);
+        scoringTriggerRef.current?.focus();
+      }
+      if (sessionOpen) {
+        setSessionOpen(false);
+        sessionTriggerRef.current?.focus();
+      }
+    }
+
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [scoringOpen, sessionOpen]);
 
   // Part A session state
   const [partAQuestions, setPartAQuestions] = useState<GeneratedPartAQuestion[]>(
@@ -1065,83 +1183,676 @@ export function NlsatMockRunner({
     (q) => selectedAnswers[q.id] !== undefined && selectedAnswers[q.id] !== null
   ).length;
   const flaggedCount = partAQuestions.filter((q) => flaggedMap[q.id]).length;
+  const blankCount = partAQuestions.length - answeredCount;
 
-  return (
-    <div className="space-y-5 bg-[#faf8f5] p-4 sm:p-6 text-[#1c1917]">
-      {/* Top Simulator Header */}
-      <header className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#e5dfd5] bg-white px-5 py-4 shadow-2xs">
-        <div>
-          <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-[#9a3412]">
-            <Award className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{profile.name} Simulator</span>
-            <span className="rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-2 py-0.5 text-[10px] text-[#57534e]">
-              +{config.correct_marks} / -{config.wrong_penalty} wrong / -
-              {config.unanswered_penalty} blank
-            </span>
-          </div>
-          <h1 className="mt-0.5 font-serif text-xl font-semibold text-[#1c1917]">
-            {phase === "setup"
-              ? "Configure Exam Mock Session"
-              : phase === "part_a"
-                ? "Part A — Objective MCQ Assessment"
-                : phase === "part_a_results"
-                  ? "Part A — Penalty Impact & Misconception Report"
-                  : phase === "part_b"
-                    ? "Part B — Subjective Legal Reasoning & Essay"
-                    : "Part B — Rubric Grading & Model Comparison"}
-          </h1>
+  const phaseTitle =
+    phase === "setup"
+      ? "Configure Mock"
+      : phase === "part_a"
+        ? "Part A — Objective MCQ"
+        : phase === "part_a_results"
+          ? "Part A — Results"
+          : phase === "part_b"
+            ? "Part B — Subjective"
+            : "Part B — Results";
+
+  function handleSwitchToPartA() {
+    if (phase === "setup") {
+      setMode("part_a");
+      return;
+    }
+    if (partAQuestions.length === 0) return;
+    if (phase !== "part_a" && !partASummary) {
+      questionEnterTimestampRef.current = Date.now();
+    }
+    setPhase(partASummary ? "part_a_results" : "part_a");
+    setScoringOpen(false);
+  }
+
+  function handleSwitchToPartB() {
+    if (phase === "setup") {
+      setMode("part_b");
+      return;
+    }
+    if (phase === "part_a") {
+      flushActiveQuestionTime(partAQuestions[activeQIndex]?.id);
+    }
+    if (partBPrompts.length === 0) {
+      const templatesForFallback =
+        serverTemplates.length > 0
+          ? serverTemplates
+          : config.subjective_templates ?? [];
+      const fallbackPrompts = buildFallbackPartBPrompts(
+        templatesForFallback,
+        questionLength <= 5
+      );
+      setPartBPrompts(fallbackPrompts);
+      if (fallbackPrompts.length > 0) {
+        setPartBDrafts((prev) => {
+          const next = { ...prev };
+          for (const pb of fallbackPrompts) {
+            if (!next[pb.question_id]) {
+              next[pb.question_id] = {
+                answerText: "",
+                imageBase64: null,
+                imageMimeType: null,
+                imagePreviewUrl: null,
+                fileName: null,
+              };
+            }
+          }
+          return next;
+        });
+      }
+      if (partBRemainingSeconds <= 0) {
+        const partBDuration = Math.max(
+          15 * 60,
+          (config.duration_minutes
+            ? Math.round(config.duration_minutes * 0.5)
+            : 75) * 60
+        );
+        setPartBRemainingSeconds(partBDuration);
+      }
+    }
+    setPhase(partBResults.length > 0 ? "part_b_results" : "part_b");
+    setScoringOpen(false);
+  }
+
+  const cbtQuestionHeader = activeQuestion ? (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5dfd5] pb-2.5">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="font-mono text-xs font-semibold text-[#1c1917]">
+          Question {activeQIndex + 1} of {partAQuestions.length}
+        </span>
+        <span className="rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-2 py-0.5 text-[11px] font-medium text-[#57534e]">
+          {activeQuestion.section_label}
+        </span>
+        <span
+          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+            ORIGIN_BADGE_META[activeQuestion.question_origin].className
+          }`}
+        >
+          {ORIGIN_BADGE_META[activeQuestion.question_origin].label}
+        </span>
+        {activeQuestion.verification_status !== "unverified" && (
+          <span className="inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10px] font-medium text-[#0f766e]">
+            <ShieldCheck className="h-3 w-3" />
+            {activeQuestion.verification_status === "human_verified"
+              ? "Human-Verified"
+              : "2-Pass AI Verified"}
+          </span>
+        )}
+      </div>
+
+      <button
+        type="button"
+        onClick={() =>
+          setFlaggedMap((prev) => ({
+            ...prev,
+            [activeQuestion.id]: !prev[activeQuestion.id],
+          }))
+        }
+        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium ${
+          flaggedMap[activeQuestion.id]
+            ? "border-amber-400 bg-amber-50 text-[#9a3412]"
+            : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e]"
+        }`}
+      >
+        <Flag className="h-3.5 w-3.5" />
+        {flaggedMap[activeQuestion.id] ? "Flagged" : "Flag"}
+      </button>
+    </div>
+  ) : null;
+
+  const cbtPassageBlock =
+    activeQuestion && activeQuestion.passage ? (
+      <div className="rounded-xl border border-[#e5dfd5] bg-[#faf8f5] p-3 sm:p-3.5 text-[15px] leading-[1.65] [&_.editorial-prose]:text-[15px]! [&_.editorial-prose]:leading-[1.65]!">
+        <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#57534e]">
+          Reading / Case Passage
+        </p>
+        <MarkdownView content={activeQuestion.passage} variant="editorial" />
+      </div>
+    ) : null;
+
+  const cbtQuestionInteractionBody = activeQuestion ? (
+    <>
+      <div className="text-[15px] font-medium leading-relaxed text-[#1c1917]">
+        <MarkdownView content={activeQuestion.question_stem} variant="companion" />
+      </div>
+
+      <div className="space-y-1.5">
+        {activeQuestion.options.map((opt, optIdx) => {
+          const selected = selectedAnswers[activeQuestion.id] === optIdx;
+          return (
+            <button
+              key={optIdx}
+              type="button"
+              onClick={() =>
+                setSelectedAnswers((prev) => ({
+                  ...prev,
+                  [activeQuestion.id]: optIdx,
+                }))
+              }
+              className={`flex w-full items-start gap-2.5 rounded-xl border p-2.5 text-left text-sm transition-colors ${
+                selected
+                  ? "border-[#0f766e] bg-teal-50/70 font-medium text-[#1c1917]"
+                  : "border-[#e5dfd5] bg-white text-[#1c1917] hover:bg-[#faf8f5]"
+              }`}
+            >
+              <span
+                className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border font-mono text-xs font-semibold ${
+                  selected
+                    ? "border-[#0f766e] bg-[#0f766e] text-white"
+                    : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e]"
+                }`}
+              >
+                {String.fromCharCode(65 + optIdx)}
+              </span>
+              <span className="flex-1 pt-0.5">{opt}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* 1-Tap Confidence Selector */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#e5dfd5] pt-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-xs font-semibold text-[#57534e]">
+            Confidence:
+          </span>
+          {CONFIDENCE_OPTIONS.map((c) => {
+            const active = confidenceMap[activeQuestion.id] === c.value;
+            return (
+              <button
+                key={c.value}
+                type="button"
+                onClick={() =>
+                  setConfidenceMap((prev) => ({
+                    ...prev,
+                    [activeQuestion.id]: c.value,
+                  }))
+                }
+                className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold transition-colors ${
+                  active
+                    ? c.activeClass
+                    : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+                }`}
+              >
+                {c.label}
+              </button>
+            );
+          })}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {phase === "part_a" && (
-            <div className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 font-mono text-sm font-semibold text-[#9a3412]">
-              <Clock className="h-4 w-4" aria-hidden="true" />
-              {formatClock(remainingSeconds)}
-            </div>
-          )}
-          {phase === "part_b" && (
-            <div className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 font-mono text-sm font-semibold text-[#9a3412]">
-              <Clock className="h-4 w-4" aria-hidden="true" />
-              {formatClock(partBRemainingSeconds)}
-            </div>
-          )}
-          {phase !== "setup" && (
+        <button
+          type="button"
+          onClick={() =>
+            setSelectedAnswers((prev) => ({
+              ...prev,
+              [activeQuestion.id]: null,
+            }))
+          }
+          className="text-xs font-medium text-[#57534e] underline-offset-2 hover:text-[#9a3412] hover:underline"
+        >
+          Clear Response
+        </button>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#e5dfd5] pt-2.5">
+        <button
+          type="button"
+          disabled={activeQIndex === 0}
+          onClick={() => jumpToQuestion(activeQIndex - 1)}
+          className="rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-3.5 py-1.5 text-xs font-semibold text-[#1c1917] disabled:opacity-40"
+        >
+          Previous
+        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={activeQIndex >= partAQuestions.length - 1}
+            onClick={() => jumpToQuestion(activeQIndex + 1)}
+            className="rounded-lg bg-[#1c1917] px-3.5 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
+          >
+            Save &amp; Next
+          </button>
+          {!isPaletteOpen && (
             <button
               type="button"
-              onClick={() => setPhase("setup")}
-              className="inline-flex items-center gap-1 rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-3 py-1.5 text-xs font-medium text-[#57534e] hover:text-[#1c1917]"
+              disabled={loading}
+              onClick={handleSubmitPartA}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#9a3412] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#7c2d12] disabled:opacity-60"
             >
-              <RotateCcw className="h-3.5 w-3.5" />
-              New Session
+              {loading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              <span>Submit Part A</span>
             </button>
           )}
-          {onOpenSettings && (
+        </div>
+      </div>
+    </>
+  ) : null;
+
+  return (
+    <div className="bg-[#faf8f5] text-[#1c1917]">
+      {/* Single-line Merged Simulator Toolbar */}
+      <header className="flex h-10 max-h-[44px] items-center justify-between gap-2 border-b border-[#e5dfd5] bg-white px-3 sm:px-4">
+        {/* Left */}
+        <div className="flex min-w-0 items-center gap-2">
+          {sidebarOpen === false && onToggleSidebar && (
             <button
               type="button"
-              onClick={onOpenSettings}
-              className="inline-flex items-center gap-1 rounded-lg border border-[#e5dfd5] bg-white px-3 py-1.5 text-xs font-medium text-[#57534e] hover:text-[#1c1917]"
+              onClick={onToggleSidebar}
+              aria-label="Expand outline sidebar"
+              title="Expand outline sidebar"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] transition-colors hover:bg-[#f3efe9] hover:text-[#1c1917]"
             >
-              <Settings2 className="h-3.5 w-3.5" />
-              Templates
+              <PanelLeftOpen className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          )}
+
+          {linkedTracks && linkedTracks.length > 0 ? (
+            <Link
+              href={`/tracks/${linkedTracks[0].id}`}
+              title={`Back to ${linkedTracks[0].title}`}
+              className="inline-flex h-7 max-w-[160px] shrink-0 items-center gap-1 rounded-full border border-[#d6cbbd] bg-[#faf8f5] px-2.5 text-[11px] font-medium text-[#1c1917] whitespace-nowrap transition-colors hover:bg-[#f3efe9]"
+            >
+              <ArrowLeft
+                className="h-3 w-3 shrink-0 text-[#9a3412]"
+                aria-hidden="true"
+              />
+              <span className="truncate">{linkedTracks[0].title}</span>
+            </Link>
+          ) : onBackToReader ? (
+            <button
+              type="button"
+              onClick={onBackToReader}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-[#d6cbbd] bg-[#faf8f5] px-2.5 text-[11px] font-medium text-[#1c1917] whitespace-nowrap transition-colors hover:bg-[#f3efe9]"
+            >
+              <ArrowLeft
+                className="h-3 w-3 shrink-0 text-[#9a3412]"
+                aria-hidden="true"
+              />
+              <span>Reader</span>
+            </button>
+          ) : null}
+
+          <h1 className="min-w-0 truncate font-serif text-sm font-semibold text-[#1c1917]">
+            {phaseTitle}
+          </h1>
+
+          {/* Tappable Scoring Pill + Popover */}
+          <div ref={scoringContainerRef} className="relative shrink-0">
+            <button
+              ref={scoringTriggerRef}
+              type="button"
+              aria-expanded={scoringOpen}
+              aria-controls={scoringPanelId}
+              onClick={() => {
+                setSessionOpen(false);
+                setScoringOpen((prev) => !prev);
+              }}
+              className={`inline-flex h-7 items-center gap-1 rounded-full border px-2.5 font-mono text-[11px] font-medium whitespace-nowrap transition-colors ${
+                scoringOpen
+                  ? "border-[#9a3412]/50 bg-[#fff7ed] text-[#9a3412]"
+                  : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:border-[#d6cbbd] hover:text-[#1c1917]"
+              }`}
+            >
+              <span>
+                +{config.correct_marks} / -{config.wrong_penalty} / -
+                {config.unanswered_penalty}
+              </span>
+              {scoringOpen ? (
+                <ChevronUp className="h-3 w-3 shrink-0" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+              )}
+            </button>
+
+            <div
+              id={scoringPanelId}
+              aria-hidden={!scoringOpen}
+              inert={!scoringOpen ? true : undefined}
+              className={`absolute left-0 top-full z-40 mt-1 w-80 max-w-[calc(100vw-1.5rem)] rounded-xl border border-[#e5dfd5] bg-white p-3 shadow-lg transition-all duration-150 ease-out motion-reduce:transition-none ${
+                scoringOpen
+                  ? "pointer-events-auto visible translate-y-0 opacity-100"
+                  : "pointer-events-none invisible -translate-y-1 opacity-0"
+              }`}
+            >
+              <div className="space-y-2.5">
+                <div className="border-b border-[#e5dfd5] pb-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-[#1c1917]">
+                    <Award
+                      className="h-3.5 w-3.5 shrink-0 text-[#9a3412]"
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">{profile.name}</span>
+                  </div>
+                  <div className="mt-0.5 font-mono text-[11px] text-[#57534e]">
+                    {config.total_marks} marks · {config.duration_minutes} min
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[#57534e]">
+                    Marking Breakdown
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5 text-center font-mono text-[11px]">
+                    <div className="rounded-lg border border-teal-200 bg-teal-50/70 px-2 py-1">
+                      <div className="text-[10px] font-sans text-[#57534e]">
+                        Correct
+                      </div>
+                      <div className="font-semibold text-[#0f766e]">
+                        +{config.correct_marks}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-rose-200 bg-rose-50/70 px-2 py-1">
+                      <div className="text-[10px] font-sans text-[#57534e]">
+                        Wrong
+                      </div>
+                      <div className="font-semibold text-rose-700">
+                        -{config.wrong_penalty}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-2 py-1">
+                      <div className="text-[10px] font-sans text-[#57534e]">
+                        Blank
+                      </div>
+                      <div className="font-semibold text-[#9a3412]">
+                        -{config.unanswered_penalty}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[#57534e]">
+                    Part Switcher
+                  </div>
+                  <div
+                    className={`grid gap-1 ${
+                      phase === "setup" ? "grid-cols-3" : "grid-cols-2"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      disabled={phase !== "setup" && partAQuestions.length === 0}
+                      title={
+                        phase !== "setup" && partAQuestions.length === 0
+                          ? "No Part A questions in this session"
+                          : "Switch to Part A"
+                      }
+                      onClick={handleSwitchToPartA}
+                      className={`rounded-lg border px-2 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                        (phase === "setup" && mode === "part_a") ||
+                        phase === "part_a" ||
+                        phase === "part_a_results"
+                          ? "border-[#9a3412] bg-[#fff7ed] text-[#9a3412]"
+                          : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+                      }`}
+                    >
+                      Part A
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSwitchToPartB}
+                      className={`rounded-lg border px-2 py-1 text-xs font-medium transition-colors ${
+                        (phase === "setup" && mode === "part_b") ||
+                        phase === "part_b" ||
+                        phase === "part_b_results"
+                          ? "border-[#9a3412] bg-[#fff7ed] text-[#9a3412]"
+                          : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+                      }`}
+                    >
+                      Part B
+                    </button>
+                    {phase === "setup" && (
+                      <button
+                        type="button"
+                        onClick={() => setMode("full")}
+                        className={`rounded-lg border px-2 py-1 text-xs font-medium transition-colors ${
+                          mode === "full"
+                            ? "border-[#9a3412] bg-[#fff7ed] text-[#9a3412]"
+                            : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+                        }`}
+                      >
+                        Full
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {phase === "part_a" && (
+                  <div>
+                    <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[#57534e]">
+                      Delivery View
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setDeliveryView("cbt")}
+                        className={`rounded-lg border px-2 py-1 text-xs font-medium transition-colors ${
+                          deliveryView === "cbt"
+                            ? "border-[#0f766e] bg-teal-50/80 text-[#0f766e]"
+                            : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+                        }`}
+                      >
+                        CBT
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeliveryView("pen_paper")}
+                        className={`rounded-lg border px-2 py-1 text-xs font-medium transition-colors ${
+                          deliveryView === "pen_paper"
+                            ? "border-[#0f766e] bg-teal-50/80 text-[#0f766e]"
+                            : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+                        }`}
+                      >
+                        Booklet
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Right */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {phase === "part_a" && (
+            <div
+              aria-label={`Part A time remaining ${formatClock(remainingSeconds)}`}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2 font-mono text-xs font-semibold text-[#9a3412] whitespace-nowrap"
+            >
+              <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{formatClock(remainingSeconds)}</span>
+            </div>
+          )}
+
+          {phase === "part_b" && (
+            <div
+              aria-label={`Part B time remaining ${formatClock(partBRemainingSeconds)}`}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 font-mono text-xs font-semibold text-[#9a3412] whitespace-nowrap"
+            >
+              <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{formatClock(partBRemainingSeconds)}</span>
+            </div>
+          )}
+
+          {phase === "part_a" && partAQuestions.length > 0 && (
+            <button
+              type="button"
+              aria-expanded={isPaletteOpen}
+              aria-controls={paletteAsideId}
+              onClick={() => setPaletteOpen((prev) => !prev)}
+              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium whitespace-nowrap transition-colors ${
+                isPaletteOpen
+                  ? "border-[#0f766e]/40 bg-teal-50/70 text-[#0f766e]"
+                  : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+              }`}
+            >
+              <LayoutGrid className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                Palette {answeredCount}/{partAQuestions.length}
+              </span>
+              {isPaletteOpen ? (
+                <ChevronUp className="h-3 w-3 shrink-0" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+              )}
+            </button>
+          )}
+
+          {/* Session Menu Popover */}
+          <div ref={sessionContainerRef} className="relative">
+            <button
+              ref={sessionTriggerRef}
+              type="button"
+              aria-expanded={sessionOpen}
+              aria-controls={sessionPanelId}
+              onClick={() => {
+                setScoringOpen(false);
+                setSessionOpen((prev) => !prev);
+              }}
+              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium whitespace-nowrap transition-colors ${
+                sessionOpen
+                  ? "border-[#9a3412]/50 bg-[#fff7ed] text-[#9a3412]"
+                  : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+              }`}
+            >
+              <span>Session</span>
+              {sessionOpen ? (
+                <ChevronUp className="h-3 w-3 shrink-0" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+              )}
+            </button>
+
+            <div
+              id={sessionPanelId}
+              aria-hidden={!sessionOpen}
+              inert={!sessionOpen ? true : undefined}
+              className={`absolute right-0 top-full z-40 mt-1 w-52 max-w-[calc(100vw-1.5rem)] rounded-xl border border-[#e5dfd5] bg-white p-1.5 shadow-lg transition-all duration-150 ease-out motion-reduce:transition-none ${
+                sessionOpen
+                  ? "pointer-events-auto visible translate-y-0 opacity-100"
+                  : "pointer-events-none invisible -translate-y-1 opacity-0"
+              }`}
+            >
+              <div className="flex flex-col gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (phase === "part_a") {
+                      flushActiveQuestionTime(partAQuestions[activeQIndex]?.id);
+                    }
+                    setPhase("setup");
+                    setSessionOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[#1c1917] transition-colors hover:bg-[#faf8f5]"
+                >
+                  <RotateCcw
+                    className="h-3.5 w-3.5 shrink-0 text-[#57534e]"
+                    aria-hidden="true"
+                  />
+                  <span>New Session</span>
+                </button>
+
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenSettings();
+                      setSessionOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[#1c1917] transition-colors hover:bg-[#faf8f5]"
+                  >
+                    <Settings2
+                      className="h-3.5 w-3.5 shrink-0 text-[#57534e]"
+                      aria-hidden="true"
+                    />
+                    <span>Templates</span>
+                  </button>
+                )}
+
+                {onOpenBlueprintSetup && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenBlueprintSetup();
+                      setSessionOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[#1c1917] transition-colors hover:bg-[#faf8f5]"
+                  >
+                    <SlidersHorizontal
+                      className="h-3.5 w-3.5 shrink-0 text-[#57534e]"
+                      aria-hidden="true"
+                    />
+                    <span>Exam Blueprint Setup</span>
+                  </button>
+                )}
+
+                {onBackToReader && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onBackToReader();
+                      setSessionOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[#1c1917] transition-colors hover:bg-[#faf8f5]"
+                  >
+                    <ArrowLeft
+                      className="h-3.5 w-3.5 shrink-0 text-[#9a3412]"
+                      aria-hidden="true"
+                    />
+                    <span>Back to Reader</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {onToggleFocusMode && (
+            <button
+              type="button"
+              onClick={onToggleFocusMode}
+              aria-pressed={Boolean(focusMode)}
+              title={focusMode ? "Exit Focus Mode (Alt+F)" : "Focus Mode (Alt+F)"}
+              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium whitespace-nowrap transition-colors ${
+                focusMode
+                  ? "border-[#1c1917] bg-[#1c1917] text-white hover:bg-[#292524]"
+                  : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
+              }`}
+            >
+              {focusMode ? (
+                <Minimize2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>{focusMode ? "Exit Focus" : "Focus"}</span>
             </button>
           )}
         </div>
       </header>
 
-      {errorMsg && (
-        <div
-          role="alert"
-          className="flex items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs text-rose-900"
-        >
-          <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" />
-          <span>{errorMsg}</span>
-        </div>
-      )}
+      <div className="space-y-2 px-2.5 pb-2.5 pt-1.5 sm:px-3 sm:pb-3 sm:pt-1.5">
+        {errorMsg && (
+          <div
+            role="alert"
+            className="flex items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
 
-      {/* PHASE 1: SETUP */}
-      {phase === "setup" && (
-        <div className="grid gap-5 lg:grid-cols-3">
-          <div className="space-y-5 rounded-xl border border-[#e5dfd5] bg-white p-5 lg:col-span-2">
+        {/* PHASE 1: SETUP */}
+        {phase === "setup" && (
+          <div className="grid gap-3.5 lg:grid-cols-3">
+            <div className="space-y-4 rounded-xl border border-[#e5dfd5] bg-white p-4 lg:col-span-2">
             {/* Mode Selector */}
             <div className="space-y-2">
               <label className="text-xs font-semibold uppercase tracking-wider text-[#57534e]">
@@ -1398,181 +2109,48 @@ export function NlsatMockRunner({
 
       {/* PHASE 2: PART A RUNNING */}
       {phase === "part_a" && (
-        <div className="grid gap-5 lg:grid-cols-4">
+        <div
+          className={
+            isPaletteOpen
+              ? "grid gap-3 lg:grid-cols-[minmax(0,1fr)_256px] xl:grid-cols-[minmax(0,1fr)_268px]"
+              : ""
+          }
+        >
           {/* Main Question Area */}
-          <div className="space-y-4 lg:col-span-3">
+          <div className="min-w-0 space-y-2">
             {deliveryView === "cbt" && activeQuestion ? (
-              <div className="rounded-xl border border-[#e5dfd5] bg-white p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5dfd5] pb-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-xs font-semibold text-[#1c1917]">
-                      Question {activeQIndex + 1} of {partAQuestions.length}
-                    </span>
-                    <span className="rounded-full border border-[#e5dfd5] bg-[#faf8f5] px-2.5 py-0.5 text-[11px] font-medium text-[#57534e]">
-                      {activeQuestion.section_label}
-                    </span>
-                    <span
-                      className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                        ORIGIN_BADGE_META[activeQuestion.question_origin]
-                          .className
-                      }`}
-                    >
-                      {ORIGIN_BADGE_META[activeQuestion.question_origin].label}
-                    </span>
-                    {activeQuestion.verification_status !== "unverified" && (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10px] font-medium text-[#0f766e]">
-                        <ShieldCheck className="h-3 w-3" />
-                        {activeQuestion.verification_status === "human_verified"
-                          ? "Human-Verified"
-                          : "2-Pass AI Verified"}
-                      </span>
-                    )}
+              !isPaletteOpen && activeQuestion.passage ? (
+                <div className="mx-auto grid max-w-6xl gap-3 lg:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)] lg:items-start">
+                  <div className="rounded-xl border border-[#e5dfd5] bg-white p-3 sm:p-3.5 space-y-2 lg:sticky lg:top-2 lg:max-h-[calc(100vh-5.5rem)] lg:overflow-y-auto">
+                    {cbtPassageBlock}
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setFlaggedMap((prev) => ({
-                        ...prev,
-                        [activeQuestion.id]: !prev[activeQuestion.id],
-                      }))
-                    }
-                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium ${
-                      flaggedMap[activeQuestion.id]
-                        ? "border-amber-400 bg-amber-50 text-[#9a3412]"
-                        : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e]"
-                    }`}
-                  >
-                    <Flag className="h-3.5 w-3.5" />
-                    {flaggedMap[activeQuestion.id] ? "Flagged" : "Flag"}
-                  </button>
-                </div>
-
-                {activeQuestion.passage && (
-                  <div className="rounded-xl border border-[#e5dfd5] bg-[#faf8f5] p-4">
-                    <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#57534e]">
-                      Reading / Case Passage
-                    </p>
-                    <MarkdownView
-                      content={activeQuestion.passage}
-                      variant="editorial"
-                    />
+                  <div className="rounded-xl border border-[#e5dfd5] bg-white p-3 sm:p-3.5 space-y-2.5">
+                    {cbtQuestionHeader}
+                    {cbtQuestionInteractionBody}
                   </div>
-                )}
-
-                <div className="text-base font-medium leading-relaxed text-[#1c1917]">
-                  <MarkdownView
-                    content={activeQuestion.question_stem}
-                    variant="companion"
-                  />
                 </div>
-
-                <div className="space-y-2">
-                  {activeQuestion.options.map((opt, optIdx) => {
-                    const selected =
-                      selectedAnswers[activeQuestion.id] === optIdx;
-                    return (
-                      <button
-                        key={optIdx}
-                        type="button"
-                        onClick={() =>
-                          setSelectedAnswers((prev) => ({
-                            ...prev,
-                            [activeQuestion.id]: optIdx,
-                          }))
-                        }
-                        className={`flex w-full items-start gap-3 rounded-xl border p-3 text-left text-sm transition-colors ${
-                          selected
-                            ? "border-[#0f766e] bg-teal-50/70 font-medium text-[#1c1917]"
-                            : "border-[#e5dfd5] bg-white text-[#1c1917] hover:bg-[#faf8f5]"
-                        }`}
-                      >
-                        <span
-                          className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border font-mono text-xs font-semibold ${
-                            selected
-                              ? "border-[#0f766e] bg-[#0f766e] text-white"
-                              : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e]"
-                          }`}
-                        >
-                          {String.fromCharCode(65 + optIdx)}
-                        </span>
-                        <span className="flex-1 pt-0.5">{opt}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* 1-Tap Confidence Selector */}
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#e5dfd5] pt-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-semibold text-[#57534e]">
-                      Confidence:
-                    </span>
-                    {CONFIDENCE_OPTIONS.map((c) => {
-                      const active =
-                        confidenceMap[activeQuestion.id] === c.value;
-                      return (
-                        <button
-                          key={c.value}
-                          type="button"
-                          onClick={() =>
-                            setConfidenceMap((prev) => ({
-                              ...prev,
-                              [activeQuestion.id]: c.value,
-                            }))
-                          }
-                          className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
-                            active
-                              ? c.activeClass
-                              : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
-                          }`}
-                        >
-                          {c.label}
-                        </button>
-                      );
-                    })}
+              ) : (
+                <div className={isPaletteOpen ? "" : "mx-auto max-w-4xl"}>
+                  <div className="rounded-xl border border-[#e5dfd5] bg-white p-3 sm:p-3.5 space-y-2.5">
+                    {cbtQuestionHeader}
+                    {cbtPassageBlock}
+                    {cbtQuestionInteractionBody}
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSelectedAnswers((prev) => ({
-                        ...prev,
-                        [activeQuestion.id]: null,
-                      }))
-                    }
-                    className="text-xs font-medium text-[#57534e] underline-offset-2 hover:text-[#9a3412] hover:underline"
-                  >
-                    Clear Response
-                  </button>
                 </div>
-
-                <div className="flex items-center justify-between pt-2">
-                  <button
-                    type="button"
-                    disabled={activeQIndex === 0}
-                    onClick={() => jumpToQuestion(activeQIndex - 1)}
-                    className="rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-4 py-2 text-xs font-semibold text-[#1c1917] disabled:opacity-40"
-                  >
-                    Previous
-                  </button>
-                  <button
-                    type="button"
-                    disabled={activeQIndex >= partAQuestions.length - 1}
-                    onClick={() => jumpToQuestion(activeQIndex + 1)}
-                    className="rounded-lg bg-[#1c1917] px-4 py-2 text-xs font-semibold text-white disabled:opacity-40"
-                  >
-                    Save & Next
-                  </button>
-                </div>
-              </div>
+              )
             ) : (
               /* Offline Pen-and-Paper Booklet View */
-              <div className="space-y-4">
+              <div
+                className={
+                  isPaletteOpen
+                    ? "space-y-2.5"
+                    : "mx-auto max-w-4xl space-y-2.5"
+                }
+              >
                 {partAQuestions.map((q, idx) => (
                   <div
                     key={q.id}
-                    className="rounded-xl border border-[#e5dfd5] bg-white p-5 space-y-3"
+                    className="rounded-xl border border-[#e5dfd5] bg-white p-3 sm:p-3.5 space-y-2.5"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-mono text-xs font-bold text-[#9a3412]">
@@ -1606,7 +2184,7 @@ export function NlsatMockRunner({
                     </div>
 
                     {q.passage && (
-                      <div className="rounded-lg border border-[#e5dfd5] bg-[#faf8f5] p-3 text-sm">
+                      <div className="rounded-lg border border-[#e5dfd5] bg-[#faf8f5] p-3 text-[15px] leading-[1.65] [&_.companion-prose]:text-[15px]! [&_.companion-prose]:leading-[1.65]!">
                         <MarkdownView content={q.passage} variant="companion" />
                       </div>
                     )}
@@ -1669,127 +2247,170 @@ export function NlsatMockRunner({
                     </div>
                   </div>
                 ))}
+
+                {!isPaletteOpen && partAQuestions.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#e5dfd5] bg-white px-3.5 py-2.5">
+                    <div className="font-mono text-xs text-[#57534e]">
+                      ✓ {answeredCount} Ans · ○ {blankCount} Blank (-
+                      {config.unanswered_penalty}) · ⚑ {flaggedCount} Flag
+                    </div>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={handleSubmitPartA}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#9a3412] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#7c2d12] disabled:opacity-60"
+                    >
+                      {loading ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Send className="h-3.5 w-3.5" />
+                      )}
+                      <span>Submit Part A</span>
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
 
-          {/* Question Palette Sidebar */}
-          <aside className="space-y-4 rounded-xl border border-[#e5dfd5] bg-white p-4 h-fit">
-            <div className="flex items-center justify-between">
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-[#57534e]">
-                Question Palette
-              </h2>
+          {/* Collapsible Question Palette Sidebar */}
+          {isPaletteOpen && (
+            <aside
+              id={paletteAsideId}
+              className="h-fit space-y-2.5 rounded-xl border border-[#e5dfd5] bg-white p-3"
+            >
+              <div className="flex items-center justify-between gap-1.5">
+                <h2 className="whitespace-nowrap text-[11px] font-semibold uppercase tracking-wide text-[#57534e]">
+                  Question Palette
+                </h2>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDeliveryView((v) =>
+                        v === "cbt" ? "pen_paper" : "cbt"
+                      )
+                    }
+                    className="whitespace-nowrap text-[11px] font-medium text-[#9a3412] hover:underline"
+                  >
+                    {deliveryView === "cbt" ? "Booklet View" : "CBT View"}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Collapse Question Palette"
+                    aria-expanded={true}
+                    aria-controls={paletteAsideId}
+                    title="Collapse Question Palette"
+                    onClick={() => setPaletteOpen(false)}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] transition-colors hover:bg-[#f3efe9] hover:text-[#1c1917]"
+                  >
+                    <PanelRightClose
+                      className="h-3.5 w-3.5"
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-1 whitespace-nowrap rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-2 py-1 text-[10.5px] font-medium">
+                <span className="shrink-0 font-mono text-[#0f766e]">
+                  ✓ {answeredCount} Ans
+                </span>
+                <span className="shrink-0 text-[#d6cbbd]" aria-hidden="true">
+                  ·
+                </span>
+                <span className="shrink-0 font-mono text-[#57534e]">
+                  ○ {blankCount} Blank (-{config.unanswered_penalty})
+                </span>
+                <span className="shrink-0 text-[#d6cbbd]" aria-hidden="true">
+                  ·
+                </span>
+                <span className="shrink-0 font-mono text-[#9a3412]">
+                  ⚑ {flaggedCount} Flag
+                </span>
+              </div>
+
+              <div className="grid max-h-[260px] grid-cols-5 gap-1.5 overflow-y-auto p-1">
+                {partAQuestions.map((q, idx) => {
+                  const isAnswered =
+                    selectedAnswers[q.id] !== undefined &&
+                    selectedAnswers[q.id] !== null;
+                  const isFlagged = Boolean(flaggedMap[q.id]);
+                  const isActive =
+                    idx === activeQIndex && deliveryView === "cbt";
+                  return (
+                    <button
+                      key={q.id}
+                      type="button"
+                      onClick={() => {
+                        setDeliveryView("cbt");
+                        jumpToQuestion(idx);
+                      }}
+                      className={`relative h-7 rounded-md border font-mono text-xs font-semibold transition-all ${
+                        isActive ? "ring-2 ring-[#1c1917] ring-offset-1" : ""
+                      } ${
+                        isFlagged
+                          ? "border-amber-400 bg-amber-100 text-[#9a3412]"
+                          : isAnswered
+                            ? "border-[#0f766e] bg-[#0f766e] text-white"
+                            : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e]"
+                      }`}
+                    >
+                      {idx + 1}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="space-y-1.5 rounded-lg border border-[#e5dfd5] bg-[#faf8f5] p-2">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#57534e]">
+                  Pass Pacing Switcher
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      { pass: 1 as const, label: "Pass 1" },
+                      { pass: 2 as const, label: "Pass 2" },
+                      { pass: 3 as const, label: "Pass 3" },
+                    ]
+                  ).map((item) => (
+                    <button
+                      key={item.pass}
+                      type="button"
+                      onClick={() => switchPass(item.pass)}
+                      className={`rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors ${
+                        activePass === item.pass
+                          ? "border-[#9a3412] bg-[#9a3412] text-white"
+                          : "border-[#e5dfd5] bg-white text-[#57534e] hover:text-[#1c1917]"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <button
                 type="button"
-                onClick={() =>
-                  setDeliveryView((v) => (v === "cbt" ? "pen_paper" : "cbt"))
-                }
-                className="text-[11px] font-medium text-[#9a3412] hover:underline"
+                disabled={loading}
+                onClick={handleSubmitPartA}
+                className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#9a3412] px-4 py-2 text-xs font-semibold text-white hover:bg-[#7c2d12] disabled:opacity-60"
               >
-                {deliveryView === "cbt" ? "Booklet View" : "CBT View"}
+                {loading ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Send className="h-4 w-4" />
+                )}
+                <span>Submit Part A</span>
               </button>
-            </div>
-
-            <div className="grid grid-cols-3 gap-1.5 text-center text-[11px]">
-              <div className="rounded-lg border border-teal-200 bg-teal-50 py-1.5">
-                <div className="font-mono font-bold text-[#0f766e]">
-                  {answeredCount}
-                </div>
-                <div className="text-[#57534e]">Answered</div>
-              </div>
-              <div className="rounded-lg border border-[#e5dfd5] bg-[#faf8f5] py-1.5">
-                <div className="font-mono font-bold text-[#1c1917]">
-                  {partAQuestions.length - answeredCount}
-                </div>
-                <div className="text-[#57534e]">Blank (-{config.unanswered_penalty})</div>
-              </div>
-              <div className="rounded-lg border border-amber-200 bg-amber-50 py-1.5">
-                <div className="font-mono font-bold text-[#9a3412]">
-                  {flaggedCount}
-                </div>
-                <div className="text-[#57534e]">Flagged</div>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-5 gap-1.5">
-              {partAQuestions.map((q, idx) => {
-                const isAnswered =
-                  selectedAnswers[q.id] !== undefined &&
-                  selectedAnswers[q.id] !== null;
-                const isFlagged = Boolean(flaggedMap[q.id]);
-                const isActive = idx === activeQIndex && deliveryView === "cbt";
-                return (
-                  <button
-                    key={q.id}
-                    type="button"
-                    onClick={() => {
-                      setDeliveryView("cbt");
-                      jumpToQuestion(idx);
-                    }}
-                    className={`relative h-8 rounded-md border font-mono text-xs font-semibold transition-all ${
-                      isActive ? "ring-2 ring-[#1c1917] ring-offset-1" : ""
-                    } ${
-                      isFlagged
-                        ? "border-amber-400 bg-amber-100 text-[#9a3412]"
-                        : isAnswered
-                          ? "border-[#0f766e] bg-[#0f766e] text-white"
-                          : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e]"
-                    }`}
-                  >
-                    {idx + 1}
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="space-y-1.5 rounded-lg border border-[#e5dfd5] bg-[#faf8f5] p-2.5">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#57534e]">
-                Pass Pacing Switcher
-              </div>
-              <div className="grid grid-cols-3 gap-1">
-                {(
-                  [
-                    { pass: 1 as const, label: "Pass 1" },
-                    { pass: 2 as const, label: "Pass 2" },
-                    { pass: 3 as const, label: "Pass 3" },
-                  ]
-                ).map((item) => (
-                  <button
-                    key={item.pass}
-                    type="button"
-                    onClick={() => switchPass(item.pass)}
-                    className={`rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors ${
-                      activePass === item.pass
-                        ? "border-[#9a3412] bg-[#9a3412] text-white"
-                        : "border-[#e5dfd5] bg-white text-[#57534e] hover:text-[#1c1917]"
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <button
-              type="button"
-              disabled={loading}
-              onClick={handleSubmitPartA}
-              className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#9a3412] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#7c2d12] disabled:opacity-60"
-            >
-              {loading ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Send className="h-4 w-4" />
-              )}
-              <span>Submit Part A</span>
-            </button>
-          </aside>
+            </aside>
+          )}
         </div>
       )}
 
       {/* PHASE 3: PART A RESULTS & UNANSWERED PENALTY IMPACT */}
       {phase === "part_a_results" && partASummary && (
-        <div className="space-y-5">
+        <div className="space-y-3.5">
           {/* Top Net Score + Penalty Breakdown Cards */}
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
             <div className="rounded-xl border border-[#e5dfd5] bg-white p-4">
@@ -2079,8 +2700,19 @@ export function NlsatMockRunner({
 
       {/* PHASE 4: PART B SUBJECTIVE WORKSPACE */}
       {phase === "part_b" && (
-        <div className="space-y-5">
-          {partBPrompts.map((pb, idx) => {
+        <div className="space-y-3.5">
+          {partBPrompts.length === 0 ? (
+            <div className="rounded-xl border border-[#e5dfd5] bg-white p-5 text-center space-y-2">
+              <p className="text-sm font-medium text-[#1c1917]">
+                No Part B subjective templates are configured for this exam profile.
+              </p>
+              <p className="text-xs text-[#57534e]">
+                Open Templates from the Session menu or start a Part B mock session to generate prompts.
+              </p>
+            </div>
+          ) : (
+            <>
+              {partBPrompts.map((pb, idx) => {
             const draft = partBDrafts[pb.question_id] ?? {
               answerText: "",
               imageBase64: null,
@@ -2094,7 +2726,7 @@ export function NlsatMockRunner({
             return (
               <section
                 key={pb.question_id}
-                className="rounded-xl border border-[#e5dfd5] bg-white p-5 space-y-4"
+                className="rounded-xl border border-[#e5dfd5] bg-white p-4 space-y-3"
               >
                 <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[#e5dfd5] pb-3">
                   <div>
@@ -2259,12 +2891,14 @@ export function NlsatMockRunner({
               </span>
             </button>
           </div>
+            </>
+          )}
         </div>
       )}
 
       {/* PHASE 5: PART B SIDE-BY-SIDE RESULTS & USER OVERRIDE */}
       {phase === "part_b_results" && (
-        <div className="space-y-5">
+        <div className="space-y-3.5">
           {partBResults.map((item) => {
             const effectiveScore =
               item.user_override_marks !== null &&
@@ -2427,6 +3061,7 @@ export function NlsatMockRunner({
           })}
         </div>
       )}
+      </div>
     </div>
   );
 }

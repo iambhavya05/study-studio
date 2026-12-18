@@ -1,13 +1,15 @@
 import crypto from "node:crypto";
 import type { NextRequest, NextResponse } from "next/server";
+import { getToken } from "@auth/core/jwt";
 import {
   LOCAL_GUEST_USER_ID,
   claimLegacyWorkspaceForFirstUser,
   countUsers,
-  getDb,
   newId,
   nowIso,
 } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
+import { ReconsentRequiredError } from "@/lib/auth/google-tokens";
 import {
   hashPassword,
   validatePasswordInput,
@@ -51,6 +53,21 @@ export class EmailConflictError extends Error {
   }
 }
 
+export class EmailNotVerifiedError extends Error {
+  status = 403;
+  code = "EMAIL_NOT_VERIFIED";
+  email: string;
+
+  constructor(
+    email: string,
+    message = "Please verify your email address before signing in."
+  ) {
+    super(message);
+    this.name = "EmailNotVerifiedError";
+    this.email = email;
+  }
+}
+
 interface UserRow {
   id: string;
   email: string;
@@ -58,13 +75,18 @@ interface UserRow {
   avatar_url: string | null;
   password_hash?: string | null;
   google_sub?: string | null;
+  email_verified_at?: string | null;
   role: string;
   created_at: string;
   updated_at: string;
 }
 
-function mapUserRow(row: UserRow): UserProfile {
-  return {
+type UserProfileWithVerification = UserProfile & {
+  email_verified_at?: string | null;
+};
+
+function mapUserRow(row: UserRow): UserProfileWithVerification {
+  const profile: UserProfileWithVerification = {
     id: row.id,
     email: row.email,
     display_name: row.display_name,
@@ -73,6 +95,10 @@ function mapUserRow(row: UserRow): UserProfile {
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
+  if (row.email_verified_at !== undefined) {
+    profile.email_verified_at = row.email_verified_at;
+  }
+  return profile;
 }
 
 function hashSessionToken(rawToken: string): string {
@@ -156,11 +182,11 @@ export async function extractSessionToken(
   }
 }
 
-export function createUserSession(userId: string): {
+export async function createUserSession(userId: string): Promise<{
   rawToken: string;
   expiresAt: string;
-} {
-  const db = getDb();
+}> {
+  const db = await getDbClient();
   const rawToken = crypto.randomBytes(32).toString("base64url");
   const tokenHash = hashSessionToken(rawToken);
   const createdAt = nowIso();
@@ -168,28 +194,49 @@ export function createUserSession(userId: string): {
     Date.now() + SESSION_MAX_AGE_SEC * 1000
   ).toISOString();
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at)
-     VALUES (?, ?, ?, ?, ?)`
-  ).run(newId(), userId, tokenHash, expiresAt, createdAt);
+     VALUES (?, ?, ?, ?, ?)`,
+    [newId(), userId, tokenHash, expiresAt, createdAt]
+  );
 
   // Opportunistic cleanup of expired sessions for this user.
-  db.prepare(
-    "DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?"
-  ).run(userId, createdAt);
+  await db.execute(
+    "DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?",
+    [userId, createdAt]
+  );
 
   return { rawToken, expiresAt };
+}
+
+export function isRequestHttps(req?: Request | NextRequest): boolean {
+  if (!req) return false;
+  const forwardedProto = req.headers
+    .get("x-forwarded-proto")
+    ?.split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  if (forwardedProto === "https") return true;
+  if (forwardedProto === "http") return false;
+  try {
+    return new URL(req.url).protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 export function setSessionCookie(
   res: NextResponse,
   rawToken: string,
-  expiresAt?: string
+  expiresAt?: string,
+  options?: { secure?: boolean }
 ): void {
   const parsedExpires = expiresAt ? new Date(expiresAt) : undefined;
+  const isSecure = options?.secure ?? process.env.VERCEL === "1";
   res.cookies.set(SESSION_COOKIE_NAME, rawToken, {
     httpOnly: true,
     sameSite: "lax",
+    secure: isSecure,
     path: "/",
     maxAge: SESSION_MAX_AGE_SEC,
     ...(parsedExpires && !Number.isNaN(parsedExpires.getTime())
@@ -208,11 +255,124 @@ export function clearSessionCookie(res: NextResponse): void {
   });
 }
 
-export function deleteSessionByRawToken(rawToken: string): void {
+export function clearAuthCookies(res: NextResponse): void {
+  clearSessionCookie(res);
+  res.cookies.set("authjs.session-token", "", {
+    httpOnly: true,
+    sameSite: "lax",
+    path: "/",
+    maxAge: 0,
+    expires: new Date(0),
+  });
+  res.cookies.set("__Secure-authjs.session-token", "", {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: true,
+    path: "/",
+    maxAge: 0,
+    expires: new Date(0),
+  });
+}
+
+export async function deleteSessionByRawToken(rawToken: string): Promise<void> {
   const trimmed = (rawToken || "").trim();
   if (!trimmed) return;
   const tokenHash = hashSessionToken(trimmed);
-  getDb().prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+  const db = await getDbClient();
+  await db.execute("DELETE FROM sessions WHERE token_hash = ?", [tokenHash]);
+}
+
+export function isLocalGuestAllowed(): boolean {
+  return process.env.ALLOW_LOCAL_GUEST === "true";
+}
+
+export function getEffectiveUserId(user: { id: string }): string {
+  return getDbUserScope(user.id) ?? LOCAL_GUEST_USER_ID;
+}
+
+async function resolveCookieHeader(
+  req?: Request | NextRequest
+): Promise<string | null> {
+  if (req) {
+    return req.headers.get("cookie");
+  }
+  try {
+    const { cookies } = await import("next/headers");
+    const cookieStore = await cookies();
+    const pairs = cookieStore
+      .getAll()
+      .map((c) => `${c.name}=${encodeURIComponent(c.value)}`);
+    return pairs.length > 0 ? pairs.join("; ") : null;
+  } catch {
+    return null;
+  }
+}
+
+async function getAuthJsUser(
+  req?: Request | NextRequest
+): Promise<UserProfile | null> {
+  const secret = (
+    process.env.AUTH_SECRET ||
+    process.env.NEXTAUTH_SECRET ||
+    ""
+  ).trim();
+  if (!secret) return null;
+
+  const cookieHeader = await resolveCookieHeader(req);
+  if (!cookieHeader) return null;
+
+  const secureCookie = cookieHeader.includes("__Secure-authjs.session-token=");
+  const plainCookie = cookieHeader.includes("authjs.session-token=");
+  if (!secureCookie && !plainCookie) return null;
+
+  const token = await getToken({
+    req: { headers: { cookie: cookieHeader } },
+    secret,
+    secureCookie,
+    salt: secureCookie
+      ? "__Secure-authjs.session-token"
+      : "authjs.session-token",
+  }).catch(() => null);
+
+  if (!token) return null;
+
+  const db = await getDbClient();
+  let row: UserRow | undefined;
+
+  if (typeof token.uid === "string" && token.uid.trim()) {
+    row =
+      (await db.queryOne<UserRow>(
+        `SELECT id, email, display_name, avatar_url, email_verified_at, role, created_at, updated_at
+         FROM users
+         WHERE id = ?
+         LIMIT 1`,
+        [token.uid.trim()]
+      )) ?? undefined;
+  }
+
+  if (!row && typeof token.sub === "string" && token.sub.trim()) {
+    row =
+      (await db.queryOne<UserRow>(
+        `SELECT id, email, display_name, avatar_url, email_verified_at, role, created_at, updated_at
+         FROM users
+         WHERE google_sub = ?
+         LIMIT 1`,
+        [token.sub.trim()]
+      )) ?? undefined;
+  }
+
+  if (!row && typeof token.email === "string" && token.email.trim()) {
+    row =
+      (await db.queryOne<UserRow>(
+        `SELECT id, email, display_name, avatar_url, email_verified_at, role, created_at, updated_at
+         FROM users
+         WHERE email = ?
+         LIMIT 1`,
+        [token.email.trim().toLowerCase()]
+      )) ?? undefined;
+  }
+
+  return row && row.id !== LOCAL_GUEST_USER_ID ? mapUserRow(row) : null;
 }
 
 export async function getSessionUser(
@@ -220,40 +380,44 @@ export async function getSessionUser(
 ): Promise<UserProfile | null> {
   try {
     const rawToken = await extractSessionToken(req);
-    if (!rawToken) return null;
+    if (rawToken) {
+      const tokenHash = hashSessionToken(rawToken);
+      const db = await getDbClient();
+      const row =
+        (await db.queryOne<
+          UserRow & { session_id: string; session_expires_at: string }
+        >(
+          `SELECT
+            u.id,
+            u.email,
+            u.display_name,
+            u.avatar_url,
+            u.email_verified_at,
+            u.role,
+            u.created_at,
+            u.updated_at,
+            s.id AS session_id,
+            s.expires_at AS session_expires_at
+           FROM sessions s
+           JOIN users u ON u.id = s.user_id
+           WHERE s.token_hash = ? AND u.id != ?
+           LIMIT 1`,
+          [tokenHash, LOCAL_GUEST_USER_ID]
+        )) ?? undefined;
 
-    const tokenHash = hashSessionToken(rawToken);
-    const db = getDb();
-    const row = db
-      .prepare(
-        `SELECT
-          u.id,
-          u.email,
-          u.display_name,
-          u.avatar_url,
-          u.role,
-          u.created_at,
-          u.updated_at,
-          s.id AS session_id,
-          s.expires_at AS session_expires_at
-         FROM sessions s
-         JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = ?
-         LIMIT 1`
-      )
-      .get(tokenHash) as
-      | (UserRow & { session_id: string; session_expires_at: string })
-      | undefined;
-
-    if (!row) return null;
-
-    const expiresMs = Date.parse(row.session_expires_at);
-    if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
-      db.prepare("DELETE FROM sessions WHERE id = ?").run(row.session_id);
-      return null;
+      if (row) {
+        const expiresMs = Date.parse(row.session_expires_at);
+        if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+          await db.execute("DELETE FROM sessions WHERE id = ?", [
+            row.session_id,
+          ]);
+        } else {
+          return mapUserRow(row);
+        }
+      }
     }
 
-    return mapUserRow(row);
+    return await getAuthJsUser(req);
   } catch {
     return null;
   }
@@ -272,21 +436,32 @@ export async function requireUser(
 ): Promise<UserProfile & { isLocalGuest?: boolean }> {
   const sessionUser = await getSessionUser(req);
   if (sessionUser) {
+    const db = await getDbClient();
+    const tokenRow = await db.queryOne<{ needs_reconsent: number }>(
+      "SELECT needs_reconsent FROM user_google_tokens WHERE user_id = ? LIMIT 1",
+      [sessionUser.id]
+    );
+    if (tokenRow && tokenRow.needs_reconsent === 1) {
+      throw new ReconsentRequiredError();
+    }
     return sessionUser;
   }
 
-  // Strictly local-first single-user mode: never gate with multi-user OAuth/login
-  const ts = nowIso();
-  return {
-    id: LOCAL_GUEST_USER_ID,
-    email: "local@localhost",
-    display_name: "Local Learner",
-    avatar_url: null,
-    role: "local",
-    isLocalGuest: true,
-    created_at: ts,
-    updated_at: ts,
-  };
+  if (isLocalGuestAllowed()) {
+    const ts = nowIso();
+    return {
+      id: LOCAL_GUEST_USER_ID,
+      email: "local@localhost",
+      display_name: "Local Learner",
+      avatar_url: null,
+      role: "local",
+      isLocalGuest: true,
+      created_at: ts,
+      updated_at: ts,
+    };
+  }
+
+  throw new UnauthorizedError("Sign in required.");
 }
 
 export async function requireAuthenticatedUser(
@@ -311,10 +486,11 @@ export async function registerUser(input: {
     throw new AuthValidationError(pwErr);
   }
 
-  const db = getDb();
-  const existing = db
-    .prepare("SELECT id FROM users WHERE email = ? LIMIT 1")
-    .get(email) as { id: string } | undefined;
+  const db = await getDbClient();
+  const existing = await db.queryOne<{ id: string }>(
+    "SELECT id FROM users WHERE email = ? LIMIT 1",
+    [email]
+  );
   if (existing) {
     throw new EmailConflictError();
   }
@@ -323,46 +499,69 @@ export async function registerUser(input: {
   const id = newId();
   const ts = nowIso();
 
-  const tx = db.transaction(() => {
-    const existingInsideTx = db
-      .prepare("SELECT id FROM users WHERE email = ? LIMIT 1")
-      .get(email) as { id: string } | undefined;
-    if (existingInsideTx) {
-      throw new EmailConflictError();
-    }
+  try {
+    return await db.transaction(async (tx) => {
+      const existingInsideTx = await tx.queryOne<{ id: string }>(
+        "SELECT id FROM users WHERE email = ? LIMIT 1",
+        [email]
+      );
+      if (existingInsideTx) {
+        throw new EmailConflictError();
+      }
 
-    const wasEmpty = countUsers() === 0;
-    db.prepare(
-      `INSERT INTO users (id, email, display_name, avatar_url, password_hash, google_sub, role, created_at, updated_at)
-       VALUES (?, ?, ?, NULL, ?, NULL, 'learner', ?, ?)`
-    ).run(id, email, displayName, passwordHash, ts, ts);
+      const wasEmpty = (await countUsers()) === 0;
+      await tx.execute(
+        `INSERT INTO users (id, email, display_name, avatar_url, password_hash, google_sub, role, created_at, updated_at)
+         VALUES (?, ?, ?, NULL, ?, NULL, 'learner', ?, ?)`,
+        [id, email, displayName, passwordHash, ts, ts]
+      );
 
-    if (wasEmpty) {
-      claimLegacyWorkspaceForFirstUser(id);
-    }
+      if (wasEmpty) {
+        await claimLegacyWorkspaceForFirstUser(id);
+      }
 
-    const row = db
-      .prepare(
-        `SELECT id, email, display_name, avatar_url, role, created_at, updated_at
+      const row = await tx.queryOne<UserRow>(
+        `SELECT id, email, display_name, avatar_url, email_verified_at, role, created_at, updated_at
          FROM users
          WHERE id = ?
-         LIMIT 1`
-      )
-      .get(id) as UserRow;
-    return mapUserRow(row);
-  });
-
-  try {
-    return tx();
+         LIMIT 1`,
+        [id]
+      );
+      if (!row) {
+        throw new Error("Failed to read newly registered user.");
+      }
+      return mapUserRow(row);
+    });
   } catch (err) {
+    const pgCode =
+      err && typeof err === "object" && "code" in err
+        ? (err as { code?: unknown }).code
+        : undefined;
     if (
-      err instanceof Error &&
-      err.message.includes("UNIQUE constraint failed: users.email")
+      pgCode === "23505" ||
+      (err instanceof Error &&
+        (err.message.includes("UNIQUE constraint failed: users.email") ||
+          /duplicate key value violates unique constraint/i.test(err.message)))
     ) {
       throw new EmailConflictError();
     }
     throw err;
   }
+}
+
+export async function isEmailVerified(userId: string): Promise<boolean> {
+  const trimmed = (userId || "").trim();
+  if (!trimmed || trimmed === LOCAL_GUEST_USER_ID) {
+    return false;
+  }
+  const db = await getDbClient();
+  const row = await db.queryOne<{ email_verified_at: string | null }>(
+    "SELECT email_verified_at FROM users WHERE id = ? LIMIT 1",
+    [trimmed]
+  );
+  return Boolean(
+    row?.email_verified_at && row.email_verified_at.trim().length > 0
+  );
 }
 
 export async function authenticateUser(input: {
@@ -375,14 +574,14 @@ export async function authenticateUser(input: {
     return null;
   }
 
-  const row = getDb()
-    .prepare(
-      `SELECT id, email, display_name, avatar_url, password_hash, role, created_at, updated_at
-       FROM users
-       WHERE email = ?
-       LIMIT 1`
-    )
-    .get(email) as UserRow | undefined;
+  const db = await getDbClient();
+  const row = await db.queryOne<UserRow>(
+    `SELECT id, email, display_name, avatar_url, password_hash, email_verified_at, role, created_at, updated_at
+     FROM users
+     WHERE email = ? AND id != ?
+     LIMIT 1`,
+    [email, LOCAL_GUEST_USER_ID]
+  );
 
   if (!row || !row.password_hash) {
     await verifyPassword(password, DUMMY_SCRYPT_HASH);
@@ -397,12 +596,26 @@ export async function authenticateUser(input: {
   return mapUserRow(row);
 }
 
-export function upsertGoogleUser(input: {
+export async function authenticateVerifiedUser(input: {
+  email: string;
+  password: string;
+}): Promise<UserProfile | null> {
+  const user = await authenticateUser(input);
+  if (!user) {
+    return null;
+  }
+  if (!(await isEmailVerified(user.id))) {
+    throw new EmailNotVerifiedError(user.email);
+  }
+  return user;
+}
+
+export async function upsertGoogleUser(input: {
   googleSub: string;
   email: string;
   displayName: string;
   avatarUrl?: string | null;
-}): UserProfile {
+}): Promise<UserProfile> {
   const sub = typeof input.googleSub === "string" ? input.googleSub.trim() : "";
   if (!sub) {
     throw new AuthValidationError("Google subject identifier is required.");
@@ -420,48 +633,55 @@ export function upsertGoogleUser(input: {
       ? input.avatarUrl.trim()
       : null;
 
-  const db = getDb();
+  const db = await getDbClient();
   const ts = nowIso();
 
-  const tx = db.transaction(() => {
-    const bySub = db
-      .prepare(
-        `SELECT id, email, display_name, avatar_url, google_sub, role, created_at, updated_at
-         FROM users
-         WHERE google_sub = ?
-         LIMIT 1`
-      )
-      .get(sub) as UserRow | undefined;
+  return db.transaction(async (tx) => {
+    const bySub = await tx.queryOne<UserRow>(
+      `SELECT id, email, display_name, avatar_url, google_sub, role, created_at, updated_at
+       FROM users
+       WHERE google_sub = ?
+       LIMIT 1`,
+      [sub]
+    );
 
     if (bySub) {
       const nextName = bySub.display_name.trim() ? bySub.display_name : cleanName;
       const nextAvatar = cleanAvatar ?? bySub.avatar_url;
-      db.prepare(
+      await tx.execute(
         `UPDATE users
-         SET display_name = ?, avatar_url = ?, updated_at = ?
-         WHERE id = ?`
-      ).run(nextName, nextAvatar, ts, bySub.id);
+         SET display_name = ?,
+             avatar_url = ?,
+             email_verified_at = COALESCE(NULLIF(TRIM(email_verified_at), ''), ?),
+             updated_at = ?
+         WHERE id = ?`,
+        [nextName, nextAvatar, ts, ts, bySub.id]
+      );
 
-      const refreshed = db
-        .prepare(
-          `SELECT id, email, display_name, avatar_url, role, created_at, updated_at
-           FROM users
-           WHERE id = ?`
-        )
-        .get(bySub.id) as UserRow;
+      const refreshed = await tx.queryOne<UserRow>(
+        `SELECT id, email, display_name, avatar_url, email_verified_at, role, created_at, updated_at
+         FROM users
+         WHERE id = ?`,
+        [bySub.id]
+      );
+      if (!refreshed) {
+        throw new Error("Failed to read updated Google user.");
+      }
       return mapUserRow(refreshed);
     }
 
-    const byEmail = db
-      .prepare(
-        `SELECT id, email, display_name, avatar_url, google_sub, role, created_at, updated_at
-         FROM users
-         WHERE email = ?
-         LIMIT 1`
-      )
-      .get(email) as UserRow | undefined;
+    const byEmail = await tx.queryOne<UserRow>(
+      `SELECT id, email, display_name, avatar_url, google_sub, email_verified_at, role, created_at, updated_at
+       FROM users
+       WHERE email = ?
+       LIMIT 1`,
+      [email]
+    );
 
     if (byEmail) {
+      if (byEmail.id === LOCAL_GUEST_USER_ID) {
+        throw new AuthValidationError("Reserved local guest email cannot be used.");
+      }
       if (byEmail.google_sub && byEmail.google_sub !== sub) {
         throw new EmailConflictError(
           "This email is already linked to a different Google account."
@@ -471,73 +691,82 @@ export function upsertGoogleUser(input: {
         ? byEmail.display_name
         : cleanName;
       const nextAvatar = byEmail.avatar_url ?? cleanAvatar;
-      db.prepare(
+      await tx.execute(
         `UPDATE users
-         SET google_sub = ?, display_name = ?, avatar_url = ?, updated_at = ?
-         WHERE id = ?`
-      ).run(sub, nextName, nextAvatar, ts, byEmail.id);
+         SET google_sub = ?,
+             display_name = ?,
+             avatar_url = ?,
+             email_verified_at = COALESCE(NULLIF(TRIM(email_verified_at), ''), ?),
+             updated_at = ?
+         WHERE id = ?`,
+        [sub, nextName, nextAvatar, ts, ts, byEmail.id]
+      );
 
-      const refreshed = db
-        .prepare(
-          `SELECT id, email, display_name, avatar_url, role, created_at, updated_at
-           FROM users
-           WHERE id = ?`
-        )
-        .get(byEmail.id) as UserRow;
+      const refreshed = await tx.queryOne<UserRow>(
+        `SELECT id, email, display_name, avatar_url, email_verified_at, role, created_at, updated_at
+         FROM users
+         WHERE id = ?`,
+        [byEmail.id]
+      );
+      if (!refreshed) {
+        throw new Error("Failed to read linked Google user.");
+      }
       return mapUserRow(refreshed);
     }
 
-    const wasEmpty = countUsers() === 0;
+    const wasEmpty = (await countUsers()) === 0;
     const id = newId();
-    db.prepare(
-      `INSERT INTO users (id, email, display_name, avatar_url, password_hash, google_sub, role, created_at, updated_at)
-       VALUES (?, ?, ?, ?, NULL, ?, 'learner', ?, ?)`
-    ).run(id, email, cleanName, cleanAvatar, sub, ts, ts);
+    await tx.execute(
+      `INSERT INTO users (id, email, display_name, avatar_url, password_hash, google_sub, email_verified_at, role, created_at, updated_at)
+       VALUES (?, ?, ?, ?, NULL, ?, ?, 'learner', ?, ?)`,
+      [id, email, cleanName, cleanAvatar, sub, ts, ts, ts]
+    );
 
     if (wasEmpty) {
-      claimLegacyWorkspaceForFirstUser(id);
+      await claimLegacyWorkspaceForFirstUser(id);
     }
 
-    const created = db
-      .prepare(
-        `SELECT id, email, display_name, avatar_url, role, created_at, updated_at
-         FROM users
-         WHERE id = ?`
-      )
-      .get(id) as UserRow;
+    const created = await tx.queryOne<UserRow>(
+      `SELECT id, email, display_name, avatar_url, email_verified_at, role, created_at, updated_at
+       FROM users
+       WHERE id = ?`,
+      [id]
+    );
+    if (!created) {
+      throw new Error("Failed to read newly created Google user.");
+    }
     return mapUserRow(created);
   });
-
-  return tx();
 }
 
-export function updateUserDisplayName(
+export async function updateUserDisplayName(
   userId: string,
   displayName: string
-): UserProfile {
+): Promise<UserProfile> {
   const cleanName = validateDisplayNameOrThrow(displayName);
-  const db = getDb();
+  const db = await getDbClient();
   const ts = nowIso();
-  const res = db
-    .prepare(
-      `UPDATE users
-       SET display_name = ?, updated_at = ?
-       WHERE id = ?`
-    )
-    .run(cleanName, ts, userId);
+  const res = await db.execute(
+    `UPDATE users
+     SET display_name = ?, updated_at = ?
+     WHERE id = ?`,
+    [cleanName, ts, userId]
+  );
 
   if (res.changes === 0) {
     throw new UnauthorizedError("User account not found.");
   }
 
-  const updated = db
-    .prepare(
-      `SELECT id, email, display_name, avatar_url, role, created_at, updated_at
-       FROM users
-       WHERE id = ?
-       LIMIT 1`
-    )
-    .get(userId) as UserRow;
+  const updated = await db.queryOne<UserRow>(
+    `SELECT id, email, display_name, avatar_url, email_verified_at, role, created_at, updated_at
+     FROM users
+     WHERE id = ?
+     LIMIT 1`,
+    [userId]
+  );
+  if (!updated) {
+    throw new UnauthorizedError("User account not found.");
+  }
 
   return mapUserRow(updated);
 }

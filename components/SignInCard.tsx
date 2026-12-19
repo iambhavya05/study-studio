@@ -19,6 +19,7 @@ import {
   MailCheck,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
 } from "lucide-react";
 
 type AuthTab = "signin" | "signup";
@@ -187,6 +188,8 @@ export function SignInCard({
   const [activeTab, setActiveTab] = useState<AuthTab>(initialTab);
   const [googleSubmitting, setGoogleSubmitting] = useState(false);
   const [googleError, setGoogleError] = useState<string | null>(null);
+  const [guestSubmitting, setGuestSubmitting] = useState(false);
+  const [guestError, setGuestError] = useState<string | null>(null);
 
   // Single polite live region for blur validation announcements
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
@@ -346,6 +349,7 @@ export function SignInCard({
   async function handleGoogleSignIn() {
     setGoogleSubmitting(true);
     setGoogleError(null);
+    setGuestError(null);
     try {
       await signIn("google", { redirectTo: safeCallbackUrl });
     } catch {
@@ -353,6 +357,32 @@ export function SignInCard({
         "Unable to start Google sign-in. Please check server OAuth configuration and try again."
       );
       setGoogleSubmitting(false);
+    }
+  }
+
+  async function handleGuestSignIn() {
+    if (guestSubmitting) return;
+    setGuestSubmitting(true);
+    setGuestError(null);
+    try {
+      const res = await fetch("/api/auth/guest", { method: "POST" });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setGuestError(
+          data.error || "Could not start temporary guest session. Please try again."
+        );
+        setGuestSubmitting(false);
+        return;
+      }
+      window.location.assign(safeCallbackUrl);
+    } catch {
+      setGuestError(
+        "Unable to reach the server to start a guest session. Please try again."
+      );
+      setGuestSubmitting(false);
     }
   }
 
@@ -1434,6 +1464,53 @@ export function SignInCard({
             </form>
           </>
         )}
+      </div>
+
+      {/* Ephemeral Guest Testing Mode */}
+      <div className="mt-6 rounded-xl border border-[#e5dfd5] bg-[#faf8f5] p-4">
+        <div className="flex items-start gap-2.5">
+          <Sparkles
+            className="mt-0.5 h-4 w-4 shrink-0 text-[#9a3412]"
+            aria-hidden="true"
+          />
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-semibold text-[#1c1917]">
+              Explore everything as a temporary Guest
+            </p>
+            <p className="mt-0.5 text-[11px] leading-relaxed text-[#57534e]">
+              Test all Study Studio features — Subjects, Exam Prep Wizard, PDF
+              uploads, and AI tools — using temporary isolated storage (clears
+              after 24 hours).
+            </p>
+          </div>
+        </div>
+
+        {guestError && (
+          <p
+            role="alert"
+            className="mt-2.5 rounded-lg border border-[#b91c1c]/30 bg-[#fef2f2] px-2.5 py-1.5 text-[11px] font-medium text-[#b91c1c]"
+          >
+            {guestError}
+          </p>
+        )}
+
+        <button
+          type="button"
+          disabled={guestSubmitting || googleSubmitting}
+          onClick={handleGuestSignIn}
+          className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl border border-[#d6cbbd] bg-white px-4 py-2.5 text-xs font-semibold text-[#1c1917] shadow-xs transition hover:border-[#9a3412]/50 hover:bg-[#fff7ed] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9a3412] disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          {guestSubmitting ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          ) : (
+            <Sparkles className="h-3.5 w-3.5 text-[#9a3412]" aria-hidden="true" />
+          )}
+          <span>
+            {guestSubmitting
+              ? "Preparing temporary workspace…"
+              : "Try as Guest (Temporary Storage)"}
+          </span>
+        </button>
       </div>
 
       {allowLocalGuest && (

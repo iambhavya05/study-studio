@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { completeStructuredJson, hasConfiguredApiKey } from "@/lib/ai/provider";
+import { resolveGeminiApiKey } from "@/lib/ai/quota";
 import { getDbClient, type DbClient } from "@/lib/db/client";
 import { getSetting, newId, nowIso } from "@/lib/db";
 import type { VibgyorColor } from "@/types/study-studio-v4";
@@ -402,7 +403,7 @@ async function maybeRefineAudioScriptWithAi(params: {
 
   const prompt = `Polish this audio revision script into smooth spoken narration:\n\n${params.draftScript}`;
 
-  const geminiKey = ((await getSetting("gemini_api_key")) || "").trim();
+  const geminiKey = (await resolveGeminiApiKey())?.apiKey || "";
   const configuredProvider = ((await getSetting("ai_provider")) || "gemini").trim();
 
   if (geminiKey && configuredProvider === "gemini") {

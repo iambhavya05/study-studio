@@ -18,6 +18,7 @@ import {
   type AIProviderId,
 } from "@/lib/ai/models";
 import { AIProviderError, MissingApiKeyError } from "@/lib/ai/provider";
+import { resolveGeminiApiKey } from "@/lib/ai/quota";
 import { DOMAIN_MAP, LANGUAGE_MODE_MAP } from "@/lib/domains";
 import { getMediaAsset, readMediaAssetBytes } from "@/lib/media/store";
 import type { Chunk, DomainCategory, LanguageMode, Source } from "@/lib/types";
@@ -506,7 +507,7 @@ async function resolveUserAiConfig(
     : "gemini";
 
   if (options?.forceGemini || (options?.requiresAudio && activeProvider !== "gemini")) {
-    const geminiKey = ((await getSetting("gemini_api_key", userId)) || "").trim();
+    const geminiKey = (await resolveGeminiApiKey(userId))?.apiKey || "";
     if (!geminiKey) {
       throw new MissingApiKeyError(
         "Multimodal audio processing requires a Gemini API key (gemini_api_key) configured in Settings."

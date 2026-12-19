@@ -12,6 +12,7 @@ export interface UserDriveFoldersRecord {
   user_id: string;
   root_folder_id: string;
   uploads_folder_id: string;
+  guest_temp_folder_id?: string | null;
   updated_at: string;
 }
 
@@ -22,6 +23,7 @@ export interface StoredPdfFileRecord {
   driver: StorageDriverName;
   drive_file_id: string | null;
   drive_parent_id: string | null;
+  drive_owner_user_id?: string | null;
   local_rel_path: string | null;
   file_name: string;
   mime_type: string;

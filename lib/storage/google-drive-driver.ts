@@ -29,6 +29,7 @@ const DRIVE_UPLOAD_RESUMABLE_URL =
 const DRIVE_FOLDER_MIME = "application/vnd.google-apps.folder";
 const ROOT_FOLDER_NAME = "Study Studio";
 const UPLOADS_FOLDER_NAME = "uploads";
+const GUEST_TEMP_FOLDER_NAME = "guest-temp";
 
 class DriveFolderNotFoundError extends Error {
   constructor(message = "Google Drive parent folder not found.") {
@@ -40,9 +41,84 @@ class DriveFolderNotFoundError extends Error {
 export interface DriveUploadResult {
   driveFileId: string;
   driveParentId: string;
+  driveOwnerUserId: string | null;
   fileName: string;
   mimeType: string;
   sizeBytes: number;
+}
+
+export interface DriveStorageActor {
+  driveOwnerUserId: string;
+  isGuestTemp: boolean;
+}
+
+/**
+ * Resolves whose Google Drive credentials host a user's PDF upload:
+ * - Signed-in regular users store files in their own Drive (`isGuestTemp = false`).
+ * - Temporary guest testers (`role === 'guest'` or `guest_*`) delegate storage
+ *   to the workspace owner's connected Drive (`guest-temp` subfolder) while keeping
+ *   tenant ownership strictly keyed to the guest's `user_id` in `stored_pdf_files`.
+ */
+export async function resolveDriveStorageActor(
+  requesterUserId: string
+): Promise<DriveStorageActor> {
+  const db = await getDbClient();
+  const requester = await db.queryOne<{ id: string; role: string }>(
+    "SELECT id, role FROM users WHERE id = ? LIMIT 1",
+    [requesterUserId]
+  );
+
+  const isGuest =
+    (requester?.role || "").trim().toLowerCase() === "guest" ||
+    requesterUserId.startsWith("guest_");
+
+  if (!isGuest) {
+    return { driveOwnerUserId: requesterUserId, isGuestTemp: false };
+  }
+
+  const configuredOwnerEmail = (
+    process.env.FEEDBACK_OWNER_EMAIL || ""
+  )
+    .trim()
+    .toLowerCase();
+
+  const ownerRow = await db.queryOne<{ user_id: string }>(
+    `SELECT t.user_id
+     FROM user_google_tokens t
+     INNER JOIN users u ON u.id = t.user_id
+     WHERE u.role != 'guest'
+       AND t.needs_reconsent = 0
+       AND t.encrypted_refresh_token IS NOT NULL
+       AND TRIM(t.encrypted_refresh_token) != ''
+       AND (
+         (? != '' AND LOWER(u.email) = ?)
+         OR LOWER(u.role) IN ('owner', 'admin')
+       )
+     ORDER BY
+       CASE
+         WHEN ? != '' AND LOWER(u.email) = ? THEN 0
+         WHEN LOWER(u.role) = 'owner' THEN 1
+         ELSE 2
+       END ASC,
+       u.created_at ASC
+     LIMIT 1`,
+    [
+      configuredOwnerEmail,
+      configuredOwnerEmail,
+      configuredOwnerEmail,
+      configuredOwnerEmail,
+    ]
+  );
+
+  if (!ownerRow?.user_id) {
+    throw new StorageError(
+      "Temporary guest PDF storage is currently unavailable because the workspace owner Drive connection is not active. Please sign in with your own Google account to upload PDFs.",
+      503,
+      "GUEST_DRIVE_UNAVAILABLE"
+    );
+  }
+
+  return { driveOwnerUserId: ownerRow.user_id, isGuestTemp: true };
 }
 
 export async function getUserDriveFolders(
@@ -50,7 +126,7 @@ export async function getUserDriveFolders(
 ): Promise<UserDriveFoldersRecord | null> {
   const db = await getDbClient();
   const row = await db.queryOne<UserDriveFoldersRecord>(
-    `SELECT user_id, root_folder_id, uploads_folder_id, updated_at
+    `SELECT user_id, root_folder_id, uploads_folder_id, guest_temp_folder_id, updated_at
      FROM user_drive_folders
      WHERE user_id = ?
      LIMIT 1`,
@@ -62,23 +138,28 @@ export async function getUserDriveFolders(
 export async function upsertUserDriveFolders(
   userId: string,
   rootFolderId: string,
-  uploadsFolderId: string
+  uploadsFolderId: string,
+  guestTempFolderId?: string | null
 ): Promise<UserDriveFoldersRecord> {
   const updatedAt = nowIso();
   const db = await getDbClient();
+  const normalizedGuestTempId =
+    guestTempFolderId === undefined ? null : guestTempFolderId;
   await db.execute(
-    `INSERT INTO user_drive_folders (user_id, root_folder_id, uploads_folder_id, updated_at)
-     VALUES (?, ?, ?, ?)
+    `INSERT INTO user_drive_folders (user_id, root_folder_id, uploads_folder_id, guest_temp_folder_id, updated_at)
+     VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(user_id) DO UPDATE SET
        root_folder_id = excluded.root_folder_id,
        uploads_folder_id = excluded.uploads_folder_id,
+       guest_temp_folder_id = COALESCE(excluded.guest_temp_folder_id, user_drive_folders.guest_temp_folder_id),
        updated_at = excluded.updated_at`,
-    [userId, rootFolderId, uploadsFolderId, updatedAt]
+    [userId, rootFolderId, uploadsFolderId, normalizedGuestTempId, updatedAt]
   );
   return {
     user_id: userId,
     root_folder_id: rootFolderId,
     uploads_folder_id: uploadsFolderId,
+    guest_temp_folder_id: normalizedGuestTempId,
     updated_at: updatedAt,
   };
 }
@@ -208,16 +289,21 @@ export async function ensureUserDriveFolders(params: {
   accessToken?: string;
   fetchFn?: typeof fetch;
   forceRecreateUploads?: boolean;
+  forceRecreateGuestTemp?: boolean;
   forceRecreateRoot?: boolean;
+  forGuestTemp?: boolean;
 }): Promise<UserDriveFoldersRecord> {
   const fetchFn = params.fetchFn ?? fetch;
   const existing = await getUserDriveFolders(params.userId);
+  const needGuestTemp = Boolean(params.forGuestTemp || params.forceRecreateGuestTemp);
 
   if (
     !params.forceRecreateRoot &&
     !params.forceRecreateUploads &&
+    !params.forceRecreateGuestTemp &&
     existing?.root_folder_id &&
-    existing?.uploads_folder_id
+    existing?.uploads_folder_id &&
+    (!needGuestTemp || existing.guest_temp_folder_id)
   ) {
     return existing;
   }
@@ -230,9 +316,18 @@ export async function ensureUserDriveFolders(params: {
     !params.forceRecreateRoot && existing?.root_folder_id
       ? existing.root_folder_id
       : null;
-  let uploadsFolderId: string | null = null;
+  let uploadsFolderId =
+    !params.forceRecreateRoot && !params.forceRecreateUploads && existing?.uploads_folder_id
+      ? existing.uploads_folder_id
+      : null;
+  let guestTempFolderId =
+    !params.forceRecreateRoot &&
+    !params.forceRecreateGuestTemp &&
+    existing?.guest_temp_folder_id
+      ? existing.guest_temp_folder_id
+      : null;
 
-  if (rootFolderId) {
+  if (rootFolderId && !uploadsFolderId) {
     try {
       uploadsFolderId = await createDriveFolder({
         accessToken,
@@ -244,8 +339,26 @@ export async function ensureUserDriveFolders(params: {
       if (!(err instanceof DriveFolderNotFoundError)) {
         throw err;
       }
-      // Root folder was deleted too; recreate both below.
+      // Root folder was deleted too; recreate everything below.
       rootFolderId = null;
+      guestTempFolderId = null;
+    }
+  }
+
+  if (rootFolderId && needGuestTemp && !guestTempFolderId) {
+    try {
+      guestTempFolderId = await createDriveFolder({
+        accessToken,
+        name: GUEST_TEMP_FOLDER_NAME,
+        parentId: rootFolderId,
+        fetchFn,
+      });
+    } catch (err) {
+      if (!(err instanceof DriveFolderNotFoundError)) {
+        throw err;
+      }
+      rootFolderId = null;
+      uploadsFolderId = null;
     }
   }
 
@@ -266,7 +379,21 @@ export async function ensureUserDriveFolders(params: {
     });
   }
 
-  return await upsertUserDriveFolders(params.userId, rootFolderId, uploadsFolderId);
+  if (needGuestTemp && !guestTempFolderId) {
+    guestTempFolderId = await createDriveFolder({
+      accessToken,
+      name: GUEST_TEMP_FOLDER_NAME,
+      parentId: rootFolderId,
+      fetchFn,
+    });
+  }
+
+  return await upsertUserDriveFolders(
+    params.userId,
+    rootFolderId,
+    uploadsFolderId,
+    guestTempFolderId
+  );
 }
 
 async function initiateResumableUploadSession(params: {
@@ -444,12 +571,20 @@ export async function uploadPdfToGoogleDrive(input: {
   const chunkSize = normalizeChunkSize(input.chunkSizeBytes);
   const safeName = sanitizePdfFileName(input.fileName);
 
-  const accessToken = await getValidGoogleAccessToken(input.userId, { fetchFn });
-  let folders = await ensureUserDriveFolders({
-    userId: input.userId,
-    accessToken,
+  const actor = await resolveDriveStorageActor(input.userId);
+  const accessToken = await getValidGoogleAccessToken(actor.driveOwnerUserId, {
     fetchFn,
   });
+  let folders = await ensureUserDriveFolders({
+    userId: actor.driveOwnerUserId,
+    accessToken,
+    fetchFn,
+    forGuestTemp: actor.isGuestTemp,
+  });
+  const resolveTargetParentId = (f: UserDriveFoldersRecord) =>
+    actor.isGuestTemp
+      ? f.guest_temp_folder_id || f.uploads_folder_id
+      : f.uploads_folder_id;
 
   const chunker = new BoundedStreamChunker(input.stream, chunkSize);
 
@@ -481,7 +616,7 @@ export async function uploadPdfToGoogleDrive(input: {
         uploadUrl = await initiateResumableUploadSession({
           accessToken,
           fileName: safeName,
-          parentId: folders.uploads_folder_id,
+          parentId: resolveTargetParentId(folders),
           fetchFn,
           usingCustomFetch,
         });
@@ -489,15 +624,17 @@ export async function uploadPdfToGoogleDrive(input: {
         if (err instanceof DriveFolderNotFoundError && !retriedFolders) {
           retriedFolders = true;
           folders = await ensureUserDriveFolders({
-            userId: input.userId,
+            userId: actor.driveOwnerUserId,
             accessToken,
             fetchFn,
-            forceRecreateUploads: true,
+            forceRecreateUploads: !actor.isGuestTemp,
+            forceRecreateGuestTemp: actor.isGuestTemp,
+            forGuestTemp: actor.isGuestTemp,
           });
           uploadUrl = await initiateResumableUploadSession({
             accessToken,
             fileName: safeName,
-            parentId: folders.uploads_folder_id,
+            parentId: resolveTargetParentId(folders),
             fetchFn,
             usingCustomFetch,
           });
@@ -544,10 +681,12 @@ export async function uploadPdfToGoogleDrive(input: {
         if (res.status === 404 && bytesSent === 0 && !retriedFolders) {
           retriedFolders = true;
           folders = await ensureUserDriveFolders({
-            userId: input.userId,
+            userId: actor.driveOwnerUserId,
             accessToken,
             fetchFn,
-            forceRecreateUploads: true,
+            forceRecreateUploads: !actor.isGuestTemp,
+            forceRecreateGuestTemp: actor.isGuestTemp,
+            forGuestTemp: actor.isGuestTemp,
           });
           await openSession();
           chunkOffset = 0;
@@ -631,11 +770,12 @@ export async function uploadPdfToGoogleDrive(input: {
             typeof meta.parents[0] === "string" &&
             meta.parents[0].trim()
               ? meta.parents[0].trim()
-              : folders.uploads_folder_id;
+              : resolveTargetParentId(folders);
 
           return {
             driveFileId: meta.id.trim(),
             driveParentId,
+            driveOwnerUserId: actor.isGuestTemp ? actor.driveOwnerUserId : null,
             fileName,
             mimeType,
             sizeBytes,
@@ -716,7 +856,8 @@ export async function downloadPdfRangeFromGoogleDrive(input: {
   }
 
   const fetchFn = input.fetchFn ?? fetch;
-  const accessToken = await getValidGoogleAccessToken(record.user_id, {
+  const tokenUserId = record.drive_owner_user_id || record.user_id;
+  const accessToken = await getValidGoogleAccessToken(tokenUserId, {
     fetchFn,
   });
 
@@ -845,6 +986,34 @@ function finishStream(ws: fs.WriteStream): Promise<void> {
       resolve();
     });
   });
+}
+
+export async function deleteGoogleDriveFileQuietly(input: {
+  record: Pick<
+    StoredPdfFileRecord,
+    "user_id" | "driver" | "drive_file_id" | "drive_owner_user_id"
+  >;
+  fetchFn?: typeof fetch;
+}): Promise<boolean> {
+  if (input.record.driver !== "google_drive" || !input.record.drive_file_id) {
+    return false;
+  }
+  try {
+    const tokenUserId =
+      input.record.drive_owner_user_id || input.record.user_id;
+    const fetchFn = input.fetchFn ?? fetch;
+    const accessToken = await getValidGoogleAccessToken(tokenUserId, {
+      fetchFn,
+    });
+    const url = `${DRIVE_FILES_URL}/${encodeURIComponent(input.record.drive_file_id)}`;
+    const res = await fetchFn(url, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    return res.ok || res.status === 404;
+  } catch {
+    return false;
+  }
 }
 
 export async function downloadDrivePdfToTempFile(input: {

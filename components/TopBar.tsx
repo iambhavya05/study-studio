@@ -179,7 +179,11 @@ export function TopBar({
                 <div className="flex shrink-0 items-center gap-1.5">
                   <span
                     id={accountChipId}
-                    title={initialUser?.email || accountLabel}
+                    title={
+                      initialUser?.role === "guest"
+                        ? "Temporary 24-hour guest testing workspace"
+                        : initialUser?.email || accountLabel
+                    }
                     className="hidden shrink-0 items-center gap-1.5 rounded-full border border-[#e5dfd5] bg-[#faf8f5] py-0.5 pl-0.5 pr-1 text-[11px] font-medium text-[#1c1917] sm:inline-flex xl:pr-2.5"
                   >
                     <span
@@ -191,6 +195,11 @@ export function TopBar({
                     <span className="hidden max-w-[96px] truncate xl:inline">
                       {accountLabel}
                     </span>
+                    {initialUser?.role === "guest" && (
+                      <span className="hidden rounded bg-amber-100 px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-amber-900 xl:inline">
+                        24h
+                      </span>
+                    )}
                   </span>
                   <button
                     type="button"

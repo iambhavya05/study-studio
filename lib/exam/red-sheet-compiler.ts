@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { completeStructuredJson, hasConfiguredApiKey } from "@/lib/ai/provider";
+import { resolveGeminiApiKey } from "@/lib/ai/quota";
 import { getDbClient, type DbClient } from "@/lib/db/client";
 import { getSetting, newId, nowIso } from "@/lib/db";
 import type { VibgyorColor } from "@/types/study-studio-v4";
@@ -783,7 +784,7 @@ async function maybeRefineRedSheetWithAi(params: {
 
   const prompt = `Tighten and polish this Rapid Revision Red Sheet draft while preserving all source facts, VIBGYOR priority tags, corrective traps, and CA/case links:\n\n${params.draftMarkdown}`;
 
-  const geminiKey = ((await getSetting("gemini_api_key")) || "").trim();
+  const geminiKey = (await resolveGeminiApiKey())?.apiKey || "";
   const configuredProvider = ((await getSetting("ai_provider")) || "gemini").trim();
 
   if (geminiKey && configuredProvider === "gemini") {

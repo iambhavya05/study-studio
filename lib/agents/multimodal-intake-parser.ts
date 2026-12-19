@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { hasConfiguredApiKey } from "@/lib/ai/provider";
+import { resolveGeminiApiKey } from "@/lib/ai/quota";
 import { getSetting, newId, nowIso } from "@/lib/db";
 import { getDbClient } from "@/lib/db/client";
 import { extractCleanUrlDocument } from "@/lib/exam/url-extractor";
@@ -1361,11 +1362,11 @@ export async function parseMultimodalIntake(
     warnings,
   });
 
-  const [rawGeminiKey, rawActiveProvider] = await Promise.all([
-    getSetting("gemini_api_key"),
+  const [resolvedGemini, rawActiveProvider] = await Promise.all([
+    resolveGeminiApiKey(),
     getSetting("ai_provider"),
   ]);
-  const geminiKey = (rawGeminiKey || "").trim();
+  const geminiKey = resolvedGemini?.apiKey || "";
   const activeProvider = (rawActiveProvider || "gemini").trim();
   const canRunAi =
     params.useAi !== false &&

@@ -2034,7 +2034,6 @@ export function FeedbackWidget() {
       }
 
       const data = (await res.json()) as { ownerLabel?: string };
-      const resolvedOwner = data.ownerLabel || ownerLabel;
       if (data.ownerLabel) setOwnerLabel(data.ownerLabel);
 
       recordEvent({
@@ -2043,7 +2042,7 @@ export function FeedbackWidget() {
       });
       resetGlitchDraft();
       setPanel("closed");
-      showToast(`Glitch sent to ${resolvedOwner}`);
+      showToast("Glitch sent to flag");
       void refreshMetadata(false);
     } catch {
       setSubmitError("Network error while sending glitch report.");
@@ -2058,7 +2057,6 @@ export function FeedbackWidget() {
     glitchSteps,
     glitchMark,
     glitchSeverity,
-    ownerLabel,
     recordEvent,
     resetGlitchDraft,
     showToast,
@@ -2220,7 +2218,6 @@ export function FeedbackWidget() {
         return;
       }
       const data = (await res.json()) as { ownerLabel?: string };
-      const resolvedOwner = data.ownerLabel || ownerLabel;
       if (data.ownerLabel) setOwnerLabel(data.ownerLabel);
 
       recordEvent({
@@ -2231,7 +2228,7 @@ export function FeedbackWidget() {
       });
       resetComposer();
       setPanel("closed");
-      showToast(`Sent to ${resolvedOwner}`);
+      showToast("Sent to flag");
       void refreshMetadata(false);
     } catch {
       setSubmitError("Network error while sending feedback.");
@@ -2245,7 +2242,6 @@ export function FeedbackWidget() {
     syncSessionToServer,
     note,
     severity,
-    ownerLabel,
     recordEvent,
     resetComposer,
     showToast,
@@ -2740,7 +2736,7 @@ export function FeedbackWidget() {
               )}
               <span>
                 {selectedMark
-                  ? `Send to ${ownerLabel}`
+                  ? "Send to flag"
                   : "Pick a mark to send"}
               </span>
             </button>
@@ -2996,7 +2992,7 @@ export function FeedbackWidget() {
                 ) : (
                   <Send className="h-3.5 w-3.5" />
                 )}
-                <span>Send Glitch to {ownerLabel}</span>
+                <span>Send to flag</span>
               </button>
             </div>
           </div>
@@ -3016,7 +3012,7 @@ export function FeedbackWidget() {
                 Beta Feedback
               </p>
               <p className="text-[11px] text-[#78716c]">
-                Direct to {ownerLabel}
+                Flag UI or record glitches
               </p>
             </div>
             <button

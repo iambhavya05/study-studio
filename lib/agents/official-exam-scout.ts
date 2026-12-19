@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { hasConfiguredApiKey } from "@/lib/ai/provider";
+import { resolveGeminiApiKey } from "@/lib/ai/quota";
 import { EntityNotFoundError } from "@/lib/auth/guards";
 import {
   getSetting,
@@ -814,11 +815,11 @@ async function extractAiCandidateUpdates(params: {
   stages: ExamStage[];
 }): Promise<CandidateNoticeUpdate[]> {
   if (!(await hasConfiguredApiKey())) return [];
-  const [rawGeminiKey, rawActiveProvider] = await Promise.all([
-    getSetting("gemini_api_key"),
+  const [resolvedGemini, rawActiveProvider] = await Promise.all([
+    resolveGeminiApiKey(),
     getSetting("ai_provider"),
   ]);
-  const geminiKey = (rawGeminiKey || "").trim();
+  const geminiKey = resolvedGemini?.apiKey || "";
   const activeProvider = (rawActiveProvider || "gemini").trim();
   if (!geminiKey || activeProvider !== "gemini") return [];
 
@@ -2739,11 +2740,11 @@ export async function scoutExamBlueprintBundle(
   });
   let bundle: ExamScoutBundle = baseline;
 
-  const [rawGeminiKey, rawActiveProvider] = await Promise.all([
-    getSetting("gemini_api_key"),
+  const [resolvedGemini, rawActiveProvider] = await Promise.all([
+    resolveGeminiApiKey(),
     getSetting("ai_provider"),
   ]);
-  const geminiKey = (rawGeminiKey || "").trim();
+  const geminiKey = resolvedGemini?.apiKey || "";
   const activeProvider = (rawActiveProvider || "gemini").trim();
   const canRunAi =
     params.useAi !== false &&

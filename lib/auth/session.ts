@@ -19,6 +19,7 @@ import type { UserProfile } from "@/types/study-studio-v5";
 
 export const SESSION_COOKIE_NAME = "study_studio_session";
 export const SESSION_MAX_AGE_SEC = 60 * 60 * 24 * 30; // 30 days
+export const GUEST_SESSION_TTL_SEC = 60 * 60 * 24; // 24 hours
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DUMMY_SCRYPT_HASH = `scrypt:${"0".repeat(32)}:${"0".repeat(128)}`;
@@ -182,7 +183,10 @@ export async function extractSessionToken(
   }
 }
 
-export async function createUserSession(userId: string): Promise<{
+export async function createUserSession(
+  userId: string,
+  opts?: { ttlSec?: number }
+): Promise<{
   rawToken: string;
   expiresAt: string;
 }> {
@@ -190,9 +194,13 @@ export async function createUserSession(userId: string): Promise<{
   const rawToken = crypto.randomBytes(32).toString("base64url");
   const tokenHash = hashSessionToken(rawToken);
   const createdAt = nowIso();
-  const expiresAt = new Date(
-    Date.now() + SESSION_MAX_AGE_SEC * 1000
-  ).toISOString();
+  const ttlSec =
+    typeof opts?.ttlSec === "number" &&
+    Number.isFinite(opts.ttlSec) &&
+    opts.ttlSec > 0
+      ? opts.ttlSec
+      : SESSION_MAX_AGE_SEC;
+  const expiresAt = new Date(Date.now() + ttlSec * 1000).toISOString();
 
   await db.execute(
     `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at)
@@ -229,16 +237,22 @@ export function setSessionCookie(
   res: NextResponse,
   rawToken: string,
   expiresAt?: string,
-  options?: { secure?: boolean }
+  options?: { secure?: boolean; maxAgeSec?: number }
 ): void {
   const parsedExpires = expiresAt ? new Date(expiresAt) : undefined;
   const isSecure = options?.secure ?? process.env.VERCEL === "1";
+  const maxAge =
+    typeof options?.maxAgeSec === "number" &&
+    Number.isFinite(options.maxAgeSec) &&
+    options.maxAgeSec > 0
+      ? options.maxAgeSec
+      : SESSION_MAX_AGE_SEC;
   res.cookies.set(SESSION_COOKIE_NAME, rawToken, {
     httpOnly: true,
     sameSite: "lax",
     secure: isSecure,
     path: "/",
-    maxAge: SESSION_MAX_AGE_SEC,
+    maxAge,
     ...(parsedExpires && !Number.isNaN(parsedExpires.getTime())
       ? { expires: parsedExpires }
       : {}),
@@ -769,4 +783,118 @@ export async function updateUserDisplayName(
   }
 
   return mapUserRow(updated);
+}
+
+/**
+ * Deletes expired temporary guest workspaces (including stored PDF assets in
+ * local disk or the workspace owner's temporary Drive folder).
+ */
+export async function cleanupExpiredGuestUsers(
+  maxAgeMs: number = GUEST_SESSION_TTL_SEC * 1000
+): Promise<number> {
+  const db = await getDbClient();
+  const cutoffIso = new Date(Date.now() - Math.max(0, maxAgeMs)).toISOString();
+  const expiredRows = await db.query<{ id: string }>(
+    `SELECT id
+     FROM users
+     WHERE role = 'guest' AND id != ? AND created_at <= ?
+     ORDER BY created_at ASC
+     LIMIT 20`,
+    [LOCAL_GUEST_USER_ID, cutoffIso]
+  );
+  if (expiredRows.length === 0) {
+    return 0;
+  }
+
+  const { deleteStoredPdfAssetQuietly, listStoredPdfFilesByUser } = await import(
+    "@/lib/storage"
+  );
+
+  let cleaned = 0;
+  for (const guest of expiredRows) {
+    const pdfRows = await listStoredPdfFilesByUser(guest.id).catch(() => []);
+    for (const pdf of pdfRows) {
+      await deleteStoredPdfAssetQuietly(pdf).catch(() => {});
+    }
+
+    await db.transaction(async (tx) => {
+      await tx.execute("DELETE FROM stored_pdf_files WHERE user_id = ?", [
+        guest.id,
+      ]);
+      await tx.execute("DELETE FROM ca_clippings WHERE user_id = ?", [guest.id]);
+      await tx.execute("DELETE FROM ca_ingestion_jobs WHERE user_id = ?", [
+        guest.id,
+      ]);
+      await tx.execute("DELETE FROM blueprint_intake_uploads WHERE user_id = ?", [
+        guest.id,
+      ]);
+      await tx.execute("DELETE FROM time_events WHERE user_id = ?", [guest.id]);
+      await tx.execute("DELETE FROM goal_tracks WHERE user_id = ?", [guest.id]);
+      await tx.execute("DELETE FROM exam_profiles WHERE user_id = ?", [
+        guest.id,
+      ]);
+      await tx.execute("DELETE FROM subjects WHERE user_id = ?", [guest.id]);
+      await tx.execute("DELETE FROM storage_egress_daily WHERE user_id = ?", [
+        guest.id,
+      ]);
+      await tx.execute(
+        "DELETE FROM users WHERE id = ? AND role = 'guest'",
+        [guest.id]
+      );
+    });
+    cleaned += 1;
+  }
+
+  return cleaned;
+}
+
+/**
+ * Provisions a fresh, isolated 24-hour temporary guest account and session so
+ * testers can try all Study Studio features without registering.
+ */
+export async function createGuestTestingSession(opts?: {
+  ttlSec?: number;
+}): Promise<{
+  user: UserProfile;
+  rawToken: string;
+  expiresAt: string;
+}> {
+  await cleanupExpiredGuestUsers().catch(() => 0);
+
+  const db = await getDbClient();
+  const rawUuid = crypto.randomUUID();
+  const id = `guest_${rawUuid}`;
+  const shortTag = rawUuid.replace(/-/g, "").slice(0, 12);
+  const email = `guest+${shortTag}@temp.study-studio.local`;
+  const ts = nowIso();
+  const ttlSec =
+    typeof opts?.ttlSec === "number" &&
+    Number.isFinite(opts.ttlSec) &&
+    opts.ttlSec > 0
+      ? opts.ttlSec
+      : GUEST_SESSION_TTL_SEC;
+
+  await db.execute(
+    `INSERT INTO users (id, email, display_name, avatar_url, password_hash, google_sub, email_verified_at, role, created_at, updated_at)
+     VALUES (?, ?, 'Guest Tester', NULL, NULL, NULL, ?, 'guest', ?, ?)`,
+    [id, email, ts, ts, ts]
+  );
+
+  const row = await db.queryOne<UserRow>(
+    `SELECT id, email, display_name, avatar_url, email_verified_at, role, created_at, updated_at
+     FROM users
+     WHERE id = ?
+     LIMIT 1`,
+    [id]
+  );
+  if (!row) {
+    throw new Error("Failed to read newly created guest session user.");
+  }
+
+  const { rawToken, expiresAt } = await createUserSession(id, { ttlSec });
+  return {
+    user: mapUserRow(row),
+    rawToken,
+    expiresAt,
+  };
 }

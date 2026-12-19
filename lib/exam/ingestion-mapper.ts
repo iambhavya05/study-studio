@@ -2,6 +2,7 @@ import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { getSetting, newId, nowIso } from "@/lib/db";
 import { getDbClient } from "@/lib/db/client";
 import { completeStructuredJson, hasConfiguredApiKey } from "@/lib/ai/provider";
+import { resolveGeminiApiKey } from "@/lib/ai/quota";
 import { detectMojibake } from "@/lib/pdf/mojibake";
 import type {
   LearningNode,
@@ -296,11 +297,11 @@ async function callFastStructuredJson<T>(opts: {
   temperature?: number;
   maxTokens?: number;
 }): Promise<T | null> {
-  const [rawGeminiKey, rawConfiguredProvider] = await Promise.all([
-    getSetting("gemini_api_key"),
+  const [resolvedGemini, rawConfiguredProvider] = await Promise.all([
+    resolveGeminiApiKey(),
     getSetting("ai_provider"),
   ]);
-  const geminiKey = (rawGeminiKey || "").trim();
+  const geminiKey = resolvedGemini?.apiKey || "";
   const configuredProvider = (rawConfiguredProvider || "gemini").trim();
 
   if (geminiKey && configuredProvider === "gemini") {

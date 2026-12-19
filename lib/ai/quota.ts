@@ -1,4 +1,5 @@
 import {
+  getActiveUserScope,
   getProviderKeySettingName,
   LOCAL_GUEST_USER_ID,
   nowIso,
@@ -115,6 +116,28 @@ export function getManagedGeminiApiKey(): string | null {
     ""
   ).trim();
   return key || null;
+}
+
+/**
+ * Resolves the active Gemini API key for the explicit or ambient user scope:
+ * prefers the user's BYOK `gemini_api_key` setting and falls back to the
+ * platform-managed `GEMINI_API_KEY` / `GOOGLE_API_KEY` env secret.
+ */
+export async function resolveGeminiApiKey(
+  explicitUserId?: string | null
+): Promise<{ apiKey: string; isByok: boolean } | null> {
+  const effectiveUserId =
+    explicitUserId !== undefined ? explicitUserId : getActiveUserScope();
+  const normalizedUserId = normalizeUserId(effectiveUserId);
+  const byokKey = await readUserSettingValue(normalizedUserId, "gemini_api_key");
+  if (byokKey) {
+    return { apiKey: byokKey, isByok: true };
+  }
+  const managedKey = getManagedGeminiApiKey();
+  if (managedKey) {
+    return { apiKey: managedKey, isByok: false };
+  }
+  return null;
 }
 
 async function readUserSettingValue(

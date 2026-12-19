@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { hasConfiguredApiKey } from "@/lib/ai/provider";
+import { resolveGeminiApiKey } from "@/lib/ai/quota";
 import { getSetting, newId, nowIso } from "@/lib/db";
 import { getDbClient } from "@/lib/db/client";
 import { computeCutoffRoiSummary } from "@/lib/exam/cutoff-roi";
@@ -1829,11 +1830,11 @@ async function maybeEnrichWithGemini(params: {
   snapshot: Record<string, unknown>;
 }): Promise<CoachingSkillOutput> {
   if (!(await hasConfiguredApiKey())) return params.baseline;
-  const [rawGeminiKey, rawActiveProvider] = await Promise.all([
-    getSetting("gemini_api_key"),
+  const [resolvedGemini, rawActiveProvider] = await Promise.all([
+    resolveGeminiApiKey(),
     getSetting("ai_provider"),
   ]);
-  const geminiKey = (rawGeminiKey || "").trim();
+  const geminiKey = resolvedGemini?.apiKey || "";
   const activeProvider = (rawActiveProvider || "gemini").trim();
   if (!geminiKey || activeProvider !== "gemini") return params.baseline;
 

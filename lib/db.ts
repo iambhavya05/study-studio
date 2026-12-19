@@ -1791,6 +1791,7 @@ function initSchema(db: Database.Database) {
       user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
       root_folder_id TEXT NOT NULL,
       uploads_folder_id TEXT NOT NULL,
+      guest_temp_folder_id TEXT,
       updated_at TEXT NOT NULL
     );
 
@@ -1801,6 +1802,7 @@ function initSchema(db: Database.Database) {
       driver TEXT NOT NULL CHECK(driver IN ('local', 'google_drive')),
       drive_file_id TEXT,
       drive_parent_id TEXT,
+      drive_owner_user_id TEXT,
       local_rel_path TEXT,
       file_name TEXT NOT NULL,
       mime_type TEXT NOT NULL,
@@ -1813,6 +1815,7 @@ function initSchema(db: Database.Database) {
 
     CREATE INDEX IF NOT EXISTS idx_stored_pdf_files_user ON stored_pdf_files(user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_stored_pdf_files_subject ON stored_pdf_files(subject_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_users_role_created ON users(role, created_at);
 
     CREATE TABLE IF NOT EXISTS storage_egress_daily (
       user_id TEXT NOT NULL,
@@ -1968,6 +1971,12 @@ function initSchema(db: Database.Database) {
   ensureColumns("blueprint_intake_uploads", [
     { name: "user_id", ddl: "user_id TEXT NOT NULL DEFAULT '__local__'" },
   ]);
+  ensureColumns("user_drive_folders", [
+    { name: "guest_temp_folder_id", ddl: "guest_temp_folder_id TEXT" },
+  ]);
+  ensureColumns("stored_pdf_files", [
+    { name: "drive_owner_user_id", ddl: "drive_owner_user_id TEXT" },
+  ]);
 
   db.exec(`
     INSERT OR IGNORE INTO users (id, email, display_name, avatar_url, password_hash, google_sub, role, created_at, updated_at)
@@ -1976,6 +1985,7 @@ function initSchema(db: Database.Database) {
     CREATE INDEX IF NOT EXISTS idx_exam_profiles_user ON exam_profiles(user_id, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_time_events_user ON time_events(user_id, started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_blueprint_intake_user ON blueprint_intake_uploads(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_stored_pdf_files_drive_owner ON stored_pdf_files(drive_owner_user_id, created_at DESC);
 
     UPDATE subjects SET user_id = '__local__' WHERE user_id IS NULL OR TRIM(user_id) = '';
     UPDATE exam_profiles SET user_id = '__local__' WHERE user_id IS NULL OR TRIM(user_id) = '';
@@ -2082,7 +2092,7 @@ function isScopedUserId(userId?: string | null): userId is string {
 export async function countUsers(): Promise<number> {
   const db = await getDbClient();
   const row = await db.queryOne<{ cnt: number }>(
-    "SELECT COUNT(*) AS cnt FROM users WHERE id != ?",
+    "SELECT COUNT(*) AS cnt FROM users WHERE id != ? AND role != 'guest'",
     [LOCAL_GUEST_USER_ID]
   );
   return Number(row?.cnt ?? 0);
@@ -2094,7 +2104,7 @@ export async function claimLegacyWorkspaceForFirstUser(
   const db = await getDbClient();
   await db.transaction(async (tx) => {
     const userRow = await tx.queryOne<{ cnt: number }>(
-      "SELECT COUNT(*) AS cnt FROM users WHERE id != ?",
+      "SELECT COUNT(*) AS cnt FROM users WHERE id != ? AND role != 'guest'",
       [LOCAL_GUEST_USER_ID]
     );
     if (Number(userRow?.cnt ?? 0) > 1) {

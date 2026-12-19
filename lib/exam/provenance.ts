@@ -3,6 +3,7 @@ import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { getDbClient } from "@/lib/db/client";
 import { getSetting } from "@/lib/db";
 import { completeStructuredJson, hasConfiguredApiKey } from "@/lib/ai/provider";
+import { resolveGeminiApiKey } from "@/lib/ai/quota";
 import { detectMojibake } from "@/lib/pdf/mojibake";
 import type {
   ProvenanceBlock,
@@ -210,7 +211,7 @@ export async function callTieredGeminiJson<T>(opts: {
   temperature?: number;
   maxTokens?: number;
 }): Promise<T | null> {
-  const geminiKey = ((await getSetting("gemini_api_key")) || "").trim();
+  const geminiKey = (await resolveGeminiApiKey())?.apiKey || "";
   const configuredProvider = ((await getSetting("ai_provider")) || "gemini").trim();
 
   if (geminiKey && configuredProvider === "gemini") {

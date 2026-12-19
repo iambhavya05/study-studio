@@ -1,10 +1,12 @@
 import { newId, nowIso } from "@/lib/db";
 import { getDbClient } from "@/lib/db/client";
 import {
+  deleteGoogleDriveFileQuietly,
   downloadDrivePdfToTempFile,
   downloadPdfRangeFromGoogleDrive,
   ensureUserDriveFolders,
   getUserDriveFolders,
+  resolveDriveStorageActor,
   uploadPdfToGoogleDrive,
   upsertUserDriveFolders,
 } from "./google-drive-driver";
@@ -27,8 +29,10 @@ import {
 
 export * from "./types";
 export {
+  deleteGoogleDriveFileQuietly,
   ensureUserDriveFolders,
   getUserDriveFolders,
+  resolveDriveStorageActor,
   upsertUserDriveFolders,
   downloadDrivePdfToTempFile,
   downloadPdfRangeFromGoogleDrive,
@@ -51,7 +55,7 @@ export async function getStoredPdfFileById(
   const db = await getDbClient();
   const row = await db.queryOne<StoredPdfFileRecord>(
     `SELECT id, user_id, subject_id, driver, drive_file_id, drive_parent_id,
-            local_rel_path, file_name, mime_type, size_bytes, status,
+            drive_owner_user_id, local_rel_path, file_name, mime_type, size_bytes, status,
             unavailable_reason, created_at, updated_at
      FROM stored_pdf_files
      WHERE id = ?
@@ -67,7 +71,7 @@ export async function listStoredPdfFilesByUser(
   const db = await getDbClient();
   return db.query<StoredPdfFileRecord>(
     `SELECT id, user_id, subject_id, driver, drive_file_id, drive_parent_id,
-            local_rel_path, file_name, mime_type, size_bytes, status,
+            drive_owner_user_id, local_rel_path, file_name, mime_type, size_bytes, status,
             unavailable_reason, created_at, updated_at
      FROM stored_pdf_files
      WHERE user_id = ?
@@ -219,16 +223,17 @@ export async function uploadPdfStream(
     await db.execute(
       `INSERT INTO stored_pdf_files (
         id, user_id, subject_id, driver,
-        drive_file_id, drive_parent_id, local_rel_path,
+        drive_file_id, drive_parent_id, drive_owner_user_id, local_rel_path,
         file_name, mime_type, size_bytes,
         status, unavailable_reason, created_at, updated_at
-      ) VALUES (?, ?, ?, 'google_drive', ?, ?, NULL, ?, ?, ?, 'available', NULL, ?, ?)`,
+      ) VALUES (?, ?, ?, 'google_drive', ?, ?, ?, NULL, ?, ?, ?, 'available', NULL, ?, ?)`,
       [
         id,
         input.userId,
         subjectId,
         uploaded.driveFileId,
         uploaded.driveParentId,
+        uploaded.driveOwnerUserId,
         uploaded.fileName,
         uploaded.mimeType,
         uploaded.sizeBytes,
@@ -257,10 +262,10 @@ export async function uploadPdfStream(
     await db.execute(
       `INSERT INTO stored_pdf_files (
         id, user_id, subject_id, driver,
-        drive_file_id, drive_parent_id, local_rel_path,
+        drive_file_id, drive_parent_id, drive_owner_user_id, local_rel_path,
         file_name, mime_type, size_bytes,
         status, unavailable_reason, created_at, updated_at
-      ) VALUES (?, ?, ?, 'local', NULL, NULL, ?, ?, ?, ?, 'available', NULL, ?, ?)`,
+      ) VALUES (?, ?, ?, 'local', NULL, NULL, NULL, ?, ?, ?, ?, 'available', NULL, ?, ?)`,
       [
         id,
         input.userId,
@@ -369,4 +374,18 @@ export async function materializePdfToTempFile(
     isTempFile: false,
     cleanup: async () => {},
   };
+}
+
+export async function deleteStoredPdfAssetQuietly(
+  record: StoredPdfFileRecord,
+  opts?: { fetchFn?: typeof fetch }
+): Promise<void> {
+  if (record.driver === "google_drive") {
+    await deleteGoogleDriveFileQuietly({
+      record,
+      fetchFn: opts?.fetchFn,
+    });
+    return;
+  }
+  deleteLocalPdfQuietly(record.local_rel_path);
 }

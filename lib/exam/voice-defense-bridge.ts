@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { completeStructuredJson, hasConfiguredApiKey } from "@/lib/ai/provider";
+import { resolveGeminiApiKey } from "@/lib/ai/quota";
 import { getDbClient, type DbClient } from "@/lib/db/client";
 import { getSetting, newId, nowIso } from "@/lib/db";
 import { recomputeTrackSupplyCountsAndRollups } from "@/lib/exam/syllabus-graph";
@@ -466,7 +467,7 @@ async function maybeEvaluateVoiceDefenseWithAi(params: {
   const prompt = `Grade this 2-minute oral defense transcript:\n\n${transcript}`;
 
   let raw = "";
-  const geminiKey = ((await getSetting("gemini_api_key")) || "").trim();
+  const geminiKey = (await resolveGeminiApiKey())?.apiKey || "";
   const configuredProvider = ((await getSetting("ai_provider")) || "gemini").trim();
 
   if (geminiKey && configuredProvider === "gemini") {

@@ -2,6 +2,7 @@ import path from "node:path";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { parseHtmlDocument } from "@/lib/html/parse-html";
 import { hasConfiguredApiKey } from "@/lib/ai/provider";
+import { resolveGeminiApiKey } from "@/lib/ai/quota";
 import { getSetting } from "@/lib/db";
 import {
   assertSafeExternalUrl,
@@ -692,7 +693,7 @@ export async function extractCleanUrlDocument(
       options?.useOcr !== false &&
       buf.byteLength <= DEFAULT_MAX_URL_BYTES
     ) {
-      const geminiKey = ((await getSetting("gemini_api_key")) || "").trim();
+      const geminiKey = (await resolveGeminiApiKey())?.apiKey || "";
       const activeProvider = (
         (await getSetting("ai_provider")) || "gemini"
       ).trim();

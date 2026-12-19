@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { completeStructuredJson, hasConfiguredApiKey } from "@/lib/ai/provider";
+import { resolveGeminiApiKey } from "@/lib/ai/quota";
 import { getDbClient } from "@/lib/db/client";
 import { getSetting } from "@/lib/db";
 import type {
@@ -305,7 +306,7 @@ export async function runBlindSolverPass(input: {
     options: input.options.map((text, index) => ({ index, text })),
   });
 
-  const geminiKey = ((await getSetting("gemini_api_key")) || "").trim();
+  const geminiKey = (await resolveGeminiApiKey())?.apiKey || "";
   const configuredProvider = ((await getSetting("ai_provider")) || "gemini").trim();
   let rawText = "";
 
@@ -992,7 +993,7 @@ export async function generateVerifiedMCQs(
   const avoidStems = [...(input.avoidStems || [])];
   const avoidSet = new Set(avoidStems.map(normalizeStemKey));
 
-  const geminiKey = ((await getSetting("gemini_api_key")) || "").trim();
+  const geminiKey = (await resolveGeminiApiKey())?.apiKey || "";
   const canUseAi = (await hasConfiguredApiKey()) || Boolean(geminiKey);
   const aiTargetCount = canUseAi
     ? Math.min(count, input.maxAiQuestions ?? count)

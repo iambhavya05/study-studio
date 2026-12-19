@@ -459,14 +459,16 @@ dialog::backdrop {
   .bg-emerald-50 {
     background-color: light-dark(#ecfdf5, rgb(16 185 129 / 0.14));
   }
-  .bg-emerald-50\/70 {
-    background-color: light-dark(rgb(236 253 245 / 0.7), rgb(16 185 129 / 0.12));
+  .bg-emerald-50\/70,
+  .hover\:bg-emerald-50\/70:hover {
+    background-color: light-dark(rgb(236 253 245 / 0.7), rgb(16 185 129 / 0.14));
   }
   .border-emerald-200 {
     border-color: light-dark(#a7f3d0, rgb(16 185 129 / 0.34));
   }
   .text-emerald-800,
-  .text-emerald-900 {
+  .text-emerald-900,
+  .text-emerald-950 {
     color: light-dark(#065f46, #6ee7b7);
   }
 
@@ -475,8 +477,14 @@ dialog::backdrop {
   }
   .bg-rose-50\/40,
   .bg-rose-50\/70,
-  .bg-rose-50\/80 {
-    background-color: light-dark(rgb(255 241 242 / 0.7), rgb(244 63 94 / 0.12));
+  .bg-rose-50\/80,
+  .hover\:bg-rose-50\/70:hover,
+  .hover\:bg-rose-50:hover {
+    background-color: light-dark(rgb(255 241 242 / 0.7), rgb(244 63 94 / 0.14));
+  }
+  .bg-rose-100,
+  .hover\:bg-rose-100:hover {
+    background-color: light-dark(#ffe4e6, rgb(244 63 94 / 0.22));
   }
   .border-rose-200,
   .border-rose-300 {
@@ -484,30 +492,44 @@ dialog::backdrop {
   }
   .text-rose-700,
   .text-rose-800,
-  .text-rose-900 {
+  .text-rose-900,
+  .text-rose-950 {
     color: light-dark(#9f1239, #fda4af);
   }
 
   .bg-amber-50 {
     background-color: light-dark(#fffbeb, rgb(245 158 11 / 0.14));
   }
+  .bg-amber-100 {
+    background-color: light-dark(#fef3c7, rgb(245 158 11 / 0.22));
+  }
+  .bg-amber-50\/70,
+  .hover\:bg-amber-50\/70:hover {
+    background-color: light-dark(rgb(255 251 235 / 0.7), rgb(245 158 11 / 0.14));
+  }
   .border-amber-200 {
     border-color: light-dark(#fde68a, rgb(245 158 11 / 0.35));
   }
   .text-amber-700,
   .text-amber-800,
-  .text-amber-900 {
+  .text-amber-900,
+  .text-amber-950 {
     color: light-dark(#92400e, #fcd34d);
   }
 
   .bg-sky-50 {
     background-color: light-dark(#f0f9ff, rgb(14 165 233 / 0.14));
   }
+  .bg-sky-50\/70,
+  .hover\:bg-sky-50\/70:hover {
+    background-color: light-dark(rgb(240 249 255 / 0.7), rgb(14 165 233 / 0.14));
+  }
   .border-sky-200 {
     border-color: light-dark(#bae6fd, rgb(14 165 233 / 0.35));
   }
   .text-sky-800,
-  .text-sky-900 {
+  .text-sky-900,
+  .text-sky-950 {
     color: light-dark(#075985, #7dd3fc);
   }
 

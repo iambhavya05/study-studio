@@ -1,5 +1,6 @@
 import { types, type Pool, type PoolClient, type QueryResultRow } from "pg";
 import {
+  getActiveTxClient,
   runWithDbTransactionClient,
   type DbClient,
   type FullTextSearchOptions,
@@ -159,6 +160,21 @@ export function createPostgresDbClient(poolOverride?: Pool): DbClient {
   ensurePgTypeParsers();
 
   const resolvePool = (): Pool => poolOverride ?? getPgPool();
+  const boundClients = new WeakSet<DbClient>();
+
+  function getReusableBoundClient(): DbClient | undefined {
+    const activeTx = getActiveTxClient();
+    return activeTx && boundClients.has(activeTx) ? activeTx : undefined;
+  }
+
+  function registerBoundClient(
+    client: PoolClient,
+    savepointCounter: { value: number }
+  ): DbClient {
+    const bound = buildBoundPgClient(client, savepointCounter);
+    boundClients.add(bound);
+    return bound;
+  }
 
   async function withScopedClient<T>(
     fn: (client: PoolClient, savepointCounter: { value: number }) => Promise<T>
@@ -199,8 +215,10 @@ export function createPostgresDbClient(poolOverride?: Pool): DbClient {
       sql: string,
       params: readonly unknown[] = []
     ): Promise<T[]> {
+      const reused = getReusableBoundClient();
+      if (reused) return reused.query<T>(sql, params);
       return withScopedClient(async (client, sp) =>
-        buildBoundPgClient(client, sp).query<T>(sql, params)
+        registerBoundClient(client, sp).query<T>(sql, params)
       );
     },
 
@@ -208,8 +226,10 @@ export function createPostgresDbClient(poolOverride?: Pool): DbClient {
       sql: string,
       params: readonly unknown[] = []
     ): Promise<T | null> {
+      const reused = getReusableBoundClient();
+      if (reused) return reused.queryOne<T>(sql, params);
       return withScopedClient(async (client, sp) =>
-        buildBoundPgClient(client, sp).queryOne<T>(sql, params)
+        registerBoundClient(client, sp).queryOne<T>(sql, params)
       );
     },
 
@@ -217,22 +237,28 @@ export function createPostgresDbClient(poolOverride?: Pool): DbClient {
       sql: string,
       params: readonly unknown[] = []
     ): Promise<RunResult> {
+      const reused = getReusableBoundClient();
+      if (reused) return reused.execute(sql, params);
       return withScopedClient(async (client, sp) =>
-        buildBoundPgClient(client, sp).execute(sql, params)
+        registerBoundClient(client, sp).execute(sql, params)
       );
     },
 
     async exec(sql: string): Promise<void> {
+      const reused = getReusableBoundClient();
+      if (reused) return reused.exec(sql);
       return withScopedClient(async (client, sp) =>
-        buildBoundPgClient(client, sp).exec(sql)
+        registerBoundClient(client, sp).exec(sql)
       );
     },
 
     async transaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
+      const reused = getReusableBoundClient();
+      if (reused) return reused.transaction(fn);
       const scope = await resolveCurrentUserScope();
       const client = await resolvePool().connect();
       const savepointCounter = { value: 0 };
-      const bound = buildBoundPgClient(client, savepointCounter);
+      const bound = registerBoundClient(client, savepointCounter);
 
       try {
         await client.query("BEGIN");
@@ -257,8 +283,10 @@ export function createPostgresDbClient(poolOverride?: Pool): DbClient {
       rawQuery: string,
       opts: FullTextSearchOptions = {}
     ): Promise<SearchHitRow[]> {
+      const reused = getReusableBoundClient();
+      if (reused) return reused.searchFullText(rawQuery, opts);
       return withScopedClient(async (client, sp) =>
-        buildBoundPgClient(client, sp).searchFullText(rawQuery, opts)
+        registerBoundClient(client, sp).searchFullText(rawQuery, opts)
       );
     },
   };

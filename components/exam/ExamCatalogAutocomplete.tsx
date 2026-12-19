@@ -39,7 +39,7 @@ export function ExamCatalogAutocomplete({
   onChange,
   selectedSlug = null,
   onSelectCatalogEntry,
-  placeholder = "Search exams (e.g., NLSAT, IAS, RJS, SAT, JEE, NEET, CA, 수능, 高考)...",
+  placeholder = "Search exam (e.g., IAS, SAT, JEE)",
   inputId,
   disabled = false,
 }: ExamCatalogAutocompleteProps) {
@@ -52,6 +52,9 @@ export function ExamCatalogAutocomplete({
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const searchAbortRef = useRef<AbortController | null>(null);
   const detailAbortRef = useRef<AbortController | null>(null);
+  const searchSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const [isOpen, setIsOpen] = useState(false);
   const [results, setResults] = useState<ExamCatalogSearchResult[]>([]);
@@ -64,6 +67,32 @@ export function ExamCatalogAutocomplete({
   const showCustomOption = trimmedQuery.length > 0;
   const totalOptions = results.length + (showCustomOption ? 1 : 0);
 
+  function cancelSearchRequest() {
+    searchSeqRef.current += 1;
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = null;
+  }
+
+  function cancelDetailRequest() {
+    detailSeqRef.current += 1;
+    detailAbortRef.current?.abort();
+    detailAbortRef.current = null;
+  }
+
+  // Abort any in-flight search or detail request on unmount
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      searchSeqRef.current += 1;
+      detailSeqRef.current += 1;
+      searchAbortRef.current?.abort();
+      searchAbortRef.current = null;
+      detailAbortRef.current?.abort();
+      detailAbortRef.current = null;
+    };
+  }, []);
+
   // Close dropdown on outside pointer click
   useEffect(() => {
     function handleOutsidePointerDown(event: MouseEvent) {
@@ -71,6 +100,10 @@ export function ExamCatalogAutocomplete({
         containerRef.current &&
         !containerRef.current.contains(event.target as Node)
       ) {
+        cancelSearchRequest();
+        cancelDetailRequest();
+        setSearching(false);
+        setSelectingSlug(null);
         setIsOpen(false);
         setActiveIndex(-1);
       }
@@ -84,23 +117,50 @@ export function ExamCatalogAutocomplete({
   // Debounced search fetch whenever dropdown is open or query changes while open
   useEffect(() => {
     if (!isOpen || disabled) {
+      cancelSearchRequest();
       return;
     }
 
-    const controller = new AbortController();
     searchAbortRef.current?.abort();
+    const controller = new AbortController();
     searchAbortRef.current = controller;
+    const seq = ++searchSeqRef.current;
 
     const timer = window.setTimeout(() => {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        seq !== searchSeqRef.current
+      ) {
+        return;
+      }
       setSearching(true);
       setFetchError(null);
       const url = `/api/exam-catalog/search?q=${encodeURIComponent(trimmedQuery)}&limit=14`;
       fetch(url, { signal: controller.signal })
         .then(async (res) => {
-          const data = (await res.json()) as {
+          const rawText = await res.text();
+          let data: {
             results?: ExamCatalogSearchResult[];
             error?: string;
-          };
+          } = {};
+          if (rawText.trim().startsWith("{")) {
+            try {
+              data = JSON.parse(rawText) as {
+                results?: ExamCatalogSearchResult[];
+                error?: string;
+              };
+            } catch {
+              data = {};
+            }
+          }
+          if (
+            !mountedRef.current ||
+            controller.signal.aborted ||
+            seq !== searchSeqRef.current
+          ) {
+            return;
+          }
           if (!res.ok) {
             throw new Error(data.error || "Failed to search exam catalog.");
           }
@@ -114,7 +174,13 @@ export function ExamCatalogAutocomplete({
           });
         })
         .catch((err: unknown) => {
-          if (err instanceof DOMException && err.name === "AbortError") {
+          if (
+            !mountedRef.current ||
+            controller.signal.aborted ||
+            seq !== searchSeqRef.current ||
+            (err instanceof DOMException && err.name === "AbortError") ||
+            (err instanceof Error && err.name === "AbortError")
+          ) {
             return;
           }
           setFetchError(
@@ -122,7 +188,14 @@ export function ExamCatalogAutocomplete({
           );
         })
         .finally(() => {
-          if (!controller.signal.aborted) {
+          if (searchAbortRef.current === controller) {
+            searchAbortRef.current = null;
+          }
+          if (
+            mountedRef.current &&
+            !controller.signal.aborted &&
+            seq === searchSeqRef.current
+          ) {
             setSearching(false);
           }
         });
@@ -130,7 +203,13 @@ export function ExamCatalogAutocomplete({
 
     return () => {
       window.clearTimeout(timer);
+      if (seq === searchSeqRef.current) {
+        searchSeqRef.current += 1;
+      }
       controller.abort();
+      if (searchAbortRef.current === controller) {
+        searchAbortRef.current = null;
+      }
     };
   }, [isOpen, trimmedQuery, disabled]);
 
@@ -145,9 +224,13 @@ export function ExamCatalogAutocomplete({
 
   async function selectCatalogItem(item: ExamCatalogSearchResult) {
     if (disabled) return;
-    detailAbortRef.current?.abort();
+    cancelSearchRequest();
+    cancelDetailRequest();
+    setSearching(false);
+
     const controller = new AbortController();
     detailAbortRef.current = controller;
+    const seq = ++detailSeqRef.current;
 
     setSelectingSlug(item.slug);
     setFetchError(null);
@@ -157,10 +240,28 @@ export function ExamCatalogAutocomplete({
         `/api/exam-catalog/search?slug=${encodeURIComponent(item.slug)}`,
         { signal: controller.signal }
       );
-      const data = (await res.json()) as {
+      const rawText = await res.text();
+      let data: {
         entry?: ExamCatalogEntry | null;
         error?: string;
-      };
+      } = {};
+      if (rawText.trim().startsWith("{")) {
+        try {
+          data = JSON.parse(rawText) as {
+            entry?: ExamCatalogEntry | null;
+            error?: string;
+          };
+        } catch {
+          data = {};
+        }
+      }
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        seq !== detailSeqRef.current
+      ) {
+        return;
+      }
       if (!res.ok || !data.entry) {
         throw new Error(data.error || `Could not load "${item.name}".`);
       }
@@ -169,14 +270,27 @@ export function ExamCatalogAutocomplete({
       setIsOpen(false);
       setActiveIndex(-1);
     } catch (err: unknown) {
-      if (err instanceof DOMException && err.name === "AbortError") {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        seq !== detailSeqRef.current ||
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
         return;
       }
       setFetchError(
         err instanceof Error ? err.message : "Failed to load exam details."
       );
     } finally {
-      if (!controller.signal.aborted) {
+      if (detailAbortRef.current === controller) {
+        detailAbortRef.current = null;
+      }
+      if (
+        mountedRef.current &&
+        !controller.signal.aborted &&
+        seq === detailSeqRef.current
+      ) {
         setSelectingSlug(null);
       }
     }
@@ -184,6 +298,11 @@ export function ExamCatalogAutocomplete({
 
   function selectCustomExam() {
     if (disabled || !trimmedQuery) return;
+    cancelSearchRequest();
+    cancelDetailRequest();
+    setSearching(false);
+    setSelectingSlug(null);
+    setFetchError(null);
     onChange(trimmedQuery);
     onSelectCatalogEntry(null, trimmedQuery);
     setIsOpen(false);
@@ -224,6 +343,10 @@ export function ExamCatalogAutocomplete({
     if (event.key === "Escape") {
       if (isOpen) {
         event.preventDefault();
+        cancelSearchRequest();
+        cancelDetailRequest();
+        setSearching(false);
+        setSelectingSlug(null);
         setIsOpen(false);
         setActiveIndex(-1);
       }
@@ -272,20 +395,25 @@ export function ExamCatalogAutocomplete({
             }
           }}
           onChange={(e) => {
+            cancelDetailRequest();
+            setSelectingSlug(null);
+            setFetchError(null);
             onChange(e.target.value);
             if (!isOpen) {
               setIsOpen(true);
             }
           }}
           onKeyDown={handleKeyDown}
-          className="w-full rounded-xl border border-[#e5dfd5] bg-[#faf8f5] py-2.5 pl-9 pr-16 text-sm text-[#1c1917] placeholder:text-[#78716c] transition-colors focus:border-[#9a3412] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#9a3412]/15 disabled:cursor-not-allowed disabled:opacity-60"
+          className={`w-full rounded-xl border border-[#e5dfd5] bg-[#faf8f5] py-2.5 pl-9 ${
+            value.length > 0 || searching || selectingSlug ? "pr-16" : "pr-4"
+          } text-sm text-[#1c1917] placeholder:text-[var(--muted-foreground)] transition-colors duration-75 focus:border-[var(--accent)] focus:bg-[var(--surface)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/25 disabled:cursor-not-allowed disabled:opacity-60`}
         />
 
         <div className="absolute right-2.5 flex items-center gap-1.5">
           {(searching || selectingSlug) && (
             <Loader2
               aria-label="Loading exam catalog"
-              className="h-4 w-4 animate-spin text-[#9a3412]"
+              className="h-4 w-4 animate-spin [animation-duration:650ms] text-[#9a3412]"
             />
           )}
           {value.length > 0 && !disabled && (
@@ -293,13 +421,19 @@ export function ExamCatalogAutocomplete({
               type="button"
               aria-label="Clear exam search"
               onClick={() => {
+                cancelSearchRequest();
+                cancelDetailRequest();
+                setSearching(false);
+                setSelectingSlug(null);
+                setFetchError(null);
+                setResults([]);
                 onChange("");
                 onSelectCatalogEntry(null, "");
                 setActiveIndex(-1);
                 setIsOpen(true);
                 inputRef.current?.focus();
               }}
-              className="rounded-md p-1 text-[#57534e] transition-colors hover:bg-[#e5dfd5]/60 hover:text-[#1c1917]"
+              className="rounded-md p-1 text-[#57534e] transition-colors duration-75 hover:bg-[#f3efe9] hover:text-[#1c1917]"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -350,12 +484,12 @@ export function ExamCatalogAutocomplete({
                 onMouseDown={(e) => e.preventDefault()}
                 onMouseEnter={() => setActiveIndex(idx)}
                 onClick={() => void selectCatalogItem(item)}
-                className={`flex w-full flex-col gap-1.5 rounded-lg px-3 py-2.5 text-left transition-colors ${
+                className={`flex w-full flex-col gap-1.5 rounded-lg px-3 py-2.5 text-left transition-none ${
                   isHighlighted
-                    ? "bg-[#ffedd5]/75 text-[#1c1917]"
+                    ? "bg-[var(--accent-soft)] text-[#1c1917] ring-1 ring-[var(--accent)]/45"
                     : isSelected
-                      ? "bg-white text-[#1c1917] ring-1 ring-[#e5dfd5]"
-                      : "text-[#1c1917] hover:bg-white/90"
+                      ? "bg-white text-[#1c1917] ring-1 ring-[var(--border-strong)]"
+                      : "text-[#1c1917] hover:bg-white"
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">
@@ -394,7 +528,7 @@ export function ExamCatalogAutocomplete({
                   <span className="inline-flex items-center gap-1 rounded-full border border-[#e5dfd5] bg-white px-2 py-0.5 text-[11px] text-[#57534e]">
                     <Layers className="h-3 w-3 text-[#57534e]" />
                     {item.stage_count} {item.stage_count === 1 ? "stage" : "stages"} ·{" "}
-                    {item.node_count} nodes
+                    {item.node_count} {item.node_count === 1 ? "node" : "nodes"}
                   </span>
                 </div>
               </button>
@@ -413,10 +547,10 @@ export function ExamCatalogAutocomplete({
               onMouseDown={(e) => e.preventDefault()}
               onMouseEnter={() => setActiveIndex(results.length)}
               onClick={selectCustomExam}
-              className={`mt-1 flex w-full items-center gap-2 rounded-lg border border-dashed border-[#e5dfd5] px-3 py-2.5 text-left text-sm transition-colors ${
+              className={`mt-1 flex w-full items-center gap-2 rounded-lg border border-dashed px-3 py-2.5 text-left text-sm transition-none ${
                 activeIndex === results.length
-                  ? "border-[#9a3412]/50 bg-[#ffedd5]/75 text-[#9a3412]"
-                  : "bg-white/75 text-[#9a3412] hover:bg-white"
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[#9a3412]"
+                  : "border-[#d6cbbd] bg-white text-[#9a3412] hover:bg-[#fff7ed]"
               }`}
             >
               <Plus className="h-4 w-4 shrink-0" />

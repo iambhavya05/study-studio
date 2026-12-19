@@ -126,12 +126,12 @@ export function TopBar({
             )}
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <div className="flex min-w-0 shrink items-center gap-1.5 sm:gap-2">
             <LiveDigitalClock
               activeExamTitle={activeExamTitle}
               activeTargetDate={activeTargetDate}
               onOpenClockSettings={onOpenSettings}
-              className="shrink-0 max-lg:[&_.rounded-full]:hidden max-sm:gap-1 max-sm:px-2 max-sm:[&>svg]:hidden"
+              className="min-w-0 shrink max-lg:[&_.rounded-full]:hidden max-sm:gap-1 max-sm:px-2 max-sm:[&>svg]:hidden"
             />
 
             <button
@@ -141,8 +141,8 @@ export function TopBar({
               className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#d6cbbd] bg-white px-2 py-1.5 text-xs font-medium text-[#1c1917] transition-colors hover:border-[#0f766e]/50 hover:bg-[#f3efe9] sm:px-2.5"
             >
               <Link2 className="h-3.5 w-3.5 shrink-0 text-[#0f766e]" aria-hidden="true" />
-              <span className="hidden whitespace-nowrap lg:inline">Dump Links</span>
-              <kbd className="hidden rounded border border-[#e5dfd5] bg-[#faf8f5] px-1.5 py-0.5 font-mono text-[10px] text-[#78716c] xl:inline">
+              <span className="hidden whitespace-nowrap xl:inline">Dump Links</span>
+              <kbd className="hidden rounded border border-[#e5dfd5] bg-[#faf8f5] px-1.5 py-0.5 font-mono text-[10px] text-[#78716c] 2xl:inline">
                 ⌘⇧L
               </kbd>
             </button>
@@ -154,8 +154,8 @@ export function TopBar({
               className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#d6cbbd] bg-white px-2 py-1.5 text-xs text-[#57534e] transition-colors hover:border-[#9a3412]/50 hover:text-[#1c1917] sm:gap-2 sm:px-3"
             >
               <Search className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden whitespace-nowrap sm:inline">Search knowledge…</span>
-              <kbd className="hidden rounded border border-[#e5dfd5] bg-[#faf8f5] px-1.5 py-0.5 font-mono text-[10px] text-[#78716c] md:inline">
+              <span className="hidden whitespace-nowrap lg:inline">Search knowledge…</span>
+              <kbd className="hidden rounded border border-[#e5dfd5] bg-[#faf8f5] px-1.5 py-0.5 font-mono text-[10px] text-[#78716c] xl:inline">
                 ⌘K
               </kbd>
             </button>

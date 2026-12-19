@@ -13,6 +13,7 @@ import {
   LOCAL_GUEST_USER_ID,
   runWithUserScope,
 } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import { ReconsentRequiredError } from "@/lib/auth/google-tokens";
 import {
   getDbUserScope,
@@ -60,57 +61,47 @@ async function SubjectWorkspaceContent({
   const effectiveUserId = scope ?? LOCAL_GUEST_USER_ID;
 
   const data = await runWithUserScope(scope, async () => {
-    const subject = await getSubject(id, scope);
-    if (!subject) {
-      return null;
-    }
+    const db = await getDbClient();
+    return db.transaction(async () => {
+      const subject = await getSubject(id, scope);
+      if (!subject) {
+        return null;
+      }
 
-    const [
-      sources,
-      chunks,
-      anomalies,
-      notes,
-      evaluations,
-      dashboard,
-      settings,
-      materials,
-      highlights,
-      videoStates,
-      videoBookmarks,
-      objectives,
-      linkedTracks,
-    ] = await Promise.all([
-      listSourcesBySubject(id),
-      listChunksBySubject(id),
-      listAnomaliesBySubject(id),
-      listNotesBySubject(id),
-      listEvaluationsBySubject(id),
-      getSubjectDashboardData(id),
-      getPublicSettings(scope),
-      listMaterialsBySubject(id),
-      listHighlights({ subjectId: id }),
-      listVideoWatchStatesBySubject(id),
-      listVideoBookmarksBySubject(id),
-      listObjectivesWithMetrics(id),
-      listLinkedTracksForSubject(id, effectiveUserId),
-    ]);
+      const sources = await listSourcesBySubject(id);
+      const chunks = await listChunksBySubject(id);
+      const anomalies = await listAnomaliesBySubject(id);
+      const notes = await listNotesBySubject(id);
+      const evaluations = await listEvaluationsBySubject(id);
+      const dashboard = await getSubjectDashboardData(id);
+      const settings = await getPublicSettings(scope);
+      const materials = await listMaterialsBySubject(id);
+      const highlights = await listHighlights({ subjectId: id });
+      const videoStates = await listVideoWatchStatesBySubject(id);
+      const videoBookmarks = await listVideoBookmarksBySubject(id);
+      const objectives = await listObjectivesWithMetrics(id);
+      const linkedTracks = await listLinkedTracksForSubject(
+        id,
+        effectiveUserId
+      );
 
-    return {
-      subject,
-      sources,
-      chunks,
-      anomalies,
-      notes,
-      evaluations,
-      dashboard,
-      settings,
-      materials,
-      highlights,
-      videoStates,
-      videoBookmarks,
-      objectives,
-      linkedTracks,
-    };
+      return {
+        subject,
+        sources,
+        chunks,
+        anomalies,
+        notes,
+        evaluations,
+        dashboard,
+        settings,
+        materials,
+        highlights,
+        videoStates,
+        videoBookmarks,
+        objectives,
+        linkedTracks,
+      };
+    });
   });
 
   if (!data) {

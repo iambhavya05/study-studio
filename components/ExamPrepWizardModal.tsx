@@ -3,6 +3,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -355,7 +356,7 @@ function buildBlueprintFromCatalogEntry(entry: ExamCatalogEntry): WizardBlueprin
     examName: entry.name,
     objectiveStatement:
       entry.objective_statement ||
-      `Master all ${entry.stages.length} stage(s) and ${entry.nodes.length} official syllabus nodes for ${entry.name}.`,
+      `Master ${entry.stages.length === 1 ? "1 stage" : `all ${entry.stages.length} stages`} and ${entry.nodes.length} official syllabus ${entry.nodes.length === 1 ? "node" : "nodes"} for ${entry.name}.`,
     targetDate: firstStageDate,
     dailyMinutes: entry.default_daily_minutes || 120,
     includeCurrentAffairs: Boolean(entry.include_current_affairs),
@@ -477,7 +478,38 @@ function ExamPrepWizardInner({
     useState<MilestoneBadgeType>("milestone");
 
   const [launching, setLaunching] = useState(false);
+  const [launchStage, setLaunchStage] = useState<
+    "idle" | "creating_track" | "seeding_subjects" | "opening_workspace"
+  >("idle");
+  const [launchSlow, setLaunchSlow] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const launchingRef = useRef(false);
+  const launchAbortRef = useRef<AbortController | null>(null);
+  const launchStageTimersRef = useRef<number[]>([]);
+  const launchErrorRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+
+  function clearLaunchStageTimers() {
+    for (const id of launchStageTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    launchStageTimersRef.current = [];
+  }
+
+  function revealLaunchError() {
+    window.requestAnimationFrame(() => {
+      launchErrorRef.current?.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      launchAbortRef.current?.abort();
+      clearLaunchStageTimers();
+    };
+  }, []);
 
   const urlHintId = `${baseId}-url-hint`;
   const manualPanelId = `${baseId}-manual-panel`;
@@ -521,7 +553,7 @@ function ExamPrepWizardInner({
     setManualTargetDate(hydrated.targetDate || "");
     applyBlueprint(hydrated);
     setDraftNote(
-      `Loaded "${entry.name}" (${entry.country} · ${entry.primary_portal_domain}): ${entry.stages.length} stage(s), ${entry.nodes.length} syllabus nodes. Edit any field or launch directly.`
+      `Loaded "${entry.name}" (${entry.country} · ${entry.primary_portal_domain}): ${entry.stages.length} ${entry.stages.length === 1 ? "stage" : "stages"}, ${entry.nodes.length} syllabus ${entry.nodes.length === 1 ? "node" : "nodes"}. Edit any field or launch directly.`
     );
   }
 
@@ -583,7 +615,7 @@ function ExamPrepWizardInner({
       setScoutDatesMessage(
         data.bundle.fromCache
           ? `Loaded verified official dates (${data.bundle.targetDate ?? "pending"}) from 7-day scout cache.`
-          : `Scouted ${data.bundle.officialUrls.length} official URL(s) — click "Apply All to Wizard" to hydrate Wizard fields.`
+          : `Scouted ${data.bundle.officialUrls.length} official ${data.bundle.officialUrls.length === 1 ? "URL" : "URLs"} — click "Apply All to Wizard" to hydrate Wizard fields.`
       );
     } catch {
       const msg =
@@ -773,7 +805,7 @@ function ExamPrepWizardInner({
     });
 
     setScoutDatesMessage(
-      `Applied scouted target date (${bundle.targetDate ?? "unchanged"}) & ${bundle.officialUrls.length} official URL(s) to Wizard.`
+      `Applied scouted target date (${bundle.targetDate ?? "unchanged"}) & ${bundle.officialUrls.length} official ${bundle.officialUrls.length === 1 ? "URL" : "URLs"} to Wizard.`
     );
   }
 
@@ -1046,8 +1078,12 @@ function ExamPrepWizardInner({
 
   async function handleDraftBlueprint(useAi = true) {
     if (isCatalogHydrated && selectedCatalogEntry && blueprint) {
+      const totalSections = blueprint.stages.reduce(
+        (sum, st) => sum + st.sections.length,
+        0
+      );
       setDraftNote(
-        `Preserved verified "${selectedCatalogEntry.name}" catalog blueprint (${blueprint.stages.length} stage(s), ${blueprint.stages.reduce((sum, st) => sum + st.sections.length, 0)} verified section(s), ${prioritizedNodes.length} syllabus nodes).`
+        `Preserved verified "${selectedCatalogEntry.name}" catalog blueprint (${blueprint.stages.length} ${blueprint.stages.length === 1 ? "stage" : "stages"}, ${totalSections} verified ${totalSections === 1 ? "section" : "sections"}, ${prioritizedNodes.length} syllabus ${prioritizedNodes.length === 1 ? "node" : "nodes"}).`
       );
       setStep(2);
       return;
@@ -1071,7 +1107,7 @@ function ExamPrepWizardInner({
       baseBp.dailyMinutes = manualDailyMinutes;
       applyBlueprint(baseBp);
       setDraftNote(
-        `Prepared catalog blueprint for "${selectedCatalogEntry.name}" (${baseBp.stages.length} stages, ${selectedCatalogEntry.nodes.length} syllabus nodes).`
+        `Prepared catalog blueprint for "${selectedCatalogEntry.name}" (${baseBp.stages.length} ${baseBp.stages.length === 1 ? "stage" : "stages"}, ${selectedCatalogEntry.nodes.length} syllabus ${selectedCatalogEntry.nodes.length === 1 ? "node" : "nodes"}).`
       );
       setStep(2);
       return;
@@ -1254,14 +1290,53 @@ function ExamPrepWizardInner({
   }
 
   async function handleLaunchTrack() {
-    if (!blueprint) return;
+    if (!blueprint || launchingRef.current) return;
     if (!blueprint.examName.trim()) {
       setError("Exam track title is required.");
+      revealLaunchError();
+      return;
+    }
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      setError(
+        "You appear to be offline. Reconnect to the internet and try launching your exam track again."
+      );
+      revealLaunchError();
       return;
     }
 
+    clearLaunchStageTimers();
+    launchingRef.current = true;
     setLaunching(true);
+    setLaunchStage("creating_track");
+    setLaunchSlow(false);
     setError(null);
+
+    const controller = new AbortController();
+    launchAbortRef.current = controller;
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 45_000);
+    const seedStageTimerId = window.setTimeout(() => {
+      if (
+        mountedRef.current &&
+        launchAbortRef.current === controller &&
+        !controller.signal.aborted
+      ) {
+        setLaunchStage("seeding_subjects");
+      }
+    }, 1_600);
+    const slowNoticeTimerId = window.setTimeout(() => {
+      if (
+        mountedRef.current &&
+        launchAbortRef.current === controller &&
+        !controller.signal.aborted
+      ) {
+        setLaunchSlow(true);
+      }
+    }, 12_000);
+    launchStageTimersRef.current = [seedStageTimerId, slowNoticeTimerId];
 
     try {
       const themes = themesText
@@ -1329,16 +1404,35 @@ function ExamPrepWizardInner({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
-      const data = (await res.json()) as {
-        track?: GoalTrack;
-        error?: string;
-      };
+
+      const rawText = await res.text();
+      let data: { track?: GoalTrack; error?: string } = {};
+      if (rawText.trim().startsWith("{")) {
+        try {
+          data = JSON.parse(rawText) as { track?: GoalTrack; error?: string };
+        } catch {
+          data = {};
+        }
+      }
+
       if (!res.ok || !data.track) {
-        throw new Error(data.error || "Failed to create exam track.");
+        if (res.status === 413) {
+          throw new Error(
+            "Track setup payload is too large. Remove extra intake items and try again."
+          );
+        }
+        throw new Error(
+          data.error ||
+            `Failed to create exam track (HTTP ${res.status}). Please try again.`
+        );
       }
 
       const createdTrack = data.track;
+      clearLaunchStageTimers();
+      setLaunchSlow(false);
+      setLaunchStage("opening_workspace");
       onClose();
       if (onCreated) {
         onCreated(createdTrack);
@@ -1346,11 +1440,46 @@ function ExamPrepWizardInner({
         router.push(`/tracks/${createdTrack.id}`);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof Error && err.name === "AbortError") {
+        if (timedOut) {
+          setError(
+            "Creating your exam track took too long and timed out. Check your connection and try again."
+          );
+          revealLaunchError();
+        }
+        return;
+      }
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        setError(
+          "Network connection lost before the track could be saved. Reconnect and try again."
+        );
+        revealLaunchError();
+        return;
+      }
+      if (err instanceof TypeError && /failed to fetch/i.test(err.message)) {
+        setError(
+          "Could not reach the server to save your exam track. Please check your connection and try again."
+        );
+        revealLaunchError();
+        return;
+      }
       setError(
         err instanceof Error ? err.message : "Failed to launch exam track."
       );
+      revealLaunchError();
     } finally {
-      setLaunching(false);
+      window.clearTimeout(timeoutId);
+      clearLaunchStageTimers();
+      if (launchAbortRef.current === controller) {
+        launchAbortRef.current = null;
+      }
+      launchingRef.current = false;
+      if (mountedRef.current) {
+        setLaunching(false);
+        setLaunchStage("idle");
+        setLaunchSlow(false);
+      }
     }
   }
 
@@ -1384,15 +1513,15 @@ function ExamPrepWizardInner({
               disabled={!isAccessible}
               aria-current={isCurrent ? "step" : undefined}
               onClick={() => isAccessible && setStep(s.num)}
-              className={`flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors disabled:opacity-45 ${
+              className={`flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-medium transition-none disabled:opacity-45 ${
                 isCurrent
-                  ? "border-[#9a3412] bg-[#fff7ed] text-[#9a3412]"
+                  ? "border-[var(--accent)] bg-[#fff7ed] text-[#9a3412] ring-1 ring-[var(--accent)]/35"
                   : step > s.num
                     ? "border-teal-200 bg-teal-50/70 text-[#0f766e]"
                     : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e]"
               }`}
             >
-              <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-white text-[10px] font-bold text-[#1c1917]">
+              <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-[#e5dfd5] bg-white text-[10px] font-bold text-[#1c1917]">
                 {s.num}
               </span>
               <span className="hidden truncate sm:inline">{s.label}</span>
@@ -1410,7 +1539,7 @@ function ExamPrepWizardInner({
         </div>
       )}
 
-      {error && (
+      {step !== 4 && error && (
         <div
           role="alert"
           className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
@@ -1460,7 +1589,7 @@ function ExamPrepWizardInner({
                   }
                 }}
                 onSelectCatalogEntry={applyCatalogEntry}
-                placeholder="e.g., Bar Exam, Civil Services, NLSAT, IAS, RJS, JEE, SAT, CSAT"
+                placeholder="e.g., IAS, JEE, SAT, Bar"
               />
             </div>
 
@@ -1545,7 +1674,7 @@ function ExamPrepWizardInner({
                       };
                     });
                   }}
-                  className="w-full rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-2 text-xs text-[#1c1917] focus:border-[#9a3412] focus:outline-none"
+                  className="w-full rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-2 text-xs text-[#1c1917] focus:border-[var(--accent)] focus:outline-none"
                 />
               </div>
               <div>
@@ -1568,7 +1697,7 @@ function ExamPrepWizardInner({
                       prev ? { ...prev, dailyMinutes: mins } : prev
                     );
                   }}
-                  className="w-full rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-2 text-xs text-[#1c1917] focus:border-[#9a3412] focus:outline-none"
+                  className="w-full rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-2 text-xs text-[#1c1917] focus:border-[var(--accent)] focus:outline-none"
                 />
               </div>
             </div>
@@ -1589,7 +1718,7 @@ function ExamPrepWizardInner({
               value={sourceUrl}
               onChange={(e) => setSourceUrl(e.target.value)}
               placeholder={"https://example.org/exam-notification\nhttps://example.org/syllabus"}
-              className="w-full resize-y rounded-lg border border-[#d6cbbd] bg-white px-3 py-2 text-sm text-[#1c1917] placeholder:text-[#a8a29e] focus:border-[#9a3412] focus:outline-none"
+              className="w-full resize-y rounded-lg border border-[#d6cbbd] bg-white px-3 py-2 text-sm text-[#1c1917] placeholder:text-[var(--muted-foreground)] focus:border-[var(--accent)] focus:outline-none"
             />
             <p id={urlHintId} className="mt-1 text-[11px] text-[#57534e]">
               Enter one or up to 5 public URLs (newline or comma separated) — safely extracted server-side to infer stages, timers, negative marking, and subjects.
@@ -1608,7 +1737,7 @@ function ExamPrepWizardInner({
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[#d6cbbd] bg-white px-2.5 py-1.5 text-xs font-medium text-[#1c1917] hover:bg-[#faf8f5] disabled:opacity-50"
               >
                 {scoutingDates ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9a3412]" />
+                  <Loader2 className="h-3.5 w-3.5 animate-spin [animation-duration:650ms] text-[#9a3412]" />
                 ) : (
                   <Globe className="h-3.5 w-3.5 text-[#0f766e]" />
                 )}
@@ -1618,9 +1747,10 @@ function ExamPrepWizardInner({
                 <button
                   type="button"
                   onClick={() => setStep(2)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-teal-300 bg-teal-50 px-2.5 py-1.5 text-xs font-semibold text-[#0f766e] hover:bg-teal-100"
+                  className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1.5 text-xs font-semibold text-[#0f766e] transition-none hover:border-[var(--verified)] hover:bg-white"
                 >
-                  Customize {selectedCatalogEntry.stages.length} Catalog Stages
+                  Customize {selectedCatalogEntry.stages.length} Catalog{" "}
+                  {selectedCatalogEntry.stages.length === 1 ? "Stage" : "Stages"}
                   <ArrowRight className="h-3.5 w-3.5" />
                 </button>
               )}
@@ -1644,7 +1774,7 @@ function ExamPrepWizardInner({
           </div>
 
           {selectedCatalogEntry && (
-            <div className="rounded-xl border border-teal-200 bg-teal-50/50 p-3 text-xs">
+            <div className="rounded-xl border border-teal-200 bg-teal-50/70 p-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-semibold text-[#0f766e]">
                   Verified Catalog Entry · {selectedCatalogEntry.name}
@@ -1654,7 +1784,12 @@ function ExamPrepWizardInner({
                 </span>
               </div>
               <p className="mt-1 text-[11px] text-[#57534e]">
-                {selectedCatalogEntry.conducting_body} — {selectedCatalogEntry.stages.length} stage(s), {selectedCatalogEntry.nodes.length} official syllabus/competency nodes, {selectedCatalogEntry.edges.length} edges ready to hydrate.
+                {selectedCatalogEntry.conducting_body} — {selectedCatalogEntry.stages.length}{" "}
+                {selectedCatalogEntry.stages.length === 1 ? "stage" : "stages"},{" "}
+                {selectedCatalogEntry.nodes.length} official syllabus/competency{" "}
+                {selectedCatalogEntry.nodes.length === 1 ? "node" : "nodes"},{" "}
+                {selectedCatalogEntry.edges.length}{" "}
+                {selectedCatalogEntry.edges.length === 1 ? "edge" : "edges"} ready to hydrate.
               </p>
             </div>
           )}
@@ -1710,7 +1845,7 @@ function ExamPrepWizardInner({
               value={brochureText}
               onChange={(e) => setBrochureText(e.target.value)}
               placeholder="Paste exam stages, section weights, negative marking rules, qualifying cutoffs, adaptive modules, oral viva, or current affairs notes..."
-              className="w-full rounded-lg border border-[#d6cbbd] bg-white px-3 py-2 text-xs text-[#1c1917] placeholder:text-[#a8a29e] focus:border-[#9a3412] focus:outline-none"
+              className="w-full rounded-lg border border-[#d6cbbd] bg-white px-3 py-2 text-xs text-[#1c1917] placeholder:text-[var(--muted-foreground)] focus:border-[var(--accent)] focus:outline-none"
             />
           </div>
 
@@ -1865,12 +2000,15 @@ function ExamPrepWizardInner({
                 type="button"
                 disabled={drafting}
                 onClick={() => handleDraftBlueprint(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1c1917] px-4 py-2 text-xs font-semibold text-white hover:bg-[#292524] disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--foreground)] px-4 py-2 text-xs font-semibold text-[var(--background)] transition-none hover:opacity-90 disabled:opacity-50"
               >
                 {drafting ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <Loader2 className="h-3.5 w-3.5 animate-spin [animation-duration:650ms]" />
                 ) : (
-                  <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+                  <Sparkles
+                    className="h-3.5 w-3.5"
+                    style={{ color: "light-dark(#fcd34d, #c2410c)" }}
+                  />
                 )}
                 {isCatalogHydrated && selectedCatalogEntry
                   ? "Continue with Verified Catalog →"
@@ -2547,7 +2685,7 @@ function ExamPrepWizardInner({
             <button
               type="button"
               onClick={() => setStep(1)}
-              className="inline-flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-medium text-[#57534e] hover:bg-[#f3efe9]"
+              className="inline-flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-medium text-[#57534e] hover:bg-[#f3efe9] hover:text-[#1c1917]"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               Back
@@ -2555,7 +2693,7 @@ function ExamPrepWizardInner({
             <button
               type="button"
               onClick={() => setStep(3)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1c1917] px-4 py-2 text-xs font-semibold text-white hover:bg-[#292524]"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--foreground)] px-4 py-2 text-xs font-semibold text-[var(--background)] transition-none hover:opacity-90"
             >
               Sections &amp; Scoring
               <ArrowRight className="h-3.5 w-3.5" />
@@ -2575,10 +2713,10 @@ function ExamPrepWizardInner({
                   type="button"
                   aria-pressed={resolvedActiveStageIdx === idx}
                   onClick={() => setActiveStageIdx(idx)}
-                  className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                  className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-none ${
                     resolvedActiveStageIdx === idx
-                      ? "border-[#9a3412] bg-[#fff7ed] text-[#9a3412]"
-                      : "border-[#e5dfd5] bg-white text-[#57534e] hover:bg-[#faf8f5]"
+                      ? "border-[var(--accent)] bg-[#fff7ed] text-[#9a3412]"
+                      : "border-[#e5dfd5] bg-white text-[#57534e] hover:bg-[#faf8f5] hover:text-[#1c1917]"
                   }`}
                 >
                   {idx + 1}. {st.title} ({st.sections.length})
@@ -3087,10 +3225,10 @@ function ExamPrepWizardInner({
                                 })
                               )
                             }
-                            className={`rounded-md border px-2 py-0.5 text-[11px] font-medium capitalize ${
+                            className={`rounded-md border px-2 py-0.5 text-[11px] font-medium capitalize transition-none ${
                               map.mode === m
-                                ? "border-[#0f766e] bg-teal-50 text-[#0f766e]"
-                                : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e]"
+                                ? "border-[var(--verified)] bg-teal-50 text-[#0f766e]"
+                                : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e] hover:text-[#1c1917]"
                             }`}
                           >
                             {m === "create"
@@ -3270,7 +3408,7 @@ function ExamPrepWizardInner({
             <button
               type="button"
               onClick={() => setStep(2)}
-              className="inline-flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-medium text-[#57534e] hover:bg-[#f3efe9]"
+              className="inline-flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-medium text-[#57534e] hover:bg-[#f3efe9] hover:text-[#1c1917]"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               Back
@@ -3278,7 +3416,7 @@ function ExamPrepWizardInner({
             <button
               type="button"
               onClick={() => setStep(4)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1c1917] px-4 py-2 text-xs font-semibold text-white hover:bg-[#292524]"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--foreground)] px-4 py-2 text-xs font-semibold text-[var(--background)] transition-none hover:opacity-90"
             >
               Review &amp; Launch
               <ArrowRight className="h-3.5 w-3.5" />
@@ -3326,7 +3464,8 @@ function ExamPrepWizardInner({
                 )}
                 {selectedCatalogEntry && (
                   <span className="rounded-full border border-amber-200 bg-[#fff7ed] px-2.5 py-0.5 font-semibold text-[#9a3412]">
-                    {selectedCatalogEntry.nodes.length} Official Syllabus Nodes
+                    {selectedCatalogEntry.nodes.length} Official Syllabus{" "}
+                    {selectedCatalogEntry.nodes.length === 1 ? "Node" : "Nodes"}
                   </span>
                 )}
               </div>
@@ -3407,28 +3546,143 @@ function ExamPrepWizardInner({
             </div>
           </div>
 
-          <div className="flex justify-between border-t border-[#e5dfd5] pt-3">
-            <button
-              type="button"
-              onClick={() => setStep(3)}
-              className="inline-flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-medium text-[#57534e] hover:bg-[#f3efe9]"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              Back
-            </button>
-            <button
-              type="button"
-              disabled={launching}
-              onClick={handleLaunchTrack}
-              className="inline-flex items-center gap-2 rounded-lg bg-[#9a3412] px-5 py-2 text-xs font-semibold text-white hover:bg-[#7c2d12] disabled:opacity-50"
-            >
-              {launching ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Rocket className="h-3.5 w-3.5" />
-              )}
-              Launch Exam Command Center
-            </button>
+          <div className="space-y-3 border-t border-[#e5dfd5] pt-3">
+            {launching && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="space-y-2 rounded-xl border border-amber-200 bg-[#fff7ed] px-3.5 py-2.5 text-xs text-[#1c1917]"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-[#9a3412]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin [animation-duration:650ms]" />
+                    {launchStage === "creating_track"
+                      ? "Step 1 of 3 · Creating exam track…"
+                      : launchStage === "seeding_subjects"
+                        ? "Step 2 of 3 · Seeding subjects & syllabus…"
+                        : "Step 3 of 3 · Opening workspace…"}
+                  </span>
+                  <span className="text-[11px] text-[#57534e]">
+                    {launchSlow
+                      ? "Still working — syncing syllabus graph & milestones."
+                      : "Please keep this dialog open."}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                  {(
+                    [
+                      { id: "creating_track", label: "1. Create track" },
+                      {
+                        id: "seeding_subjects",
+                        label: "2. Seed subjects & syllabus",
+                      },
+                      { id: "opening_workspace", label: "3. Open workspace" },
+                    ] as const
+                  ).map((item, idx) => {
+                    const activeIdx =
+                      launchStage === "creating_track"
+                        ? 0
+                        : launchStage === "seeding_subjects"
+                          ? 1
+                          : launchStage === "opening_workspace"
+                            ? 2
+                            : -1;
+                    const isDone = activeIdx > idx;
+                    const isActive = activeIdx === idx;
+                    return (
+                      <div
+                        key={item.id}
+                        className={`flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium ${
+                          isDone
+                            ? "border-teal-200 bg-teal-50 text-[#0f766e]"
+                            : isActive
+                              ? "border-[var(--accent)] bg-white text-[#9a3412]"
+                              : "border-[#e5dfd5] bg-[#faf8f5] text-[#57534e]"
+                        }`}
+                      >
+                        {isDone ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        ) : isActive ? (
+                          <Loader2 className="h-3 w-3 shrink-0 animate-spin [animation-duration:650ms]" />
+                        ) : (
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--border-strong)]" />
+                        )}
+                        <span className="truncate">{item.label}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {error && (
+              <div
+                ref={launchErrorRef}
+                role="alert"
+                className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900"
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-2">
+                  <AlertTriangle
+                    className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0">
+                    <p className="font-semibold text-rose-950">
+                      Could not launch exam track
+                    </p>
+                    <p className="mt-0.5 break-words text-rose-800">{error}</p>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={launching}
+                    onClick={() => void handleLaunchTrack()}
+                    className="rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-800 transition-none hover:bg-rose-100 disabled:opacity-50"
+                  >
+                    Retry Launch
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setError(null)}
+                    className="rounded-lg px-2 py-1 text-[11px] font-medium text-rose-700 transition-none hover:bg-rose-100"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                disabled={launching}
+                onClick={() => setStep(3)}
+                className="inline-flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-medium text-[#57534e] hover:bg-[#f3efe9] hover:text-[#1c1917] disabled:opacity-50"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                Back
+              </button>
+              <button
+                type="button"
+                disabled={launching}
+                onClick={handleLaunchTrack}
+                className="inline-flex items-center gap-2 rounded-lg border border-[var(--accent)] bg-[#9a3412] px-5 py-2 text-xs font-semibold text-white transition-none hover:bg-[#7c2d12] disabled:opacity-60"
+              >
+                {launching ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin [animation-duration:650ms]" />
+                ) : (
+                  <Rocket className="h-3.5 w-3.5" />
+                )}
+                {launching
+                  ? launchStage === "creating_track"
+                    ? "Creating Track…"
+                    : launchStage === "seeding_subjects"
+                      ? "Seeding Subjects…"
+                      : "Opening Workspace…"
+                  : "Launch Exam Command Center"}
+              </button>
+            </div>
           </div>
         </div>
       )}

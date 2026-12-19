@@ -1069,7 +1069,7 @@ export async function runOfficialExamScout(
   }
 
   const stages = await db.query<ExamStage>(
-    "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC, rowid ASC",
+    "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC, id ASC",
     [track.id]
   );
 
@@ -1297,13 +1297,13 @@ export async function listTrackNoticeDiffs(
     ? await db.query<RawNoticeDiffRow>(
         `SELECT * FROM official_notice_diffs
              WHERE track_id = ? AND status = ?
-             ORDER BY detected_at DESC, rowid DESC`,
+             ORDER BY detected_at DESC, id DESC`,
         [trackId, status]
       )
     : await db.query<RawNoticeDiffRow>(
         `SELECT * FROM official_notice_diffs
              WHERE track_id = ?
-             ORDER BY detected_at DESC, rowid DESC`,
+             ORDER BY detected_at DESC, id DESC`,
         [trackId]
       );
 
@@ -1410,7 +1410,7 @@ export async function resolveNoticeDiff(params: {
     } else if (/^stage_(\d+)_date$/.test(field)) {
       const idx = Number(field.match(/^stage_(\d+)_date$/)![1]);
       const stages = await tx.query<ExamStage>(
-        "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC, rowid ASC",
+        "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC, id ASC",
         [track.id]
       );
       const targetStage =
@@ -2664,13 +2664,30 @@ export async function scoutExamBlueprintBundle(
   const extractedDocs: ExtractedUrlDocument[] = [];
   const extractionDiagnostics: ScoutExtractionDiagnostic[] = [];
   let succeededUrlCount = 0;
+  const scoutDeadlineMs = Date.now() + 45_000;
 
   for (const url of urlsToCheck) {
+    const remainingMs = scoutDeadlineMs - Date.now();
+    if (remainingMs < 3_000) {
+      const budgetMsg =
+        "Skipped remaining portal checks to stay within request timeout budget";
+      if (!warnings.includes(budgetMsg)) warnings.push(budgetMsg);
+      extractionDiagnostics.push({
+        url,
+        kind: /\.pdf(?:$|\?)/i.test(url) ? "pdf" : "html",
+        charCount: 0,
+        ocrUsed: false,
+        ocrModel: null,
+        warning: budgetMsg,
+      });
+      continue;
+    }
     try {
       const doc = await extractCleanUrlDocument(url, {
         fetchImpl: params.fetchImpl,
         pdfExtractor: params.pdfExtractor,
         pdfOcrExtractor: params.pdfOcrExtractor,
+        timeoutMs: Math.min(12_000, remainingMs),
         useOcr: params.pdfOcrExtractor ? true : params.useAi !== false,
         aiClientFactory:
           params.useAi !== false ? params.aiClientFactory : undefined,
@@ -2756,7 +2773,42 @@ export async function scoutExamBlueprintBundle(
   let aiFailed = false;
 
   if (canRunAi) {
-    try {
+    const remainingForAiMs = scoutDeadlineMs - Date.now();
+    if (remainingForAiMs < 4_000) {
+      aiFailed = true;
+      const budgetWarning =
+        "AI grounding skipped due to portal latency — kept deterministic scout rules";
+      if (!bundle.warnings.includes(budgetWarning)) {
+        bundle.warnings.push(budgetWarning);
+      }
+    } else try {
+      const withDeadline = async <T,>(
+        promise: Promise<T>,
+        label: string
+      ): Promise<T> => {
+        const ms = Math.max(2_000, Math.min(18_000, scoutDeadlineMs - Date.now()));
+        let timerId: ReturnType<typeof setTimeout> | null = null;
+        try {
+          return await Promise.race([
+            promise,
+            new Promise<never>((_, reject) => {
+              timerId = setTimeout(
+                () =>
+                  reject(
+                    Object.assign(
+                      new Error(`${label} timed out after ${Math.round(ms / 1000)}s`),
+                      { name: "TimeoutError" }
+                    )
+                  ),
+                ms
+              );
+            }),
+          ]);
+        } finally {
+          if (timerId !== null) clearTimeout(timerId);
+        }
+      };
+
       const ai = params.aiClientFactory
         ? params.aiClientFactory(geminiKey || "test-gemini-key")
         : new GoogleGenAI({
@@ -2767,16 +2819,21 @@ export async function scoutExamBlueprintBundle(
       const generateWithQuotaFallback = async (
         buildRequest: (
           model: string
-        ) => Parameters<GoogleGenAI["models"]["generateContent"]>[0]
+        ) => Parameters<GoogleGenAI["models"]["generateContent"]>[0],
+        label: string
       ) => {
         try {
-          return await ai.models.generateContent(buildRequest(FAST_GEMINI_MODEL));
+          return await withDeadline(
+            ai.models.generateContent(buildRequest(FAST_GEMINI_MODEL)),
+            label
+          );
         } catch (primaryErr) {
           if (!isGeminiQuotaError(primaryErr)) {
             throw primaryErr;
           }
-          return await ai.models.generateContent(
-            buildRequest(FALLBACK_GEMINI_MODEL)
+          return await withDeadline(
+            ai.models.generateContent(buildRequest(FALLBACK_GEMINI_MODEL)),
+            label
           );
         }
       };
@@ -2821,7 +2878,7 @@ export async function scoutExamBlueprintBundle(
           temperature: 0.2,
           maxOutputTokens: 2500,
         },
-      }));
+      }), "AI grounding pass 1");
 
       const pass1Brief = extractGeminiResponseTextSafe(pass1Res);
       const aiGroundingSources = extractGroundingSourcesFromResponse(pass1Res);
@@ -2860,7 +2917,7 @@ export async function scoutExamBlueprintBundle(
             responseMimeType: "application/json",
             responseSchema: SCOUT_BUNDLE_RESPONSE_SCHEMA,
           },
-        }));
+        }), "AI grounding pass 2");
 
         const pass2Raw = extractGeminiResponseTextSafe(pass2Res);
         if (pass2Raw) {

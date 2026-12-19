@@ -40,7 +40,7 @@ export async function GET(
       });
     });
   } catch (err) {
-    return errorResponse(err, 400);
+    return errorResponse(err, 500);
   }
 }
 
@@ -124,6 +124,6 @@ export async function POST(
       });
     });
   } catch (err) {
-    return errorResponse(err, 400);
+    return errorResponse(err, 500);
   }
 }

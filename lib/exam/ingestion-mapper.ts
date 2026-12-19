@@ -656,7 +656,7 @@ async function fetchTargetChunks(opts: {
        LEFT JOIN study_materials sm ON sm.id = COALESCE(c.material_id, c.source_id)
        LEFT JOIN subjects subj ON subj.id = c.subject_id
        ${where}
-       ORDER BY c.order_index ASC, c.rowid ASC
+       ORDER BY c.order_index ASC, c.id ASC
        ${limitClause}`,
     params
   );

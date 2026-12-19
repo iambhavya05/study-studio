@@ -18,6 +18,12 @@
     },
     "app/api/feedback/generate-prompt/route.ts": {
       "maxDuration": 60
+    },
+    "app/api/tracks/route.ts": {
+      "maxDuration": 60
+    },
+    "app/api/exam-catalog/scout-preview/route.ts": {
+      "maxDuration": 60
     }
   }
 }

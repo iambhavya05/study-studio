@@ -73,6 +73,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ bundle });
     });
   } catch (err) {
-    return errorResponse(err, 400);
+    return errorResponse(err, 500);
   }
 }

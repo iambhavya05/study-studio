@@ -23,6 +23,8 @@ const MAX_FEATURE_LEN = 120;
 const MAX_OWNER_NOTE_LEN = 2000;
 const MAX_DETAIL_KEYS = 20;
 const MAX_DETAIL_STR_LEN = 400;
+const MAX_DETAIL_DEPTH = 4;
+const MAX_DETAIL_JSON_BYTES = 8192;
 const SENSITIVE_DETAIL_KEY_RE =
   /token|secret|password|passwd|auth|cookie|api[_-]?key|credential|session|jwt|bearer|email|phone|ssn|signature|private/i;
 
@@ -74,7 +76,16 @@ function sanitizeDetailValue(val: unknown, depth = 0): unknown {
   if (typeof val === "boolean") return val;
   if (typeof val === "number") return Number.isFinite(val) ? val : null;
   if (typeof val === "string") return sanitizeText(val, MAX_DETAIL_STR_LEN);
-  if (depth >= 2) return sanitizeText(String(val), MAX_DETAIL_STR_LEN);
+  if (depth >= MAX_DETAIL_DEPTH) {
+    if (typeof val === "object") {
+      try {
+        return sanitizeText(JSON.stringify(val), MAX_DETAIL_STR_LEN);
+      } catch {
+        return null;
+      }
+    }
+    return sanitizeText(String(val), MAX_DETAIL_STR_LEN);
+  }
 
   if (Array.isArray(val)) {
     return val.slice(0, 12).map((item) => sanitizeDetailValue(item, depth + 1));
@@ -104,7 +115,22 @@ export function sanitizeErrorDetail(raw: unknown): Record<string, unknown> {
   if (!sanitized || typeof sanitized !== "object" || Array.isArray(sanitized)) {
     return {};
   }
-  return sanitized as Record<string, unknown>;
+  const detail = sanitized as Record<string, unknown>;
+  if (Array.isArray(detail.recentEvents)) {
+    // Keep newest breadcrumbs while capping total serialized telemetry payload size.
+    let events = detail.recentEvents.filter(
+      (ev) => ev !== null && ev !== undefined
+    );
+    detail.recentEvents = events;
+    while (
+      events.length > 0 &&
+      JSON.stringify(detail).length > MAX_DETAIL_JSON_BYTES
+    ) {
+      events = events.slice(1);
+      detail.recentEvents = events;
+    }
+  }
+  return detail;
 }
 
 function normalizeMessageForFingerprint(message: string): string {

@@ -48,6 +48,17 @@ export function getPgPool(): Pool {
     ssl: resolveSslConfig(connectionString),
   });
 
+  pool.on("error", (err) => {
+    const code =
+      err && typeof err === "object" && "code" in err && typeof err.code === "string"
+        ? err.code
+        : undefined;
+    console.error("[pg-pool] Unexpected idle client error", {
+      code,
+      message: sanitizeHealthError(err),
+    });
+  });
+
   attachDatabasePool(pool);
   globalThis.__studyStudioPgPool = pool;
   return pool;
@@ -99,8 +110,11 @@ export interface DatabaseHealthStatus {
 
 function sanitizeHealthError(err: unknown): string {
   const raw = err instanceof Error ? err.message : "Database health check failed";
-  // Strip any accidental postgres:// connection URI fragments.
-  return raw.replace(/postgres(?:ql)?:\/\/\S+/gi, "[redacted-dsn]").slice(0, 200);
+  // Strip any accidental postgres:// connection URI fragments or credential pairs.
+  return raw
+    .replace(/postgres(?:ql)?:\/\/\S+/gi, "[redacted-dsn]")
+    .replace(/(password|pass|pwd)\s*=\s*[^\s&;]+/gi, "$1=[redacted]")
+    .slice(0, 200);
 }
 
 export async function checkDatabaseHealth(): Promise<DatabaseHealthStatus> {

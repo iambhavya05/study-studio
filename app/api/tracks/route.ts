@@ -9,7 +9,7 @@ import {
   nowIso,
   updateSubject,
 } from "@/lib/db";
-import { getDbClient } from "@/lib/db/client";
+import { getActiveTxClient, getDbClient, type DbClient } from "@/lib/db/client";
 import { errorResponse } from "@/lib/api-helpers";
 import { EntityNotFoundError, withUserScope } from "@/lib/auth/guards";
 import { isValidDomain } from "@/lib/domains";
@@ -283,107 +283,114 @@ function toFiniteOrNull(val: unknown): number | null {
 }
 
 async function hydrateTrackBundle(trackId: string, scope: string | null) {
-  const db = await getDbClient();
-  const track = await db.queryOne<GoalTrack>(
-    "SELECT * FROM goal_tracks WHERE id = ?",
-    [trackId]
-  );
-  if (!track) {
-    throw new EntityNotFoundError("Goal track not found.");
-  }
-
-  const stages = await db.query<ExamStage>(
-    "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC",
-    [trackId]
-  );
-
-  const rawSections = await db.query<RawSectionRow>(
-    "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC",
-    [trackId]
-  );
-  const sections: ExamSection[] = rawSections.map((r) => ({
-    ...r,
-    is_optional: Boolean(r.is_optional),
-    is_exempt: Boolean(r.is_exempt),
-  }));
-
-  const rawMilestones = await db.query<RawMilestoneRow>(
-    "SELECT * FROM track_milestones WHERE track_id = ? ORDER BY event_date ASC, order_index ASC",
-    [trackId]
-  );
-  const milestones: TrackMilestone[] = rawMilestones.map((m) => ({
-    ...m,
-    is_completed: Boolean(m.is_completed),
-  }));
-
-  const rawLinks = await db.query<TrackSubjectLink>(
-    "SELECT * FROM track_subjects WHERE track_id = ? ORDER BY order_index ASC",
-    [trackId]
-  );
-
-  const subjectIdSet = new Set<string>();
-  for (const l of rawLinks) subjectIdSet.add(l.subject_id);
-  for (const s of sections) {
-    if (s.subject_id) subjectIdSet.add(s.subject_id);
-  }
-
-  const subjects: Subject[] = [];
-  const subjectMap = new Map<string, Subject>();
-  for (const sid of subjectIdSet) {
-    const subj = await getSubject(sid, scope);
-    if (subj) {
-      subjects.push(subj);
-      subjectMap.set(sid, subj);
+  const runHydrate = async (tx: DbClient) => {
+    const track = await tx.queryOne<GoalTrack>(
+      "SELECT * FROM goal_tracks WHERE id = ?",
+      [trackId]
+    );
+    if (!track) {
+      throw new EntityNotFoundError("Goal track not found.");
     }
-  }
 
-  const subjectLinks: TrackSubjectLink[] = rawLinks.map((l) => {
-    const s = subjectMap.get(l.subject_id);
+    const stages = await tx.query<ExamStage>(
+      "SELECT * FROM exam_stages WHERE track_id = ? ORDER BY order_index ASC",
+      [trackId]
+    );
+
+    const rawSections = await tx.query<RawSectionRow>(
+      "SELECT * FROM exam_sections WHERE track_id = ? ORDER BY order_index ASC",
+      [trackId]
+    );
+    const sections: ExamSection[] = rawSections.map((r) => ({
+      ...r,
+      is_optional: Boolean(r.is_optional),
+      is_exempt: Boolean(r.is_exempt),
+    }));
+
+    const rawMilestones = await tx.query<RawMilestoneRow>(
+      "SELECT * FROM track_milestones WHERE track_id = ? ORDER BY event_date ASC, order_index ASC",
+      [trackId]
+    );
+    const milestones: TrackMilestone[] = rawMilestones.map((m) => ({
+      ...m,
+      is_completed: Boolean(m.is_completed),
+    }));
+
+    const rawLinks = await tx.query<TrackSubjectLink>(
+      "SELECT * FROM track_subjects WHERE track_id = ? ORDER BY order_index ASC",
+      [trackId]
+    );
+
+    const subjectIdSet = new Set<string>();
+    for (const l of rawLinks) subjectIdSet.add(l.subject_id);
+    for (const s of sections) {
+      if (s.subject_id) subjectIdSet.add(s.subject_id);
+    }
+
+    const subjects: Subject[] = [];
+    const subjectMap = new Map<string, Subject>();
+    for (const sid of subjectIdSet) {
+      const subj = await getSubject(sid, scope);
+      if (subj) {
+        subjects.push(subj);
+        subjectMap.set(sid, subj);
+      }
+    }
+
+    const subjectLinks: TrackSubjectLink[] = rawLinks.map((l) => {
+      const s = subjectMap.get(l.subject_id);
+      return {
+        ...l,
+        subject_title: s?.title,
+        subject_mode: s?.subject_mode,
+        study_percent: s?.study_percent,
+        verified_percent: s?.verified_percent,
+      };
+    });
+
+    const rawAttempts = await tx.query<RawAttemptRow>(
+      "SELECT * FROM exam_mock_attempts WHERE track_id = ? ORDER BY created_at DESC",
+      [trackId]
+    );
+    const attempts: ExamMockAttempt[] = rawAttempts.map((a) => ({
+      ...a,
+      qualified: a.qualified === null ? null : Boolean(a.qualified),
+    }));
+
+    const approaches = await tx.query<ResearchApproach>(
+      "SELECT * FROM research_approaches WHERE track_id = ? ORDER BY order_index ASC",
+      [trackId]
+    );
+
+    const vaultFiles = await tx.query<TrackVaultFile>(
+      "SELECT * FROM track_vault_files WHERE track_id = ? ORDER BY created_at DESC",
+      [trackId]
+    );
+
+    const deliverables = await tx.query<WorkDeliverable>(
+      "SELECT * FROM work_deliverables WHERE track_id = ? ORDER BY order_index ASC",
+      [trackId]
+    );
+
     return {
-      ...l,
-      subject_title: s?.title,
-      subject_mode: s?.subject_mode,
-      study_percent: s?.study_percent,
-      verified_percent: s?.verified_percent,
+      track,
+      stages,
+      sections,
+      milestones,
+      subjectLinks,
+      subjects,
+      attempts,
+      approaches,
+      vaultFiles,
+      deliverables,
     };
-  });
-
-  const rawAttempts = await db.query<RawAttemptRow>(
-    "SELECT * FROM exam_mock_attempts WHERE track_id = ? ORDER BY created_at DESC",
-    [trackId]
-  );
-  const attempts: ExamMockAttempt[] = rawAttempts.map((a) => ({
-    ...a,
-    qualified: a.qualified === null ? null : Boolean(a.qualified),
-  }));
-
-  const approaches = await db.query<ResearchApproach>(
-    "SELECT * FROM research_approaches WHERE track_id = ? ORDER BY order_index ASC",
-    [trackId]
-  );
-
-  const vaultFiles = await db.query<TrackVaultFile>(
-    "SELECT * FROM track_vault_files WHERE track_id = ? ORDER BY created_at DESC",
-    [trackId]
-  );
-
-  const deliverables = await db.query<WorkDeliverable>(
-    "SELECT * FROM work_deliverables WHERE track_id = ? ORDER BY order_index ASC",
-    [trackId]
-  );
-
-  return {
-    track,
-    stages,
-    sections,
-    milestones,
-    subjectLinks,
-    subjects,
-    attempts,
-    approaches,
-    vaultFiles,
-    deliverables,
   };
+
+  if (getActiveTxClient()) {
+    return runHydrate(await getDbClient());
+  }
+  const db = await getDbClient();
+  return db.transaction(runHydrate);
 }
 
 export async function GET(req: NextRequest) {
@@ -420,115 +427,168 @@ export async function GET(req: NextRequest) {
       }
 
       const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-      const tracks = await db.query<GoalTrack>(
-        `SELECT * FROM goal_tracks ${whereSql} ORDER BY updated_at DESC`,
-        params
-      );
+      const enriched = await db.transaction(async (tx) => {
+        const tracks = await tx.query<GoalTrack>(
+          `SELECT * FROM goal_tracks ${whereSql} ORDER BY updated_at DESC`,
+          params
+        );
 
-      if (tracks.length === 0) {
-        return NextResponse.json({ tracks: [] });
-      }
+        if (tracks.length === 0) {
+          return [];
+        }
 
-      const ids = tracks.map((t) => t.id);
-      const ph = ids.map(() => "?").join(",");
+        const ids = tracks.map((t) => t.id);
+        const ph = ids.map(() => "?").join(",");
 
-      const stagesCountRows = await db.query<{ track_id: string; cnt: number }>(
-        `SELECT track_id, COUNT(*) AS cnt FROM exam_stages WHERE track_id IN (${ph}) GROUP BY track_id`,
-        ids
-      );
-      const sectionsCountRows = await db.query<{ track_id: string; cnt: number }>(
-        `SELECT track_id, COUNT(*) AS cnt FROM exam_sections WHERE track_id IN (${ph}) GROUP BY track_id`,
-        ids
-      );
-      const milestonesRows = await db.query<{
-        track_id: string;
-        total_cnt: number;
-        done_cnt: number;
-      }>(
-        `SELECT track_id, COUNT(*) AS total_cnt, SUM(CASE WHEN is_completed = 1 THEN 1 ELSE 0 END) AS done_cnt
-         FROM track_milestones WHERE track_id IN (${ph}) GROUP BY track_id`,
-        ids
-      );
-      const attemptsCountRows = await db.query<{ track_id: string; cnt: number }>(
-        `SELECT track_id, COUNT(*) AS cnt FROM exam_mock_attempts WHERE track_id IN (${ph}) GROUP BY track_id`,
-        ids
-      );
-      const approachesCountRows = await db.query<{ track_id: string; cnt: number }>(
-        `SELECT track_id, COUNT(*) AS cnt FROM research_approaches WHERE track_id IN (${ph}) GROUP BY track_id`,
-        ids
-      );
-      const deliverablesCountRows = await db.query<{ track_id: string; cnt: number }>(
-        `SELECT track_id, COUNT(*) AS cnt FROM work_deliverables WHERE track_id IN (${ph}) GROUP BY track_id`,
-        ids
-      );
-      const linkRows = await db.query<TrackSubjectLink>(
-        `SELECT * FROM track_subjects WHERE track_id IN (${ph}) ORDER BY order_index ASC`,
-        ids
-      );
+        const stagesCountRows = await tx.query<{ track_id: string; cnt: number }>(
+          `SELECT track_id, COUNT(*) AS cnt FROM exam_stages WHERE track_id IN (${ph}) GROUP BY track_id`,
+          ids
+        );
+        const sectionsCountRows = await tx.query<{ track_id: string; cnt: number }>(
+          `SELECT track_id, COUNT(*) AS cnt FROM exam_sections WHERE track_id IN (${ph}) GROUP BY track_id`,
+          ids
+        );
+        const milestonesRows = await tx.query<{
+          track_id: string;
+          total_cnt: number;
+          done_cnt: number;
+        }>(
+          `SELECT track_id, COUNT(*) AS total_cnt, SUM(CASE WHEN is_completed = 1 THEN 1 ELSE 0 END) AS done_cnt
+           FROM track_milestones WHERE track_id IN (${ph}) GROUP BY track_id`,
+          ids
+        );
+        const attemptsCountRows = await tx.query<{ track_id: string; cnt: number }>(
+          `SELECT track_id, COUNT(*) AS cnt FROM exam_mock_attempts WHERE track_id IN (${ph}) GROUP BY track_id`,
+          ids
+        );
+        const approachesCountRows = await tx.query<{ track_id: string; cnt: number }>(
+          `SELECT track_id, COUNT(*) AS cnt FROM research_approaches WHERE track_id IN (${ph}) GROUP BY track_id`,
+          ids
+        );
+        const deliverablesCountRows = await tx.query<{ track_id: string; cnt: number }>(
+          `SELECT track_id, COUNT(*) AS cnt FROM work_deliverables WHERE track_id IN (${ph}) GROUP BY track_id`,
+          ids
+        );
+        const linkRows = await tx.query<TrackSubjectLink>(
+          `SELECT * FROM track_subjects WHERE track_id IN (${ph}) ORDER BY order_index ASC`,
+          ids
+        );
 
-      const userSubjects = await listSubjects(scope);
-      const subjectMap = new Map(userSubjects.map((s) => [s.id, s]));
+        const userSubjects = await listSubjects(scope);
+        const subjectMap = new Map(userSubjects.map((s) => [s.id, s]));
 
-      const linksByTrack = new Map<string, TrackSubjectLink[]>();
-      for (const l of linkRows) {
-        const s = subjectMap.get(l.subject_id);
-        const enriched: TrackSubjectLink = {
-          ...l,
-          subject_title: s?.title,
-          subject_mode: s?.subject_mode,
-          study_percent: s?.study_percent,
-          verified_percent: s?.verified_percent,
-        };
-        const arr = linksByTrack.get(l.track_id) ?? [];
-        arr.push(enriched);
-        linksByTrack.set(l.track_id, arr);
-      }
+        const linksByTrack = new Map<string, TrackSubjectLink[]>();
+        for (const l of linkRows) {
+          const s = subjectMap.get(l.subject_id);
+          const enrichedLink: TrackSubjectLink = {
+            ...l,
+            subject_title: s?.title,
+            subject_mode: s?.subject_mode,
+            study_percent: s?.study_percent,
+            verified_percent: s?.verified_percent,
+          };
+          const arr = linksByTrack.get(l.track_id) ?? [];
+          arr.push(enrichedLink);
+          linksByTrack.set(l.track_id, arr);
+        }
 
-      const stageCounts = new Map(
-        stagesCountRows.map((r) => [r.track_id, Number(r.cnt ?? 0)])
-      );
-      const sectionCounts = new Map(
-        sectionsCountRows.map((r) => [r.track_id, Number(r.cnt ?? 0)])
-      );
-      const milestoneMap = new Map(milestonesRows.map((r) => [r.track_id, r]));
-      const attemptCounts = new Map(
-        attemptsCountRows.map((r) => [r.track_id, Number(r.cnt ?? 0)])
-      );
-      const approachCounts = new Map(
-        approachesCountRows.map((r) => [r.track_id, Number(r.cnt ?? 0)])
-      );
-      const deliverableCounts = new Map(
-        deliverablesCountRows.map((r) => [r.track_id, Number(r.cnt ?? 0)])
-      );
+        const stageCounts = new Map(
+          stagesCountRows.map((r) => [r.track_id, Number(r.cnt ?? 0)])
+        );
+        const sectionCounts = new Map(
+          sectionsCountRows.map((r) => [r.track_id, Number(r.cnt ?? 0)])
+        );
+        const milestoneMap = new Map(milestonesRows.map((r) => [r.track_id, r]));
+        const attemptCounts = new Map(
+          attemptsCountRows.map((r) => [r.track_id, Number(r.cnt ?? 0)])
+        );
+        const approachCounts = new Map(
+          approachesCountRows.map((r) => [r.track_id, Number(r.cnt ?? 0)])
+        );
+        const deliverableCounts = new Map(
+          deliverablesCountRows.map((r) => [r.track_id, Number(r.cnt ?? 0)])
+        );
 
-      const enriched = tracks.map((t) => {
-        const m = milestoneMap.get(t.id);
-        const links = linksByTrack.get(t.id) ?? [];
-        return {
-          ...t,
-          stagesCount: stageCounts.get(t.id) ?? 0,
-          sectionsCount: sectionCounts.get(t.id) ?? 0,
-          milestonesCount: Number(m?.total_cnt ?? 0),
-          completedMilestonesCount: Number(m?.done_cnt ?? 0),
-          attemptsCount: attemptCounts.get(t.id) ?? 0,
-          approachesCount: approachCounts.get(t.id) ?? 0,
-          deliverablesCount: deliverableCounts.get(t.id) ?? 0,
-          subjectLinks: links,
-        };
+        return tracks.map((t) => {
+          const m = milestoneMap.get(t.id);
+          const links = linksByTrack.get(t.id) ?? [];
+          return {
+            ...t,
+            stagesCount: stageCounts.get(t.id) ?? 0,
+            sectionsCount: sectionCounts.get(t.id) ?? 0,
+            milestonesCount: Number(m?.total_cnt ?? 0),
+            completedMilestonesCount: Number(m?.done_cnt ?? 0),
+            attemptsCount: attemptCounts.get(t.id) ?? 0,
+            approachesCount: approachCounts.get(t.id) ?? 0,
+            deliverablesCount: deliverableCounts.get(t.id) ?? 0,
+            subjectLinks: links,
+          };
+        });
       });
 
       return NextResponse.json({ tracks: enriched });
     });
   } catch (err) {
-    return errorResponse(err, 400);
+    return errorResponse(err, 500);
   }
 }
+
+const MAX_TRACK_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const MAX_TRACK_STAGES = 25;
+const MAX_TRACK_MILESTONES = 120;
+const MAX_TRACK_APPROACHES = 60;
+const MAX_TRACK_DELIVERABLES = 120;
 
 export async function POST(req: NextRequest) {
   try {
     return await withUserScope(req, async ({ scope }) => {
       const effectiveUserId = scope ?? LOCAL_GUEST_USER_ID;
-      const body = (await req.json()) as {
+      const contentLength = Number(req.headers.get("content-length") || "0");
+      if (
+        Number.isFinite(contentLength) &&
+        contentLength > MAX_TRACK_PAYLOAD_BYTES
+      ) {
+        return NextResponse.json(
+          {
+            error: "Track payload is too large (max 4 MB).",
+            code: "PAYLOAD_TOO_LARGE",
+          },
+          { status: 413 }
+        );
+      }
+
+      const rawBodyText = await req.text();
+      if (Buffer.byteLength(rawBodyText, "utf8") > MAX_TRACK_PAYLOAD_BYTES) {
+        return NextResponse.json(
+          {
+            error: "Track payload is too large (max 4 MB).",
+            code: "PAYLOAD_TOO_LARGE",
+          },
+          { status: 413 }
+        );
+      }
+
+      let parsedBody: unknown;
+      try {
+        parsedBody = JSON.parse(rawBodyText);
+      } catch {
+        return NextResponse.json(
+          { error: "Invalid JSON body.", code: "VALIDATION_ERROR" },
+          { status: 400 }
+        );
+      }
+      if (
+        !parsedBody ||
+        typeof parsedBody !== "object" ||
+        Array.isArray(parsedBody)
+      ) {
+        return NextResponse.json(
+          { error: "Request body must be a JSON object.", code: "VALIDATION_ERROR" },
+          { status: 400 }
+        );
+      }
+
+      const body = parsedBody as {
         track_type?: string;
         title?: string;
         objective_statement?: string;
@@ -581,15 +641,27 @@ export async function POST(req: NextRequest) {
           : body.track_type === undefined
             ? "exam"
             : (() => {
-                throw new Error(
-                  "Invalid track_type. Only 'exam' tracks are supported."
+                throw Object.assign(
+                  new Error(
+                    "Invalid track_type. Only 'exam' tracks are supported."
+                  ),
+                  { status: 400, code: "VALIDATION_ERROR" }
                 );
               })();
 
       const title = typeof body.title === "string" ? body.title.trim() : "";
       if (!title) {
         return NextResponse.json(
-          { error: "Track title is required." },
+          { error: "Track title is required.", code: "VALIDATION_ERROR" },
+          { status: 400 }
+        );
+      }
+      if (title.length > 200) {
+        return NextResponse.json(
+          {
+            error: "Track title must be 200 characters or fewer.",
+            code: "VALIDATION_ERROR",
+          },
           { status: 400 }
         );
       }
@@ -627,6 +699,51 @@ export async function POST(req: NextRequest) {
       }
 
       const stageInputs = Array.isArray(body.stages) ? body.stages : [];
+      if (stageInputs.length > MAX_TRACK_STAGES) {
+        return NextResponse.json(
+          {
+            error: `Too many stages (max ${MAX_TRACK_STAGES}).`,
+            code: "VALIDATION_ERROR",
+          },
+          { status: 400 }
+        );
+      }
+      if (
+        Array.isArray(body.milestones) &&
+        body.milestones.length > MAX_TRACK_MILESTONES
+      ) {
+        return NextResponse.json(
+          {
+            error: `Too many milestones (max ${MAX_TRACK_MILESTONES}).`,
+            code: "VALIDATION_ERROR",
+          },
+          { status: 400 }
+        );
+      }
+      if (
+        Array.isArray(body.approaches) &&
+        body.approaches.length > MAX_TRACK_APPROACHES
+      ) {
+        return NextResponse.json(
+          {
+            error: `Too many approaches (max ${MAX_TRACK_APPROACHES}).`,
+            code: "VALIDATION_ERROR",
+          },
+          { status: 400 }
+        );
+      }
+      if (
+        Array.isArray(body.deliverables) &&
+        body.deliverables.length > MAX_TRACK_DELIVERABLES
+      ) {
+        return NextResponse.json(
+          {
+            error: `Too many deliverables (max ${MAX_TRACK_DELIVERABLES}).`,
+            code: "VALIDATION_ERROR",
+          },
+          { status: 400 }
+        );
+      }
       const linkInputs: SubjectLinkInput[] = [
         ...(Array.isArray(body.subject_links) ? body.subject_links : []),
         ...(Array.isArray(body.subjectLinks) ? body.subjectLinks : []),
@@ -681,15 +798,6 @@ export async function POST(req: NextRequest) {
           }
         }
       }
-      for (const sid of referencedIds) {
-        const found = await getSubject(sid, scope);
-        if (!found) {
-          throw new EntityNotFoundError(
-            `Referenced study subject (${sid}) was not found.`
-          );
-        }
-      }
-
       const db = await getDbClient();
       const trackId = newId();
       const ts = nowIso();
@@ -767,71 +875,82 @@ export async function POST(req: NextRequest) {
           ? applyPastPaperWeightBoosts(customNodes, mergedBoosts)
           : customNodes;
 
-      const clockPrefRow =
-        (await db.queryOne<{ timezone?: string }>(
-          "SELECT timezone FROM user_clock_preferences WHERE user_id = ? LIMIT 1",
-          [effectiveUserId]
-        )) ?? undefined;
-      const resolvedTimezone = resolveEffectiveTimezone(
-        clockPrefRow?.timezone || "auto"
-      );
-
       const planSourceNodes =
         boostedCustomNodes && boostedCustomNodes.length > 0
           ? boostedCustomNodes
           : boostedCatalogEntry?.nodes ?? [];
       const providedRetentionPlan = body.retentionPlan ?? body.retention_plan;
-      const retentionPlan: RetentionBlueprintPlan | null =
-        trackType === "exam"
-          ? providedRetentionPlan && typeof providedRetentionPlan === "object"
-            ? providedRetentionPlan
-            : buildHorizonRetentionPlan({
-                anchorIsoNow: ts,
-                timezone: resolvedTimezone,
-                targetDate,
-                stages: stageInputs.map((st, idx) => ({
-                  title: (st.title || `Stage ${idx + 1}`).trim(),
-                  stageDate: st.stage_date ?? null,
-                  stageKind: st.stage_kind,
-                })),
-                milestones: Array.isArray(body.milestones)
-                  ? body.milestones
-                      .filter((m) => m?.title && m?.event_date)
-                      .map((m) => ({
-                        title: m.title!.trim(),
-                        eventDate: m.event_date!.trim(),
-                      }))
-                  : [],
-                nodes: planSourceNodes.map((n) => ({
-                  title: n.title,
-                  weight: n.weight,
-                  nodeKey: n.node_key,
-                })),
-                topicWeightBoosts: mergedBoosts,
-                category: effectiveCatalogEntry?.category,
-                catalogSlug: requestedCatalogSlug || effectiveCatalogEntry?.slug || null,
-              })
-          : null;
 
-      const enrichedConfigObj: Record<string, unknown> = {
-        ...parsedConfigObj,
-        ...(rawPastPaperLinks.length > 0
-          ? { pastPaperLinks: rawPastPaperLinks }
-          : {}),
-        ...(mergedBoosts.length > 0
-          ? { topicWeightBoosts: mergedBoosts }
-          : {}),
-        ...(retentionPlan ? { retentionPlan } : {}),
-      };
-      const finalConfigJson = JSON.stringify(enrichedConfigObj);
+      const { hydrated, syllabusHydrated } = await db.transaction(async (tx) => {
+        for (const sid of referencedIds) {
+          const found = await getSubject(sid, scope);
+          if (!found) {
+            throw new EntityNotFoundError(
+              `Referenced study subject (${sid}) was not found.`
+            );
+          }
+        }
 
-      let syllabusHydrated: {
-        createdNodes: number;
-        createdEdges: number;
-        createdStageTargets: number;
-      } | null = null;
+        const clockPrefRow =
+          (await tx.queryOne<{ timezone?: string }>(
+            "SELECT timezone FROM user_clock_preferences WHERE user_id = ? LIMIT 1",
+            [effectiveUserId]
+          )) ?? undefined;
+        const resolvedTimezone = resolveEffectiveTimezone(
+          clockPrefRow?.timezone || "auto"
+        );
 
-      await db.transaction(async (tx) => {
+        const retentionPlan: RetentionBlueprintPlan | null =
+          trackType === "exam"
+            ? providedRetentionPlan && typeof providedRetentionPlan === "object"
+              ? providedRetentionPlan
+              : buildHorizonRetentionPlan({
+                  anchorIsoNow: ts,
+                  timezone: resolvedTimezone,
+                  targetDate,
+                  stages: stageInputs.map((st, idx) => ({
+                    title: (st.title || `Stage ${idx + 1}`).trim(),
+                    stageDate: st.stage_date ?? null,
+                    stageKind: st.stage_kind,
+                  })),
+                  milestones: Array.isArray(body.milestones)
+                    ? body.milestones
+                        .filter((m) => m?.title && m?.event_date)
+                        .map((m) => ({
+                          title: m.title!.trim(),
+                          eventDate: m.event_date!.trim(),
+                        }))
+                    : [],
+                  nodes: planSourceNodes.map((n) => ({
+                    title: n.title,
+                    weight: n.weight,
+                    nodeKey: n.node_key,
+                  })),
+                  topicWeightBoosts: mergedBoosts,
+                  category: effectiveCatalogEntry?.category,
+                  catalogSlug:
+                    requestedCatalogSlug || effectiveCatalogEntry?.slug || null,
+                })
+            : null;
+
+        const enrichedConfigObj: Record<string, unknown> = {
+          ...parsedConfigObj,
+          ...(rawPastPaperLinks.length > 0
+            ? { pastPaperLinks: rawPastPaperLinks }
+            : {}),
+          ...(mergedBoosts.length > 0
+            ? { topicWeightBoosts: mergedBoosts }
+            : {}),
+          ...(retentionPlan ? { retentionPlan } : {}),
+        };
+        const finalConfigJson = JSON.stringify(enrichedConfigObj);
+
+        let localSyllabusHydrated: {
+          createdNodes: number;
+          createdEdges: number;
+          createdStageTargets: number;
+        } | null = null;
+
         await tx.execute(
           `INSERT INTO goal_tracks (
             id, user_id, track_type, title, objective_statement,
@@ -1332,7 +1451,7 @@ export async function POST(req: NextRequest) {
             stageIdByKey,
             subjectIdBySectionKey,
           });
-          syllabusHydrated = {
+          localSyllabusHydrated = {
             createdNodes: res.createdNodes,
             createdEdges: res.createdEdges,
             createdStageTargets: res.createdStageTargets,
@@ -1373,15 +1492,20 @@ export async function POST(req: NextRequest) {
             tx
           );
         }
+
+        const hydratedBundle = await hydrateTrackBundle(trackId, scope);
+        return {
+          hydrated: hydratedBundle,
+          syllabusHydrated: localSyllabusHydrated,
+        };
       });
 
-      const hydrated = await hydrateTrackBundle(trackId, scope);
       return NextResponse.json(
         { ...hydrated, syllabusHydrated },
         { status: 201 }
       );
     });
   } catch (err) {
-    return errorResponse(err, 400);
+    return errorResponse(err, 500);
   }
 }

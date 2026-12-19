@@ -372,6 +372,9 @@ dialog::backdrop {
   .bg-\[\#faf8f5\]\/70 {
     background-color: light-dark(rgb(250 248 245 / 0.7), rgb(20 18 16 / 0.7));
   }
+  .bg-\[\#faf8f5\]\/60 {
+    background-color: light-dark(rgb(250 248 245 / 0.6), rgb(20 18 16 / 0.6));
+  }
   .hover\:bg-\[\#faf8f5\]:hover {
     background-color: light-dark(#faf8f5, #26221f);
   }
@@ -387,6 +390,9 @@ dialog::backdrop {
   }
   .bg-white\/80 {
     background-color: light-dark(rgb(255 255 255 / 0.8), rgb(28 25 23 / 0.8));
+  }
+  .bg-white\/70 {
+    background-color: light-dark(rgb(255 255 255 / 0.7), rgb(28 25 23 / 0.7));
   }
   .hover\:bg-white:hover {
     background-color: light-dark(#ffffff, #292524);
@@ -408,8 +414,26 @@ dialog::backdrop {
   .bg-\[\#fff7ed\]\/60 {
     background-color: light-dark(rgb(255 247 237 / 0.6), rgb(234 88 12 / 0.1));
   }
+  .hover\:bg-\[\#fff7ed\]:hover {
+    background-color: light-dark(#fff7ed, rgb(234 88 12 / 0.2));
+  }
   .hover\:bg-\[\#fff7ed\]\/60:hover {
     background-color: light-dark(rgb(255 247 237 / 0.6), rgb(234 88 12 / 0.16));
+  }
+  .bg-\[\#ffedd5\] {
+    background-color: light-dark(#ffedd5, rgb(234 88 12 / 0.24));
+  }
+  .hover\:bg-\[\#ffedd5\]:hover {
+    background-color: light-dark(#ffedd5, rgb(234 88 12 / 0.26));
+  }
+
+  /* High-contrast primary CTA (Warm Obsidian in Light, Warm Ivory in Dark) */
+  .bg-ink-cta {
+    background-color: light-dark(#1c1917, #f5f1eb);
+    color: light-dark(#ffffff, #141210);
+  }
+  .bg-ink-cta:hover {
+    background-color: light-dark(#292524, #e5dfd5);
   }
 
   .bg-\[\#1c1917\] {
@@ -503,12 +527,28 @@ dialog::backdrop {
   .bg-amber-100 {
     background-color: light-dark(#fef3c7, rgb(245 158 11 / 0.22));
   }
+  .bg-amber-100\/60,
+  .hover\:bg-amber-100\/60:hover {
+    background-color: light-dark(rgb(254 243 199 / 0.6), rgb(245 158 11 / 0.22));
+  }
+  .hover\:bg-amber-100:hover {
+    background-color: light-dark(#fef3c7, rgb(245 158 11 / 0.26));
+  }
   .bg-amber-50\/70,
   .hover\:bg-amber-50\/70:hover {
     background-color: light-dark(rgb(255 251 235 / 0.7), rgb(245 158 11 / 0.14));
   }
   .border-amber-200 {
     border-color: light-dark(#fde68a, rgb(245 158 11 / 0.35));
+  }
+  .border-amber-200\/80 {
+    border-color: light-dark(rgb(253 230 138 / 0.8), rgb(245 158 11 / 0.35));
+  }
+  .border-amber-300 {
+    border-color: light-dark(#fcd34d, rgb(245 158 11 / 0.45));
+  }
+  .border-orange-200 {
+    border-color: light-dark(#fed7aa, rgb(234 88 12 / 0.38));
   }
   .text-amber-700,
   .text-amber-800,
@@ -535,7 +575,8 @@ dialog::backdrop {
 
   .bg-teal-50,
   .bg-teal-50\/70,
-  .bg-teal-50\/80 {
+  .bg-teal-50\/80,
+  .bg-\[\#f0fdfa\] {
     background-color: light-dark(#f0fdfa, rgb(20 184 166 / 0.14));
   }
   .border-teal-200 {
@@ -543,5 +584,35 @@ dialog::backdrop {
   }
   .text-teal-800 {
     color: light-dark(#115e59, #5eead4);
+  }
+
+  .bg-fuchsia-50 {
+    background-color: light-dark(#fdf4ff, rgb(217 70 239 / 0.14));
+  }
+  .border-fuchsia-200 {
+    border-color: light-dark(#f5d0fe, rgb(217 70 239 / 0.35));
+  }
+  .text-fuchsia-800 {
+    color: light-dark(#86198f, #f0abfc);
+  }
+
+  .bg-violet-50 {
+    background-color: light-dark(#f5f3ff, rgb(139 92 246 / 0.14));
+  }
+  .border-violet-200 {
+    border-color: light-dark(#ddd6fe, rgb(139 92 246 / 0.35));
+  }
+  .text-violet-800 {
+    color: light-dark(#5b21b6, #c4b5fd);
+  }
+
+  .bg-stone-100 {
+    background-color: light-dark(#f5f5f4, rgb(168 162 158 / 0.16));
+  }
+  .border-stone-200 {
+    border-color: light-dark(#e7e5e4, rgb(168 162 158 / 0.3));
+  }
+  .text-stone-700 {
+    color: light-dark(#44403c, #d6d3d1);
   }
 }

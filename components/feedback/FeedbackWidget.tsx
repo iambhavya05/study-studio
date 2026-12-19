@@ -1212,6 +1212,33 @@ export function FeedbackWidget() {
     };
 
     const originalFetch = window.fetch.bind(window);
+    let pageUnloading = false;
+    const onPageHide = () => {
+      pageUnloading = true;
+    };
+    const onPageShow = () => {
+      pageUnloading = false;
+    };
+
+    const estimateBodyBytes = (body: BodyInit | null | undefined): number | null => {
+      if (body == null) return null;
+      if (typeof body === "string") {
+        return new TextEncoder().encode(body).byteLength;
+      }
+      if (typeof Blob !== "undefined" && body instanceof Blob) {
+        return body.size;
+      }
+      if (body instanceof ArrayBuffer) {
+        return body.byteLength;
+      }
+      if (ArrayBuffer.isView(body)) {
+        return body.byteLength;
+      }
+      if (body instanceof URLSearchParams) {
+        return new TextEncoder().encode(body.toString()).byteLength;
+      }
+      return null;
+    };
 
     const postAutoError = (payload: ReportClientErrorPayload) => {
       try {
@@ -1221,6 +1248,14 @@ export function FeedbackWidget() {
           payload.endpoint ?? ""
         }|${msg.slice(0, 140)}`;
         if (shouldSkipClientErrorDuplicate(sig)) return;
+
+        const structuredEvents = eventsRef.current.slice(-6).map((ev) => ({
+          type: ev.type,
+          label: sanitizeText(ev.label, 120),
+          route: sanitizeRouteOrPath(ev.route),
+          ts: ev.ts,
+          ...(ev.meta ? { meta: ev.meta } : {}),
+        }));
 
         void originalFetch("/api/errors", {
           method: "POST",
@@ -1236,7 +1271,7 @@ export function FeedbackWidget() {
             message: msg,
             detail: {
               ...(payload.detail ?? {}),
-              recentEvents: eventsRef.current.slice(-6),
+              recentEvents: structuredEvents,
             },
           }),
         }).catch(() => undefined);
@@ -1300,14 +1335,30 @@ export function FeedbackWidget() {
       ).toUpperCase();
 
       let res: Response;
+      const startedAt =
+        typeof performance !== "undefined" ? performance.now() : Date.now();
       try {
         res = await originalFetch(input, init);
       } catch (networkErr) {
         try {
           const parsedPath = sanitizeRouteOrPath(rawUrl);
+          const errorName =
+            networkErr instanceof Error ? networkErr.name : typeof networkErr;
           const isAborted =
-            networkErr instanceof Error && networkErr.name === "AbortError";
-          if (!isAborted && !parsedPath.startsWith("/api/errors")) {
+            errorName === "AbortError" || init?.signal?.aborted === true;
+          if (
+            !isAborted &&
+            !pageUnloading &&
+            !parsedPath.startsWith("/api/errors")
+          ) {
+            const endedAt =
+              typeof performance !== "undefined"
+                ? performance.now()
+                : Date.now();
+            const durationMs = Math.max(0, Math.round(endedAt - startedAt));
+            const online =
+              typeof navigator !== "undefined" ? navigator.onLine : null;
+            const payloadBytes = estimateBodyBytes(init?.body);
             const errMsg =
               networkErr instanceof Error
                 ? networkErr.message
@@ -1322,6 +1373,12 @@ export function FeedbackWidget() {
               httpMethod: method,
               endpoint: parsedPath,
               message: `${method} ${parsedPath} failed: ${errMsg}`,
+              detail: {
+                errorName,
+                durationMs,
+                ...(online !== null ? { online } : {}),
+                ...(payloadBytes !== null ? { payloadBytes } : {}),
+              },
             });
           }
         } catch {
@@ -1456,6 +1513,9 @@ export function FeedbackWidget() {
     window.addEventListener("error", onError);
     window.addEventListener("unhandledrejection", onUnhandledRejection);
     window.addEventListener("study-studio:report-error", onCustomErrorReport);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("beforeunload", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
     window.fetch = wrappedFetch;
 
     return () => {
@@ -1466,6 +1526,9 @@ export function FeedbackWidget() {
         "study-studio:report-error",
         onCustomErrorReport
       );
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("beforeunload", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
       if (window.fetch === wrappedFetch) {
         window.fetch = originalFetch;
       }

@@ -44,8 +44,12 @@ import {
   buildChunkProvenanceLayers,
   mapChunksToLearningNodes,
 } from "@/lib/exam/ingestion-mapper";
+import {
+  assembleAndDeleteIntakeChunks,
+  IntakeChunkError,
+} from "@/lib/exam/intake-chunk-store";
 import { errorResponse } from "@/lib/api-helpers";
-import type { SourceType } from "@/lib/types";
+import type { SourceType, Subject } from "@/lib/types";
 import type {
   EncodingStatus,
   LanguageMode,
@@ -110,6 +114,234 @@ async function tryMapIngestedChunksToActiveExam(
     };
   } catch {
     return null;
+  }
+}
+
+async function processAndPersistUploadedFile(params: {
+  subjectId: string;
+  subject: Subject;
+  effectiveUserId: string;
+  file: File;
+  buffer: Buffer;
+  customTitle: string;
+  languageMode: LanguageMode;
+  ocrFallback: OcrFallbackMode;
+}): Promise<NextResponse> {
+  const {
+    subjectId,
+    subject,
+    effectiveUserId,
+    file,
+    buffer,
+    customTitle,
+    languageMode,
+    ocrFallback,
+  } = params;
+
+  const uploadInfo = validateIngestUpload(file);
+  if (buffer.byteLength <= 0 || buffer.byteLength > uploadInfo.maxBytes) {
+    return NextResponse.json(
+      { error: "Uploaded file size is out of bounds." },
+      { status: buffer.byteLength <= 0 ? 400 : 413 }
+    );
+  }
+
+  const fileName = file.name || "document";
+  const ext = path.win32.extname(fileName).toLowerCase();
+  const sourceType: SourceType = uploadInfo.sourceType;
+  const sourceTitle = customTitle || fileName.replace(/\.[^.]+$/, "");
+  const preMaterialId = newId();
+
+  let extractedMarkdown = "";
+  let drafts: {
+    chapter_title: string;
+    topic_title: string;
+    content_markdown: string;
+  }[] = [];
+  let encodingStatus: EncodingStatus = "clean";
+  let detectedFonts: string[] = [];
+  let mojibakePages: number[] = [];
+  let extractedPdfAssets: MediaAsset[] = [];
+  let pdfAssetChunkIndices = new Map<string, number>();
+
+  if (ext === ".pdf" || uploadInfo.kind === "pdf") {
+    const geminiOcrFn =
+      ocrFallback === "gemini_vision"
+        ? async (pageImageBase64: string, mimeType: string) =>
+            aiProvider.ocrImageToMarkdown({
+              base64Data: pageImageBase64,
+              mimeType,
+              purpose: "source_page",
+              subjectTitle: subject.title,
+              domain: subject.domain_category,
+            })
+        : undefined;
+
+    const pdfResult = await processPdfBuffer(buffer, {
+      languageMode,
+      ocrFallback,
+      title: sourceTitle,
+      geminiOcrFn,
+    });
+
+    extractedMarkdown = pdfResult.rawText.trim();
+    encodingStatus = pdfResult.encodingStatus;
+    detectedFonts = pdfResult.detectedFonts;
+    mojibakePages = pdfResult.mojibakePages;
+    drafts = pdfResult.chunks.map((c: PdfProcessChunk) => ({
+      chapter_title: c.chapterTitle,
+      topic_title: c.topicTitle,
+      content_markdown: c.contentMarkdown,
+    }));
+
+    try {
+      const pdfMedia = await extractPdfMediaAssets({
+        pdfBuffer: buffer,
+        subjectId,
+        materialId: preMaterialId,
+      });
+      extractedPdfAssets = pdfMedia.assets;
+      pdfAssetChunkIndices = attachPdfMediaToDrafts(
+        extractedPdfAssets,
+        drafts
+      );
+    } catch {
+      // Visual extraction failure never blocks PDF text ingestion
+    }
+  } else if (uploadInfo.kind === "doc") {
+    extractedMarkdown = (await extractDocxToMarkdown(buffer)).trim();
+    drafts = chunkMarkdown(extractedMarkdown, sourceTitle);
+    encodingStatus = "clean";
+  } else if (uploadInfo.kind === "text") {
+    extractedMarkdown = buffer.toString("utf-8").trim();
+    drafts = chunkMarkdown(extractedMarkdown, sourceTitle);
+    encodingStatus = "clean";
+  } else {
+    extractedMarkdown = (
+      await extractImageViaOcr({
+        buffer,
+        mimeType: uploadInfo.mimeType,
+        subjectTitle: subject.title,
+        domain: subject.domain_category,
+      })
+    ).trim();
+    drafts = chunkMarkdown(extractedMarkdown, sourceTitle);
+    encodingStatus = "ocr_fallback";
+  }
+
+  if (!extractedMarkdown.trim() || drafts.length === 0) {
+    if (extractedPdfAssets.length > 0) {
+      await deleteMediaAssetsByMaterial(preMaterialId);
+    }
+    return NextResponse.json(
+      { error: "No readable text could be extracted from this file." },
+      { status: 422 }
+    );
+  }
+
+  let uploadedPdfRecord: StoredPdfFileRecord | null = null;
+  let uploadedPdfStorageRef: CaStorageRef | null = null;
+  let relativePath = "";
+  let absolutePath: string | null = null;
+
+  if (ext === ".pdf" || uploadInfo.kind === "pdf") {
+    const pdfStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(buffer));
+        controller.close();
+      },
+    });
+    const uploaded = await uploadPdfStream({
+      userId: effectiveUserId,
+      subjectId,
+      fileName,
+      contentType: uploadInfo.mimeType,
+      stream: pdfStream,
+    });
+    uploadedPdfRecord = uploaded.record;
+    uploadedPdfStorageRef = uploaded.storageRef;
+    relativePath =
+      uploaded.record.driver === "google_drive"
+        ? `/api/storage/drive-file/${encodeURIComponent(uploaded.record.id)}`
+        : uploaded.record.local_rel_path || "";
+  } else {
+    // Non-PDF uploads (images/DOCX/TXT/audio/media) stay on the local volume
+    const saved = saveUploadedFile(subjectId, fileName, buffer);
+    relativePath = saved.relativePath;
+    absolutePath = saved.absolutePath;
+  }
+
+  try {
+    const created = await createSourceWithChunks({
+      id: preMaterialId,
+      subject_id: subjectId,
+      title: sourceTitle,
+      source_type: sourceType,
+      original_ref: relativePath,
+      raw_text: extractedMarkdown,
+      file_name: fileName,
+      language_mode: languageMode,
+      encoding_status: encodingStatus,
+      chunks: drafts,
+    });
+
+    if (uploadedPdfRecord) {
+      const db = await getDbClient();
+      await db.execute(
+        "UPDATE study_materials SET storage_file_id = ? WHERE id = ?",
+        [uploadedPdfRecord.id, created.source.id]
+      );
+    }
+
+    for (const asset of extractedPdfAssets) {
+      const idx = pdfAssetChunkIndices.get(asset.id);
+      const chunkId =
+        idx !== undefined ? created.chunks[idx]?.id ?? null : null;
+      if (chunkId) {
+        await updateMediaAsset(asset.id, { chunk_id: chunkId });
+      }
+    }
+
+    const examMapping = await tryMapIngestedChunksToActiveExam(
+      subjectId,
+      created.chunks.map((c) => c.id)
+    );
+
+    return NextResponse.json(
+      {
+        ...created,
+        encodingStatus,
+        detectedFonts,
+        mojibakePages,
+        extractedMediaCount: extractedPdfAssets.length,
+        examMapping,
+        ...(uploadedPdfRecord
+          ? {
+              storageFileId: uploadedPdfRecord.id,
+              storageRef: uploadedPdfStorageRef,
+            }
+          : {}),
+      },
+      { status: 201 }
+    );
+  } catch (err) {
+    await deleteMediaAssetsByMaterial(preMaterialId);
+    if (uploadedPdfRecord) {
+      const db = await getDbClient();
+      await db.execute("DELETE FROM stored_pdf_files WHERE id = ?", [
+        uploadedPdfRecord.id,
+      ]);
+      if (uploadedPdfRecord.driver === "local") {
+        deleteLocalPdfQuietly(uploadedPdfRecord.local_rel_path);
+      }
+    } else if (absolutePath && fs.existsSync(absolutePath)) {
+      try {
+        fs.unlinkSync(absolutePath);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+    throw err;
   }
 }
 
@@ -181,208 +413,30 @@ export async function POST(
         );
       }
 
-      const fileName = file.name || "document";
-      const ext = path.win32.extname(fileName).toLowerCase();
-      const sourceType: SourceType = uploadInfo.sourceType;
-      const sourceTitle = customTitle || fileName.replace(/\.[^.]+$/, "");
-      const preMaterialId = newId();
-
-      let extractedMarkdown = "";
-      let drafts: {
-        chapter_title: string;
-        topic_title: string;
-        content_markdown: string;
-      }[] = [];
-      let encodingStatus: EncodingStatus = "clean";
-      let detectedFonts: string[] = [];
-      let mojibakePages: number[] = [];
-      let extractedPdfAssets: MediaAsset[] = [];
-      let pdfAssetChunkIndices = new Map<string, number>();
-
-      if (ext === ".pdf" || uploadInfo.kind === "pdf") {
-        const geminiOcrFn =
-          ocrFallback === "gemini_vision"
-            ? async (pageImageBase64: string, mimeType: string) =>
-                aiProvider.ocrImageToMarkdown({
-                  base64Data: pageImageBase64,
-                  mimeType,
-                  purpose: "source_page",
-                  subjectTitle: subject.title,
-                  domain: subject.domain_category,
-                })
-            : undefined;
-
-        const pdfResult = await processPdfBuffer(buffer, {
-          languageMode,
-          ocrFallback,
-          title: sourceTitle,
-          geminiOcrFn,
-        });
-
-        extractedMarkdown = pdfResult.rawText.trim();
-        encodingStatus = pdfResult.encodingStatus;
-        detectedFonts = pdfResult.detectedFonts;
-        mojibakePages = pdfResult.mojibakePages;
-        drafts = pdfResult.chunks.map((c: PdfProcessChunk) => ({
-          chapter_title: c.chapterTitle,
-          topic_title: c.topicTitle,
-          content_markdown: c.contentMarkdown,
-        }));
-
-        try {
-          const pdfMedia = await extractPdfMediaAssets({
-            pdfBuffer: buffer,
-            subjectId,
-            materialId: preMaterialId,
-          });
-          extractedPdfAssets = pdfMedia.assets;
-          pdfAssetChunkIndices = attachPdfMediaToDrafts(
-            extractedPdfAssets,
-            drafts
-          );
-        } catch {
-          // Visual extraction failure never blocks PDF text ingestion
-        }
-      } else if (uploadInfo.kind === "doc") {
-        extractedMarkdown = (await extractDocxToMarkdown(buffer)).trim();
-        drafts = chunkMarkdown(extractedMarkdown, sourceTitle);
-        encodingStatus = "clean";
-      } else if (uploadInfo.kind === "text") {
-        extractedMarkdown = buffer.toString("utf-8").trim();
-        drafts = chunkMarkdown(extractedMarkdown, sourceTitle);
-        encodingStatus = "clean";
-      } else {
-        extractedMarkdown = (
-          await extractImageViaOcr({
-            buffer,
-            mimeType: uploadInfo.mimeType,
-            subjectTitle: subject.title,
-            domain: subject.domain_category,
-          })
-        ).trim();
-        drafts = chunkMarkdown(extractedMarkdown, sourceTitle);
-        encodingStatus = "ocr_fallback";
-      }
-
-      if (!extractedMarkdown.trim() || drafts.length === 0) {
-        if (extractedPdfAssets.length > 0) {
-          await deleteMediaAssetsByMaterial(preMaterialId);
-        }
-        return NextResponse.json(
-          { error: "No readable text could be extracted from this file." },
-          { status: 422 }
-        );
-      }
-
-      let uploadedPdfRecord: StoredPdfFileRecord | null = null;
-      let uploadedPdfStorageRef: CaStorageRef | null = null;
-      let relativePath = "";
-      let absolutePath: string | null = null;
-
-      if (ext === ".pdf" || uploadInfo.kind === "pdf") {
-        const pdfStream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(new Uint8Array(buffer));
-            controller.close();
-          },
-        });
-        const uploaded = await uploadPdfStream({
-          userId: effectiveUserId,
-          subjectId,
-          fileName,
-          contentType: uploadInfo.mimeType,
-          stream: pdfStream,
-        });
-        uploadedPdfRecord = uploaded.record;
-        uploadedPdfStorageRef = uploaded.storageRef;
-        relativePath =
-          uploaded.record.driver === "google_drive"
-            ? `/api/storage/drive-file/${encodeURIComponent(uploaded.record.id)}`
-            : uploaded.record.local_rel_path || "";
-      } else {
-        // Non-PDF uploads (images/DOCX/TXT/audio/media) stay on the local volume
-        const saved = saveUploadedFile(subjectId, fileName, buffer);
-        relativePath = saved.relativePath;
-        absolutePath = saved.absolutePath;
-      }
-
-      try {
-        const created = await createSourceWithChunks({
-          id: preMaterialId,
-          subject_id: subjectId,
-          title: sourceTitle,
-          source_type: sourceType,
-          original_ref: relativePath,
-          raw_text: extractedMarkdown,
-          file_name: fileName,
-          language_mode: languageMode,
-          encoding_status: encodingStatus,
-          chunks: drafts,
-        });
-
-        if (uploadedPdfRecord) {
-          const db = await getDbClient();
-          await db.execute(
-            "UPDATE study_materials SET storage_file_id = ? WHERE id = ?",
-            [uploadedPdfRecord.id, created.source.id]
-          );
-        }
-
-        for (const asset of extractedPdfAssets) {
-          const idx = pdfAssetChunkIndices.get(asset.id);
-          const chunkId =
-            idx !== undefined ? created.chunks[idx]?.id ?? null : null;
-          if (chunkId) {
-            await updateMediaAsset(asset.id, { chunk_id: chunkId });
-          }
-        }
-
-        const examMapping = await tryMapIngestedChunksToActiveExam(
-          subjectId,
-          created.chunks.map((c) => c.id)
-        );
-
-        return NextResponse.json(
-          {
-            ...created,
-            encodingStatus,
-            detectedFonts,
-            mojibakePages,
-            extractedMediaCount: extractedPdfAssets.length,
-            examMapping,
-            ...(uploadedPdfRecord
-              ? {
-                  storageFileId: uploadedPdfRecord.id,
-                  storageRef: uploadedPdfStorageRef,
-                }
-              : {}),
-          },
-          { status: 201 }
-        );
-      } catch (err) {
-        await deleteMediaAssetsByMaterial(preMaterialId);
-        if (uploadedPdfRecord) {
-          const db = await getDbClient();
-          await db.execute("DELETE FROM stored_pdf_files WHERE id = ?", [
-            uploadedPdfRecord.id,
-          ]);
-          if (uploadedPdfRecord.driver === "local") {
-            deleteLocalPdfQuietly(uploadedPdfRecord.local_rel_path);
-          }
-        } else if (absolutePath && fs.existsSync(absolutePath)) {
-          try {
-            fs.unlinkSync(absolutePath);
-          } catch {
-            // Ignore cleanup failure
-          }
-        }
-        throw err;
-      }
+      return processAndPersistUploadedFile({
+        subjectId,
+        subject,
+        effectiveUserId,
+        file,
+        buffer,
+        customTitle,
+        languageMode,
+        ocrFallback,
+      });
     }
 
-    // 2. JSON payload: youtube, website, web_import (topic or URL list), manual
+    // 2. JSON payload: staged_file, youtube, website, web_import (topic or URL list), manual
     const body = (await req.json()) as {
-      mode?: "youtube" | "website" | "web_import_topic" | "web_import_urls" | "manual";
+      mode?:
+        | "staged_file"
+        | "youtube"
+        | "website"
+        | "web_import_topic"
+        | "web_import_urls"
+        | "manual";
+      stagedUploadId?: string;
+      languageMode?: string;
+      ocrFallback?: string;
       url?: string;
       urls?: string[];
       topicQuery?: string;
@@ -392,6 +446,65 @@ export async function POST(
     };
 
     const mode = body.mode;
+
+    if (mode === "staged_file") {
+      const stagedUploadId =
+        typeof body.stagedUploadId === "string"
+          ? body.stagedUploadId.trim()
+          : "";
+      if (!stagedUploadId) {
+        return NextResponse.json(
+          { error: "stagedUploadId is required." },
+          { status: 400 }
+        );
+      }
+      if (
+        body.languageMode !== undefined &&
+        String(body.languageMode).trim() !== "" &&
+        !isValidMaterialLanguageMode(body.languageMode)
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              "Invalid languageMode. Expected 'bilingual', 'english_only', or 'hindi_only'.",
+          },
+          { status: 400 }
+        );
+      }
+      if (
+        body.ocrFallback !== undefined &&
+        String(body.ocrFallback).trim() !== "" &&
+        !isValidOcrFallbackMode(body.ocrFallback)
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              "Invalid ocrFallback. Expected 'off', 'tesseract_local', or 'gemini_vision'.",
+          },
+          { status: 400 }
+        );
+      }
+
+      const assembled = await assembleAndDeleteIntakeChunks(
+        stagedUploadId,
+        effectiveUserId
+      );
+      const assembledFile = new File(
+        [new Uint8Array(assembled.buffer)],
+        assembled.fileName,
+        { type: assembled.mimeType }
+      );
+      return processAndPersistUploadedFile({
+        subjectId,
+        subject,
+        effectiveUserId,
+        file: assembledFile,
+        buffer: assembled.buffer,
+        customTitle: typeof body.title === "string" ? body.title.trim() : "",
+        languageMode: normalizeLanguageMode(body.languageMode),
+        ocrFallback: normalizeOcrFallbackMode(body.ocrFallback),
+      });
+    }
 
     if (mode === "youtube") {
       if (!body.url?.trim()) {
@@ -624,9 +737,12 @@ export async function POST(
         { status: err.status }
       );
     }
+    if (err instanceof IntakeChunkError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
+    }
     if (err instanceof UploadValidationError) {
       return NextResponse.json({ error: err.message }, { status: err.status });
     }
-    return errorResponse(err, 400);
+    return errorResponse(err, 500);
   }
 }

@@ -6,6 +6,7 @@ import {
   LOCAL_GUEST_USER_ID,
   runWithUserScope,
 } from "@/lib/db";
+import { getDbClient } from "@/lib/db/client";
 import { ReconsentRequiredError } from "@/lib/auth/google-tokens";
 import {
   getDbUserScope,
@@ -41,10 +42,13 @@ async function TrackWorkspaceContent({
   const effectiveUserId = scope ?? LOCAL_GUEST_USER_ID;
 
   const data = await runWithUserScope(scope, async () => {
-    const bundle = await loadHydratedTrackBundle(id, effectiveUserId, scope);
-    if (!bundle) return null;
-    const settings = await getPublicSettings(scope);
-    return { bundle, settings };
+    const db = await getDbClient();
+    return db.transaction(async () => {
+      const bundle = await loadHydratedTrackBundle(id, effectiveUserId, scope);
+      if (!bundle) return null;
+      const settings = await getPublicSettings(scope);
+      return { bundle, settings };
+    });
   });
 
   if (!data) {

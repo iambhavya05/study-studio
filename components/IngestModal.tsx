@@ -11,6 +11,13 @@ import {
   Video,
 } from "lucide-react";
 import { ModalDialog } from "./ModalDialog";
+import {
+  CHUNK_INTAKE_UPLOAD_BYTES,
+  DIRECT_INTAKE_UPLOAD_BYTES,
+  MAX_INTAKE_FILE_BYTES,
+  buildFileTooLargeMessage,
+  formatBytesMb,
+} from "@/lib/exam/intake-constants";
 import type { LanguageMode, OcrFallbackMode } from "@/types/study-studio-v4";
 
 type IngestTab =
@@ -70,6 +77,53 @@ const OCR_FALLBACK_MODES: {
   },
 ];
 
+function isChunkableFile(f: File): boolean {
+  const lower = f.name.toLowerCase();
+  const mime = (f.type || "").split(";")[0].trim().toLowerCase();
+  return (
+    mime === "application/pdf" ||
+    lower.endsWith(".pdf") ||
+    mime === "image/png" ||
+    mime === "image/jpeg" ||
+    mime === "image/jpg" ||
+    mime === "image/webp" ||
+    /\.(png|jpe?g|webp)$/.test(lower)
+  );
+}
+
+function makeUploadId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `ing_${crypto.randomUUID().replace(/-/g, "")}`;
+  }
+  return `ing_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+async function parseJsonSafe(
+  res: Response
+): Promise<{ error?: string; code?: string }> {
+  const text = await res.text();
+  if (text.trim().startsWith("{")) {
+    try {
+      return JSON.parse(text) as { error?: string; code?: string };
+    } catch {
+      return {};
+    }
+  }
+  if (res.status === 413) {
+    return {
+      error:
+        "File exceeded the server upload size limit (4.5 MB per direct request). Split or compress the PDF into parts under 15 MB.",
+    };
+  }
+  if (res.status === 502 || res.status === 504) {
+    return {
+      error:
+        "The server timed out while processing this file. Try a smaller PDF (under 15 MB) with OCR Off.",
+    };
+  }
+  return text.trim() ? { error: text.trim().slice(0, 220) } : {};
+}
+
 export function IngestModal({
   open,
   onClose,
@@ -99,6 +153,7 @@ export function IngestModal({
   const [urlListText, setUrlListText] = useState("");
   const [manualText, setManualText] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const [prevSyncProps, setPrevSyncProps] = useState({
@@ -151,13 +206,16 @@ export function IngestModal({
     setTopicQuery("");
     setUrlListText("");
     setManualText("");
+    setUploadStatus(null);
     setError(null);
   }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setSubmitting(true);
+    setUploadStatus(null);
     setError(null);
+    let stagedUploadId: string | null = null;
 
     try {
       let res: Response;
@@ -170,6 +228,11 @@ export function IngestModal({
               tab === "image"
                 ? "Select a page or slide image to OCR."
                 : "Select a PDF, DOCX, TXT, or Markdown file."
+            );
+          }
+          if (file.size > DIRECT_INTAKE_UPLOAD_BYTES) {
+            throw new Error(
+              `File "${file.name}" (${formatBytesMb(file.size)}) exceeds the 4 MB direct replacement limit. Compress or split it, or delete and ingest a smaller part.`
             );
           }
           fd.append("file", file);
@@ -209,17 +272,74 @@ export function IngestModal({
               : "Select a PDF, DOCX, TXT, or Markdown file."
           );
         }
-        const fd = new FormData();
-        fd.append("file", file);
-        if (title.trim()) fd.append("title", title.trim());
-        if (tab === "file") {
-          fd.append("languageMode", languageMode);
-          fd.append("ocrFallback", ocrFallback);
+        if (file.size > MAX_INTAKE_FILE_BYTES) {
+          throw new Error(buildFileTooLargeMessage(file.name, file.size));
         }
-        res = await fetch(`/api/subjects/${subjectId}/ingest`, {
-          method: "POST",
-          body: fd,
-        });
+
+        if (file.size > DIRECT_INTAKE_UPLOAD_BYTES) {
+          if (!isChunkableFile(file)) {
+            throw new Error(
+              `File "${file.name}" (${formatBytesMb(file.size)}) exceeds the 4 MB direct upload limit for DOCX/TXT/MD files. Convert to PDF (up to 15 MB) or paste text in sections.`
+            );
+          }
+
+          const uploadId = makeUploadId();
+          stagedUploadId = uploadId;
+          const totalChunks = Math.ceil(file.size / CHUNK_INTAKE_UPLOAD_BYTES);
+          const mimeType = file.type || "application/pdf";
+
+          for (let idx = 0; idx < totalChunks; idx++) {
+            setUploadStatus(`Uploading part ${idx + 1} of ${totalChunks}…`);
+            const start = idx * CHUNK_INTAKE_UPLOAD_BYTES;
+            const end = Math.min(file.size, start + CHUNK_INTAKE_UPLOAD_BYTES);
+            const slice = file.slice(start, end, mimeType);
+            const chunkFd = new FormData();
+            chunkFd.append("uploadId", uploadId);
+            chunkFd.append("chunkIndex", String(idx));
+            chunkFd.append("totalChunks", String(totalChunks));
+            chunkFd.append("fileName", file.name);
+            chunkFd.append("mimeType", mimeType);
+            chunkFd.append("chunk", slice, file.name);
+
+            const chunkRes = await fetch("/api/exam-catalog/parse-intake/chunk", {
+              method: "POST",
+              body: chunkFd,
+            });
+            if (!chunkRes.ok) {
+              const chunkErr = await parseJsonSafe(chunkRes);
+              throw new Error(
+                chunkErr.error ||
+                  `Upload part ${idx + 1} of ${totalChunks} failed (HTTP ${chunkRes.status}).`
+              );
+            }
+          }
+
+          setUploadStatus("Extracting text & building chunks…");
+          res = await fetch(`/api/subjects/${subjectId}/ingest`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              mode: "staged_file",
+              stagedUploadId: uploadId,
+              title: title.trim() || undefined,
+              languageMode: tab === "file" ? languageMode : undefined,
+              ocrFallback: tab === "file" ? ocrFallback : undefined,
+            }),
+          });
+          stagedUploadId = null;
+        } else {
+          const fd = new FormData();
+          fd.append("file", file);
+          if (title.trim()) fd.append("title", title.trim());
+          if (tab === "file") {
+            fd.append("languageMode", languageMode);
+            fd.append("ocrFallback", ocrFallback);
+          }
+          res = await fetch(`/api/subjects/${subjectId}/ingest`, {
+            method: "POST",
+            body: fd,
+          });
+        }
       } else if (tab === "youtube") {
         res = await fetch(`/api/subjects/${subjectId}/ingest`, {
           method: "POST",
@@ -278,22 +398,29 @@ export function IngestModal({
         });
       }
 
-      const data = (await res.json()) as { error?: string; code?: string };
+      const data = await parseJsonSafe(res);
       if (!res.ok) {
         if (data.code === "MISSING_API_KEY") {
           onClose();
           onMissingApiKey();
           return;
         }
-        throw new Error(data.error || "Ingestion failed.");
+        throw new Error(data.error || `Ingestion failed (HTTP ${res.status}).`);
       }
 
       resetFields();
       onIngested();
       onClose();
     } catch (err) {
+      if (stagedUploadId) {
+        void fetch(
+          `/api/exam-catalog/parse-intake/chunk?uploadId=${encodeURIComponent(stagedUploadId)}`,
+          { method: "DELETE" }
+        ).catch(() => undefined);
+      }
       setError(err instanceof Error ? err.message : "Ingestion failed.");
     } finally {
+      setUploadStatus(null);
       setSubmitting(false);
     }
   }
@@ -383,10 +510,26 @@ export function IngestModal({
                 />
                 {file && (
                   <p className="mt-1.5 text-xs font-medium text-[#1c1917]">
-                    Selected: {file.name} (
-                    {Math.max(1, Math.round(file.size / 1024))} KB)
+                    Selected: {file.name} ({formatBytesMb(file.size)})
                   </p>
                 )}
+                {file && file.size > MAX_INTAKE_FILE_BYTES && (
+                  <p className="mt-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
+                    This file exceeds the 15 MB cloud upload limit. Compress it
+                    or split it into smaller PDF parts (&lt; 15 MB each) before
+                    ingesting.
+                  </p>
+                )}
+                {file &&
+                  !isReplaceMode &&
+                  isChunkableFile(file) &&
+                  file.size > DIRECT_INTAKE_UPLOAD_BYTES &&
+                  file.size <= MAX_INTAKE_FILE_BYTES && (
+                    <p className="mt-1.5 rounded-lg border border-teal-200 bg-teal-50/70 px-2.5 py-1.5 text-xs text-[#0f766e]">
+                      Large file detected — will upload automatically in 1.5 MB
+                      chunks.
+                    </p>
+                  )}
                 <p className="mt-1.5 text-xs text-[#78716c]">
                   Automatically repairs legacy Hindi PDF fonts (Kruti Dev,
                   DV-TT, Chanakya, Shree-Dev) into clean Unicode Devanagari.
@@ -466,8 +609,7 @@ export function IngestModal({
               />
               {file && (
                 <p className="mt-1.5 text-xs font-medium text-[#1c1917]">
-                  Selected: {file.name} (
-                  {Math.max(1, Math.round(file.size / 1024))} KB)
+                  Selected: {file.name} ({formatBytesMb(file.size)})
                 </p>
               )}
               <p className="mt-1.5 text-xs text-[#78716c]">
@@ -645,6 +787,13 @@ export function IngestModal({
             </label>
           )}
 
+          {uploadStatus && !error && (
+            <div className="flex items-center gap-2 rounded-lg border border-teal-200 bg-teal-50/70 px-3 py-2 text-xs text-[#0f766e]">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+              <span>{uploadStatus}</span>
+            </div>
+          )}
+
           {error && (
             <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
               {error}
@@ -662,7 +811,7 @@ export function IngestModal({
             <button
               type="submit"
               disabled={submitting}
-              className="inline-flex items-center gap-2 rounded-lg bg-[#1c1917] px-4 py-2 text-sm font-medium text-white hover:bg-[#292524] disabled:opacity-50"
+              className="bg-ink-cta inline-flex items-center gap-2 rounded-lg bg-[#1c1917] px-4 py-2 text-sm font-medium text-white hover:bg-[#292524] disabled:opacity-50"
             >
               {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
               {isReplaceMode ? "Replace & Re-chunk" : "Ingest & Chunk"}

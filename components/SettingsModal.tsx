@@ -39,12 +39,14 @@ interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
   settings: AppSettings;
+  userRole?: string | null;
   onSaved: (next: AppSettings) => void;
 }
 
 function SettingsForm({
   onClose,
   settings,
+  userRole,
   onSaved,
 }: Omit<SettingsModalProps, "open">) {
   const [aiProvider, setAiProvider] = useState<AIProviderId>(
@@ -294,6 +296,18 @@ function SettingsForm({
           })}
         </div>
       </div>
+
+      {userRole === "guest" && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs leading-relaxed text-amber-950">
+          <span className="font-semibold">Guest Testing Workspace:</span>{" "}
+          This temporary 24-hour workspace is isolated to your session. The
+          Feedback Inbox (<code className="font-mono">/feedback</code>) and
+          Error Inbox (<code className="font-mono">/errors</code>) are
+          owner-only; you can review or delete your own notes anytime via the
+          floating <strong>Feedback</strong> button &rarr;{" "}
+          <strong>My Feedback</strong>.
+        </div>
+      )}
 
       {/* Provider Switcher */}
       <div>
@@ -591,7 +605,7 @@ function SettingsForm({
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center gap-2 rounded-lg bg-[#1c1917] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#292524] disabled:opacity-50"
+              className="bg-ink-cta inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-colors disabled:opacity-50"
             >
               {saving && <Loader2 className="h-4 w-4 animate-spin" />}
               Save Settings
@@ -607,6 +621,7 @@ export function SettingsModal({
   open,
   onClose,
   settings,
+  userRole,
   onSaved,
 }: SettingsModalProps) {
   return (
@@ -622,6 +637,7 @@ export function SettingsModal({
         <SettingsForm
           onClose={onClose}
           settings={settings}
+          userRole={userRole}
           onSaved={onSaved}
         />
       )}

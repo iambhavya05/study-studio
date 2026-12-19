@@ -149,20 +149,20 @@ export function LiveDigitalClock({
             <span className="font-mono text-xs font-semibold tabular-nums text-[#1c1917]">
               {formatted.timeText}
             </span>
-            <span className="hidden items-center gap-1 text-[11px] text-[#57534e] lg:inline-flex">
+            <span className="hidden items-center gap-1 whitespace-nowrap text-[11px] text-[#57534e] xl:inline-flex">
               <span aria-hidden="true">·</span>
               <span className="tabular-nums">{formatted.dateText}</span>
             </span>
           </>
         )}
 
-        <span className="hidden rounded border border-[#e5dfd5] bg-[#faf8f5] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#57534e] xl:inline">
+        <span className="hidden rounded border border-[#e5dfd5] bg-[#faf8f5] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#57534e] 2xl:inline">
           {formatted.timezoneAbbr}
         </span>
 
         {countdownText && (
           <span
-            className="hidden items-center gap-1 rounded-full border border-[#0f766e]/25 bg-[#f0fdfa] px-2 py-0.5 text-[11px] font-medium text-[#0f766e] tabular-nums sm:inline-flex"
+            className="hidden items-center gap-1 whitespace-nowrap rounded-full border border-[#0f766e]/25 bg-[#f0fdfa] px-2 py-0.5 text-[11px] font-medium text-[#0f766e] tabular-nums xl:inline-flex"
             title={
               activeExamTitle
                 ? `${activeExamTitle} target (${activeTargetDate}): ${countdownText}`

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 const emptySubscribe = () => () => {};
 import Link from "next/link";
@@ -92,7 +92,79 @@ export function SubjectLibrary({
   const [searchOpen, setSearchOpen] = useState(false);
   const [subjectModalOpen, setSubjectModalOpen] = useState(false);
   const [examWizardOpen, setExamWizardOpen] = useState(false);
+  const refreshSeqRef = useRef(0);
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const needsRefreshOnResumeRef = useRef(false);
   const examTracks = tracks.filter((t) => t.track_type === "exam");
+
+  const refreshSubjectsList = useCallback(async () => {
+    refreshAbortRef.current?.abort();
+    const controller = new AbortController();
+    refreshAbortRef.current = controller;
+    const seq = ++refreshSeqRef.current;
+
+    try {
+      const [subjRes, trackRes] = await Promise.all([
+        fetch("/api/subjects", {
+          cache: "no-store",
+          signal: controller.signal,
+        }),
+        fetch("/api/tracks", {
+          cache: "no-store",
+          signal: controller.signal,
+        }),
+      ]);
+      if (controller.signal.aborted || seq !== refreshSeqRef.current) {
+        return;
+      }
+
+      const [subjData, trackData] = await Promise.all([
+        subjRes.ok
+          ? (subjRes.json() as Promise<{ subjects?: Subject[] }>)
+          : Promise.resolve(null),
+        trackRes.ok
+          ? (trackRes.json() as Promise<{ tracks?: TrackSummaryItem[] }>)
+          : Promise.resolve(null),
+      ]);
+      if (controller.signal.aborted || seq !== refreshSeqRef.current) {
+        return;
+      }
+
+      if (subjData && Array.isArray(subjData.subjects)) {
+        setSubjects(subjData.subjects);
+      }
+      if (trackData && Array.isArray(trackData.tracks)) {
+        setTracks(trackData.tracks);
+      }
+      if (subjRes.ok && trackRes.ok) {
+        needsRefreshOnResumeRef.current = false;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        return;
+      }
+    } finally {
+      if (refreshAbortRef.current === controller) {
+        refreshAbortRef.current = null;
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (needsRefreshOnResumeRef.current) {
+      void refreshSubjectsList();
+    }
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted || needsRefreshOnResumeRef.current) {
+        void refreshSubjectsList();
+      }
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      window.removeEventListener("pageshow", onPageShow);
+      refreshAbortRef.current?.abort();
+    };
+  }, [refreshSubjectsList]);
 
   async function handleDeleteSubject(id: string, title: string) {
     if (!window.confirm(`Delete "${title}" and all its ingested chunks, notes, and anomalies?`)) {
@@ -100,7 +172,10 @@ export function SubjectLibrary({
     }
     const res = await fetch(`/api/subjects/${id}`, { method: "DELETE" });
     if (res.ok) {
+      refreshSeqRef.current += 1;
+      refreshAbortRef.current?.abort();
       setSubjects((prev) => prev.filter((s) => s.id !== id));
+      router.refresh();
     }
   }
 
@@ -114,26 +189,10 @@ export function SubjectLibrary({
     }
     const res = await fetch(`/api/tracks/${id}`, { method: "DELETE" });
     if (res.ok) {
+      refreshSeqRef.current += 1;
+      refreshAbortRef.current?.abort();
       setTracks((prev) => prev.filter((t) => t.id !== id));
-    }
-  }
-
-  async function refreshSubjectsList() {
-    const [subjRes, trackRes] = await Promise.all([
-      fetch("/api/subjects"),
-      fetch("/api/tracks"),
-    ]);
-    if (subjRes.ok) {
-      const data = (await subjRes.json()) as { subjects?: Subject[] };
-      if (Array.isArray(data.subjects)) {
-        setSubjects(data.subjects);
-      }
-    }
-    if (trackRes.ok) {
-      const tData = (await trackRes.json()) as { tracks?: TrackSummaryItem[] };
-      if (Array.isArray(tData.tracks)) {
-        setTracks(tData.tracks);
-      }
+      router.refresh();
     }
   }
 
@@ -151,8 +210,8 @@ export function SubjectLibrary({
       />
 
       <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-8 sm:px-6 sm:py-12">
-        <div className="flex flex-col justify-between gap-4 border-b border-[#e5dfd5] pb-6 sm:flex-row sm:items-end">
-          <div>
+        <div className="flex flex-col justify-between gap-4 border-b border-[#e5dfd5] pb-6 lg:flex-row lg:items-end">
+          <div className="min-w-0 flex-1">
             <p className="text-xs font-semibold uppercase tracking-widest text-[#9a3412]">
               Local-First Knowledge Engine
             </p>
@@ -169,21 +228,21 @@ export function SubjectLibrary({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-2 sm:flex-nowrap">
             <button
               type="button"
               onClick={() => setExamWizardOpen(true)}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-300 bg-[#fff7ed] px-3.5 py-2.5 text-sm font-medium text-[#9a3412] transition-colors hover:bg-[#ffedd5]"
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-amber-300 bg-[#fff7ed] px-3.5 py-2.5 text-sm font-medium text-[#9a3412] transition-colors hover:bg-[#ffedd5]"
             >
-              <GraduationCap className="h-4 w-4" />
+              <GraduationCap className="h-4 w-4 shrink-0" />
               New Exam Preparation
             </button>
             <button
               type="button"
               onClick={() => setSubjectModalOpen(true)}
-              className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-[#1c1917] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#292524]"
+              className="bg-ink-cta inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-4 py-2.5 text-sm font-medium transition-colors"
             >
-              <Plus className="h-4 w-4" />
+              <Plus className="h-4 w-4 shrink-0" />
               New Study Subject
             </button>
           </div>
@@ -335,7 +394,7 @@ export function SubjectLibrary({
 
                       <Link
                         href={`/tracks/${tr.id}`}
-                        className="inline-flex w-full items-center justify-between rounded-lg bg-[#faf8f5] px-3 py-1.5 text-xs font-medium text-[#1c1917] transition-colors hover:bg-[#f3efe9]"
+                        className="inline-flex w-full items-center justify-between rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-3 py-1.5 text-xs font-medium text-[#1c1917] transition-colors hover:bg-[#f3efe9]"
                       >
                         <span>Open Exam Command Center</span>
                         <ArrowRight className="h-3.5 w-3.5" />
@@ -361,7 +420,7 @@ export function SubjectLibrary({
             <button
               type="button"
               onClick={() => setSubjectModalOpen(true)}
-              className="mt-5 inline-flex items-center gap-2 rounded-lg bg-[#1c1917] px-4 py-2 text-sm font-medium text-white hover:bg-[#292524]"
+              className="bg-ink-cta mt-5 inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-colors"
             >
               <Plus className="h-4 w-4" />
               Create First Subject
@@ -540,7 +599,7 @@ export function SubjectLibrary({
 
                     <Link
                       href={`/subjects/${subject.id}`}
-                      className="inline-flex w-full items-center justify-between rounded-lg bg-[#faf8f5] px-3.5 py-2 text-xs font-medium text-[#1c1917] transition-colors hover:bg-[#f3efe9]"
+                      className="inline-flex w-full items-center justify-between rounded-lg border border-[#e5dfd5] bg-[#faf8f5] px-3.5 py-2 text-xs font-medium text-[#1c1917] transition-colors hover:bg-[#f3efe9]"
                     >
                       <span>
                         {total === 0
@@ -561,6 +620,7 @@ export function SubjectLibrary({
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         settings={settings}
+        userRole={initialUser?.role}
         onSaved={(next) => setSettings(next)}
       />
 
@@ -572,7 +632,12 @@ export function SubjectLibrary({
       <SubjectModal
         open={subjectModalOpen}
         onClose={() => setSubjectModalOpen(false)}
-        onSaved={(created) => setSubjects((prev) => [created, ...prev])}
+        onSaved={(created) => {
+          refreshSeqRef.current += 1;
+          refreshAbortRef.current?.abort();
+          setSubjects((prev) => [created, ...prev]);
+          router.refresh();
+        }}
       />
 
       <ExamPrepWizardModal
@@ -581,6 +646,9 @@ export function SubjectLibrary({
         existingSubjects={subjects}
         onCreated={(createdTrack) => {
           setExamWizardOpen(false);
+          needsRefreshOnResumeRef.current = true;
+          void refreshSubjectsList();
+          router.refresh();
           router.push(`/tracks/${createdTrack.id}`);
         }}
       />

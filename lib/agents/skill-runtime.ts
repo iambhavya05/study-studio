@@ -939,7 +939,7 @@ async function runPaperCraftStrategistDeterministic(
     db.query<PaperCraftRow>(
       `SELECT * FROM paper_craft_sessions
        WHERE track_id = ?
-       ORDER BY created_at DESC, rowid DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT 5`,
       [track.id]
     ),
@@ -1624,7 +1624,7 @@ async function runErrorAutopsyMentorDeterministic(
     db.queryOne<PaperCraftRow>(
       `SELECT * FROM paper_craft_sessions
        WHERE track_id = ?
-       ORDER BY created_at DESC, rowid DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT 1`,
       [track.id]
     ),
@@ -1633,7 +1633,7 @@ async function runErrorAutopsyMentorDeterministic(
               qualified, section_breakdown_json, duration_used_sec, created_at
        FROM exam_mock_attempts
        WHERE track_id = ?
-       ORDER BY created_at DESC, rowid DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT 5`,
       [track.id]
     ),
@@ -2154,14 +2154,14 @@ export async function listCoachingSkillRuns(
     ? await db.query<RawSkillRunRow>(
         `SELECT * FROM coaching_skill_runs
              WHERE track_id = ? AND skill_slug = ?
-             ORDER BY created_at DESC, rowid DESC
+             ORDER BY created_at DESC, id DESC
              LIMIT ?`,
         [track.id, opts.slug, limit]
       )
     : await db.query<RawSkillRunRow>(
         `SELECT * FROM coaching_skill_runs
              WHERE track_id = ?
-             ORDER BY created_at DESC, rowid DESC
+             ORDER BY created_at DESC, id DESC
              LIMIT ?`,
         [track.id, limit]
       );
@@ -2175,14 +2175,14 @@ export async function listCoachingSkillRuns(
         `SELECT r.*
              FROM coaching_skill_runs r
              WHERE r.track_id = ?
-               AND r.rowid = (
-                 SELECT r2.rowid
+               AND r.id = (
+                 SELECT r2.id
                  FROM coaching_skill_runs r2
                  WHERE r2.track_id = r.track_id AND r2.skill_slug = r.skill_slug
-                 ORDER BY r2.created_at DESC, r2.rowid DESC
+                 ORDER BY r2.created_at DESC, r2.id DESC
                  LIMIT 1
                )
-             ORDER BY r.created_at DESC, r.rowid DESC`,
+             ORDER BY r.created_at DESC, r.id DESC`,
         [track.id]
       );
 
